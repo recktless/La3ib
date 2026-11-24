@@ -414,6 +414,19 @@
         "createdAt": { "type": "string" }
       },
       "required": ["id", "ticketId", "userId", "event", "createdAt"]
+    },
+    "HostingLimit": {
+      "title": "HostingLimit",
+      "description": "Server-enforced per-user daily game-hosting count and cooldown tracker (Kuwait UTC+3)",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "dailyCount": { "type": "integer", "minimum": 1, "maximum": 3 },
+        "lastPublishedAt": { "type": "string", "format": "date-time" },
+        "lastGameId": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "dailyCount", "lastPublishedAt", "lastGameId", "updatedAt"]
     }
   },
   "firestore": {
@@ -512,6 +525,10 @@
     "/supportNotifications/{dedupId}": {
       "schema": { "$ref": "#/entities/SupportNotificationDedup" },
       "description": "Persistent cross-instance notification deduplication collection"
+    },
+    "/hostingLimits/{userId}": {
+      "schema": { "$ref": "#/entities/HostingLimit" },
+      "description": "Authoritative per-user daily game-hosting limit (max 3/day Kuwait UTC+3) and 5-minute cooldown tracking"
     }
   }
 }

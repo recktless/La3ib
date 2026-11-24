@@ -98,6 +98,15 @@ import {
 } from '../types';
 import { resolveGameLocation } from './location';
 import { moderateText, checkRateLimitAndSpam } from './contentModeration';
+import {
+  HostingLimitRecord,
+  HostingLimitError,
+  isHostingLimitError,
+  computeNextHostingLimitWrite,
+  evaluateHostingLimitStatus,
+  fetchAuthoritativeServerTimeOffset,
+  formatCooldownCountdown
+} from '../config/hostingLimits';
 
 // Structured Firestore error interface required by Firebase guidelines
 export enum OperationType {
@@ -1553,10 +1562,102 @@ export interface CreateGameFirestoreInput {
   locationLabel?: string;
 }
 
+function extractTimestampMs(value: any): number {
+  if (!value) return 0;
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value?.toMillis === 'function') {
+    const ms = value.toMillis();
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  if (typeof value === 'object' && typeof value.seconds === 'number') {
+    const nanos = typeof value.nanoseconds === 'number' ? value.nanoseconds : 0;
+    return value.seconds * 1000 + Math.floor(nanos / 1_000_000);
+  }
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
+function parseHostingLimitRecord(
+  userId: string,
+  data: Record<string, any> | undefined
+): HostingLimitRecord | null {
+  if (!data) return null;
+  const lastPublishedAtMs = extractTimestampMs(data.lastPublishedAt);
+  if (!Number.isFinite(lastPublishedAtMs) || lastPublishedAtMs <= 0) {
+    return null;
+  }
+  const updatedAtMs = extractTimestampMs(data.updatedAt) || lastPublishedAtMs;
+  const dailyCount = Number.isFinite(Number(data.dailyCount)) ? Number(data.dailyCount) : 0;
+  return {
+    userId: typeof data.userId === 'string' && data.userId ? data.userId : userId,
+    dailyCount,
+    lastPublishedAtMs,
+    lastGameId: typeof data.lastGameId === 'string' ? data.lastGameId : '',
+    updatedAtMs,
+  };
+}
+
+/**
+ * Subscribes to the authenticated user's private hosting limit document (`/hostingLimits/{userId}`).
+ * Seamlessly resolves `null` for existing or new accounts that have not yet published a game.
+ */
+export function subscribeUserHostingLimit(
+  userId: string,
+  onUpdate: (record: HostingLimitRecord | null) => void,
+  onError?: (error: Error) => void
+): Unsubscribe {
+  if (!dbInstance || !userId) {
+    onUpdate(null);
+    return () => {};
+  }
+
+  const limitDocRef = doc(dbInstance, 'hostingLimits', userId);
+  return onSnapshot(
+    limitDocRef,
+    (snapshot) => {
+      if (!snapshot.exists()) {
+        onUpdate(null);
+        return;
+      }
+      const data = snapshot.data({ serverTimestamps: 'estimate' }) as Record<string, any>;
+      onUpdate(parseHostingLimitRecord(userId, data));
+    },
+    (error) => {
+      console.warn('[Firestore] Hosting limit subscription error:', error?.message || error);
+      if (onError) onError(error);
+    }
+  );
+}
+
+/**
+ * Fetches the authenticated user's hosting limit record directly from Firestore.
+ */
+export async function fetchUserHostingLimit(userId: string): Promise<HostingLimitRecord | null> {
+  if (!dbInstance || !userId) return null;
+  const limitDocRef = doc(dbInstance, 'hostingLimits', userId);
+  try {
+    const snap = await getDocFromServer(limitDocRef);
+    if (!snap.exists()) return null;
+    return parseHostingLimitRecord(userId, snap.data({ serverTimestamps: 'estimate' }) as Record<string, any>);
+  } catch {
+    const snap = await getDoc(limitDocRef);
+    if (!snap.exists()) return null;
+    return parseHostingLimitRecord(userId, snap.data({ serverTimestamps: 'estimate' }) as Record<string, any>);
+  }
+}
+
 export async function createGameInFirestore(
   gameInput: CreateGameFirestoreInput,
   organizerUser: FirebaseUser,
-  userProfile?: Partial<UserProfile>
+  userProfile?: Partial<UserProfile>,
+  serverTimeOffsetMs: number = 0
 ): Promise<string> {
   if (!dbInstance) {
     throw new Error('Firestore is not initialized.');
@@ -1676,9 +1777,20 @@ export async function createGameInFirestore(
     }
   }
 
-  // Diagnostic: Log before the write
-  console.log('[Firestore Diagnostic] Initiating game creation write:', {
+  const userDocRef = doc(dbInstance, 'users', organizerUser.uid);
+  const hostingLimitDocRef = doc(dbInstance, 'hostingLimits', organizerUser.uid);
+
+  // Sync with authoritative server clock if no offset was provided so transaction calculations
+  // resist device clock skew (Firestore Security Rules also enforce request.time authoritatively)
+  let effectiveTimeOffsetMs = Number.isFinite(serverTimeOffsetMs) ? serverTimeOffsetMs : 0;
+  if (effectiveTimeOffsetMs === 0) {
+    effectiveTimeOffsetMs = await fetchAuthoritativeServerTimeOffset();
+  }
+
+  // Diagnostic: Log before the atomic write
+  console.log('[Firestore Diagnostic] Initiating atomic game creation & hosting limit transaction:', {
     path: `games/${gameId}`,
+    hostingLimitPath: `hostingLimits/${organizerUser.uid}`,
     organizerId: organizerUser.uid,
     databaseId: firebaseConfig.firestoreDatabaseId,
     title: gameDocument.title,
@@ -1689,7 +1801,49 @@ export async function createGameInFirestore(
 
   try {
     // 15-second write timeout protection to prevent infinite hanging if connection stalls
-    const writeOperation = setDoc(gameDocRef, gameDocument);
+    const writeOperation = runTransaction(dbInstance, async (transaction) => {
+      // 1. Read user moderation flags, hosting limit record, and target game doc inside transaction
+      const [userSnap, limitSnap, existingGameSnap] = await Promise.all([
+        transaction.get(userDocRef),
+        transaction.get(hostingLimitDocRef),
+        transaction.get(gameDocRef)
+      ]);
+
+      if (existingGameSnap.exists()) {
+        throw new Error('A game with this identifier already exists. Please try again.');
+      }
+
+      if (userSnap.exists()) {
+        const userData = userSnap.data() as Record<string, any>;
+        if (userData.isBanned === true) {
+          throw new Error('Your account is currently suspended and restricted from organizing matches.');
+        }
+        if (userData.canOrganize === false) {
+          throw new Error('Your account is currently not allowed to organize games or book pitches. Please contact an administrator for assistance.');
+        }
+      }
+
+      const existingLimitRecord = limitSnap.exists()
+        ? parseHostingLimitRecord(
+            organizerUser.uid,
+            limitSnap.data({ serverTimestamps: 'estimate' }) as Record<string, any>
+          )
+        : null;
+
+      const authoritativeNowMs = Date.now() + effectiveTimeOffsetMs;
+      const { nextDailyCount } = computeNextHostingLimitWrite(existingLimitRecord, authoritativeNowMs);
+
+      // 2. Atomically create the game and update the authoritative hosting limit counter
+      transaction.set(gameDocRef, gameDocument);
+      transaction.set(hostingLimitDocRef, {
+        userId: organizerUser.uid,
+        dailyCount: nextDailyCount,
+        lastPublishedAt: serverTimestamp(),
+        lastGameId: gameId,
+        updatedAt: serverTimestamp()
+      });
+    });
+
     const timeoutOperation = new Promise<never>((_, reject) => {
       setTimeout(() => {
         reject(new Error('Firestore write timed out after 15 seconds. Please check your network connection and Firestore configuration.'));
@@ -1716,13 +1870,58 @@ export async function createGameInFirestore(
     }
 
     // Diagnostic: Log immediately when the write succeeds
-    console.log('[Firestore Diagnostic] Game write successfully committed to Firestore:', {
+    console.log('[Firestore Diagnostic] Game write & hosting limit transaction committed to Firestore:', {
       gameId,
       path: `games/${gameId}`
     });
 
     return gameId;
   } catch (err: any) {
+    // Preserve typed hosting limit errors so UI handles them cleanly and discreetly
+    if (isHostingLimitError(err)) {
+      throw err;
+    }
+
+    // If Firestore Security Rules rejected the write due to server-side cooldown/limit enforcement
+    // (e.g. concurrent submission race or tampered device clock), reconcile with fresh server state
+    const errCode = String(err?.code || '').toLowerCase();
+    const errMessage = String(err?.message || '').toLowerCase();
+    if (errCode.includes('permission-denied') || errMessage.includes('permission-denied') || errMessage.includes('insufficient permissions')) {
+      try {
+        const [latestRecord, freshOffset] = await Promise.all([
+          fetchUserHostingLimit(organizerUser.uid),
+          fetchAuthoritativeServerTimeOffset()
+        ]);
+        const latestStatus = evaluateHostingLimitStatus(latestRecord, Date.now() + freshOffset);
+        if (latestStatus.isDailyLimitReached) {
+          throw new HostingLimitError(
+            'HOSTING_DAILY_LIMIT_REACHED',
+            'Daily posting limit reached. Resets at midnight.',
+            {
+              cooldownRemainingMs: 0,
+              nextResetAtMs: latestStatus.nextResetAtMs,
+              remainingToday: 0
+            }
+          );
+        }
+        if (latestStatus.isCooldownActive) {
+          throw new HostingLimitError(
+            'HOSTING_COOLDOWN_ACTIVE',
+            `Post again in ${formatCooldownCountdown(latestStatus.cooldownRemainingMs, 'en')}`,
+            {
+              cooldownRemainingMs: latestStatus.cooldownRemainingMs,
+              nextResetAtMs: latestStatus.nextResetAtMs,
+              remainingToday: latestStatus.remainingToday
+            }
+          );
+        }
+      } catch (reconcileErr) {
+        if (isHostingLimitError(reconcileErr)) {
+          throw reconcileErr;
+        }
+      }
+    }
+
     // Diagnostic: Log when the write throws an error
     console.error('[Firestore Diagnostic] Game write failed:', {
       code: err?.code || 'UNKNOWN_ERROR',

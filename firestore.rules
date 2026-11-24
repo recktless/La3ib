@@ -51,6 +51,27 @@ service cloud.firestore {
         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isBanned != true);
     }
 
+    // Kuwait Standard Time (UTC+3, no DST) calendar day integer YYYYMMDD
+    function kuwaitDayNumber(ts) {
+      let kt = ts + duration.value(3, 'h');
+      return kt.year() * 10000 + kt.month() * 100 + kt.day();
+    }
+
+    // Strict schema validation for authoritative per-user hosting limit tracking
+    function isValidHostingLimitData(data, userId) {
+      return data.keys().hasAll(['userId', 'dailyCount', 'lastPublishedAt', 'lastGameId', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'dailyCount', 'lastPublishedAt', 'lastGameId', 'updatedAt'])
+        && data.userId == userId
+        && data.dailyCount is int
+        && data.dailyCount >= 1
+        && data.dailyCount <= 3
+        && data.lastPublishedAt is timestamp
+        && data.lastPublishedAt == request.time
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time
+        && isValidId(data.lastGameId);
+    }
+
     // Admin collection
     match /admins/{adminId} {
       allow get: if isSignedIn() && (request.auth.uid == adminId || isAdmin());
@@ -305,16 +326,59 @@ service cloud.firestore {
       }
     }
 
+    // Authoritative Per-User Daily Hosting Limit & Cooldown Collection (/hostingLimits/{userId})
+    // Enforces max 3 published games per Kuwait calendar day (UTC+3) and 5-minute (300s) cooldown.
+    // Coupled atomically with /games/{gameId} creation; cannot be tampered with, reset, or deleted.
+    match /hostingLimits/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isOwner(userId)
+        && canUserOrganize()
+        && isValidHostingLimitData(request.resource.data, userId)
+        && request.resource.data.dailyCount == 1
+        && !exists(/databases/$(database)/documents/games/$(request.resource.data.lastGameId))
+        && existsAfter(/databases/$(database)/documents/games/$(request.resource.data.lastGameId))
+        && getAfter(/databases/$(database)/documents/games/$(request.resource.data.lastGameId)).data.organizerId == userId;
+      allow update: if isOwner(userId)
+        && canUserOrganize()
+        && isValidHostingLimitData(request.resource.data, userId)
+        && resource.data.userId == userId
+        && resource.data.lastPublishedAt is timestamp
+        && resource.data.dailyCount is int
+        && request.time >= resource.data.lastPublishedAt + duration.value(300, 's')
+        && (
+          (
+            kuwaitDayNumber(resource.data.lastPublishedAt) == kuwaitDayNumber(request.time)
+            && resource.data.dailyCount >= 1
+            && resource.data.dailyCount < 3
+            && request.resource.data.dailyCount == resource.data.dailyCount + 1
+          ) || (
+            kuwaitDayNumber(resource.data.lastPublishedAt) < kuwaitDayNumber(request.time)
+            && request.resource.data.dailyCount == 1
+          )
+        )
+        && !exists(/databases/$(database)/documents/games/$(request.resource.data.lastGameId))
+        && existsAfter(/databases/$(database)/documents/games/$(request.resource.data.lastGameId))
+        && getAfter(/databases/$(database)/documents/games/$(request.resource.data.lastGameId)).data.organizerId == userId;
+      allow delete: if false;
+    }
+
     // Games Collection
     match /games/{gameId} {
       allow read: if true; // Public match listings
       allow create: if isSignedIn()
+        && isValidId(gameId)
         && request.resource.data.organizerId == request.auth.uid
         && canUserOrganize()
         && request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 150
         && request.resource.data.sport is string
         && request.resource.data.date is string
-        && request.resource.data.maxPlayers is number && request.resource.data.maxPlayers >= 2 && request.resource.data.maxPlayers <= 50;
+        && request.resource.data.maxPlayers is number && request.resource.data.maxPlayers >= 2 && request.resource.data.maxPlayers <= 50
+        && request.resource.data.createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/hostingLimits/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/hostingLimits/$(request.auth.uid)).data.userId == request.auth.uid
+        && getAfter(/databases/$(database)/documents/hostingLimits/$(request.auth.uid)).data.lastGameId == gameId
+        && getAfter(/databases/$(database)/documents/hostingLimits/$(request.auth.uid)).data.lastPublishedAt == request.time;
       allow update: if isSignedIn() && (
         isAdmin() ||
         // Organizer can manage their own game (e.g. edit details, cancel, manage attendance)

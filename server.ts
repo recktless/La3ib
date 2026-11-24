@@ -48,6 +48,13 @@ app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', time: new Date().toISOString() });
 });
 
+// Authoritative server time endpoint for hosting limit & cooldown sync (anti-clock-tampering)
+app.get('/api/time', (_req, res) => {
+  const serverTimeMs = Date.now();
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.json({ serverTimeMs, iso: new Date(serverTimeMs).toISOString() });
+});
+
 // Helper: Decode base64url string to Uint8Array using Web standard APIs
 function base64UrlDecode(str: string): Uint8Array {
   let base64 = str.replace(/-/g, '+').replace(/_/g, '/');

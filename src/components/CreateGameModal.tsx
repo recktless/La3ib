@@ -44,6 +44,14 @@ import { MapLocationPicker, MapLocationValue } from './MapLocationPicker';
 import { resolveGameLocation, getNearestKuwaitLocation } from '../lib/location';
 import { uploadBookingConfirmation, deleteBookingConfirmation } from '../lib/firebase';
 import { isLocationInKuwait } from '../lib/kuwaitGeo';
+import {
+  evaluateHostingLimitStatus,
+  getCooldownCountdownText,
+  getDailyLimitReachedText,
+  getRemainingAllowanceText,
+  isHostingLimitError,
+  type HostingLimitErrorCode
+} from '../config/hostingLimits';
 
 import { WheelTimePickerModal, WheelTimePickerModalProps } from './WheelTimePickerModal';
 
@@ -66,9 +74,14 @@ export const CreateGameModal: React.FC = () => {
     setAuthModalOpen,
     setAuthModalMode,
     language,
-    t 
+    t,
+    hostingLimitRecord = null,
+    serverTimeOffsetMs = 0,
+    refreshServerTimeOffset
   } = useApp();
 
+  const effectiveLanguage: 'en' | 'ar' = language === 'ar' ? 'ar' : 'en';
+  const isEditingGame = Boolean(createGamePrefill?.id);
   const isRestricted = currentUser?.canOrganize === false;
   const isPrivilegeLoading = authStatus === 'loading';
 
@@ -139,6 +152,11 @@ export const CreateGameModal: React.FC = () => {
   const [activeTimePicker, setActiveTimePicker] = useState<'start' | 'end' | null>(null);
   const [showUploadInfoModal, setShowUploadInfoModal] = useState<boolean>(false);
   const [attachedBookingRemoved, setAttachedBookingRemoved] = useState<boolean>(false);
+  const [clockTickMs, setClockTickMs] = useState<number>(() => Date.now());
+  const [serverLimitBlock, setServerLimitBlock] = useState<{
+    code: HostingLimitErrorCode;
+    endsAtMs: number;
+  } | null>(null);
 
   // Centralized confirmed booking lock: strictly and permanently locks Date, Start Time, and End Time
   const hasAttachedConfirmedBooking = !attachedBookingRemoved && Boolean(
@@ -256,6 +274,64 @@ export const CreateGameModal: React.FC = () => {
       costSharing: false,
     });
   }, [createGamePrefill, createGameModalOpen]);
+
+  // Clear transient server rejection block when modal closes or live Firestore limit record updates
+  useEffect(() => {
+    if (!createGameModalOpen) {
+      setServerLimitBlock(null);
+    }
+  }, [createGameModalOpen]);
+
+  useEffect(() => {
+    if (hostingLimitRecord) {
+      setServerLimitBlock(null);
+    }
+  }, [hostingLimitRecord]);
+
+  // Keep live cooldown countdown & Kuwait midnight auto-reset ticking while creating a new game
+  useEffect(() => {
+    if (!createGameModalOpen || isEditingGame) {
+      return;
+    }
+    setClockTickMs(Date.now());
+    const intervalId = window.setInterval(() => {
+      setClockTickMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(intervalId);
+  }, [createGameModalOpen, isEditingGame]);
+
+  const authoritativeNowMs = clockTickMs + (Number.isFinite(serverTimeOffsetMs) ? serverTimeOffsetMs : 0);
+  const hostingStatus = evaluateHostingLimitStatus(hostingLimitRecord, authoritativeNowMs, {
+    isAdmin: Boolean(currentUser?.isAdmin),
+  });
+
+  const activeServerBlock =
+    serverLimitBlock && serverLimitBlock.endsAtMs > authoritativeNowMs ? serverLimitBlock : null;
+
+  const effectiveDailyLimitReached =
+    !isEditingGame &&
+    (hostingStatus.isDailyLimitReached || activeServerBlock?.code === 'HOSTING_DAILY_LIMIT_REACHED');
+
+  const effectiveCooldownRemainingMs =
+    !isEditingGame && !effectiveDailyLimitReached
+      ? Math.max(
+          hostingStatus.cooldownRemainingMs,
+          activeServerBlock?.code === 'HOSTING_COOLDOWN_ACTIVE'
+            ? Math.max(0, activeServerBlock.endsAtMs - authoritativeNowMs)
+            : 0
+        )
+      : 0;
+
+  const effectiveCooldownActive =
+    !isEditingGame && !effectiveDailyLimitReached && effectiveCooldownRemainingMs > 0;
+
+  const isHostingLimitBlocked =
+    !isEditingGame &&
+    !isRestricted &&
+    !isPrivilegeLoading &&
+    (effectiveDailyLimitReached || effectiveCooldownActive);
+
+  const isSubmitDisabled = isRestricted || isPrivilegeLoading || isHostingLimitBlocked || submitting;
 
   if (!createGameModalOpen) return null;
 
@@ -463,6 +539,9 @@ export const CreateGameModal: React.FC = () => {
           'حسابك غير مصرح له حالياً بإنشاء مباريات أو حجز الملاعب. يرجى التواصل مع الإدارة للمساعدة.'
         ));
       }
+      return;
+    }
+    if (isHostingLimitBlocked) {
       return;
     }
     if (!title.trim()) {
@@ -684,6 +763,21 @@ export const CreateGameModal: React.FC = () => {
       setCreateGamePrefill(null);
       setCreateGameModalOpen(false);
     } catch (err: any) {
+      if (isHostingLimitError(err)) {
+        const nowSyncMs = Date.now() + (Number.isFinite(serverTimeOffsetMs) ? serverTimeOffsetMs : 0);
+        setServerLimitBlock({
+          code: err.code,
+          endsAtMs:
+            err.code === 'HOSTING_COOLDOWN_ACTIVE'
+              ? nowSyncMs + Math.max(1000, err.cooldownRemainingMs)
+              : err.nextResetAtMs || nowSyncMs + 60_000,
+        });
+        setErrorMessage(null);
+        if (typeof refreshServerTimeOffset === 'function') {
+          void refreshServerTimeOffset();
+        }
+        return;
+      }
       console.error('[CreateGame Diagnostic] Failed to create game:', {
         code: err?.code,
         message: err?.message || String(err)
@@ -1861,19 +1955,19 @@ export const CreateGameModal: React.FC = () => {
                 {t('Cancel', 'إلغاء')}
               </button>
 
-              <div className="flex-1 sm:flex-none flex flex-col items-stretch sm:items-end gap-1">
+              <div className="flex-1 sm:flex-none flex flex-col items-stretch sm:items-end gap-1.5 min-w-0">
                 <button
                   type="submit"
-                  disabled={isRestricted || isPrivilegeLoading || submitting}
+                  disabled={isSubmitDisabled}
                   aria-label="Post Booking"
                   onKeyDown={(e) => {
-                    if (isRestricted || isPrivilegeLoading) {
+                    if (isSubmitDisabled) {
                       e.preventDefault();
                     }
                   }}
                   className={`w-full sm:w-auto justify-center px-4 sm:px-6 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 transition-colors ${
-                    isRestricted || isPrivilegeLoading
-                      ? 'bg-slate-200 dark:bg-slate-800 text-slate-400 dark:text-slate-500 border border-slate-300 dark:border-slate-700 cursor-not-allowed opacity-60'
+                    isRestricted || isPrivilegeLoading || isHostingLimitBlocked
+                      ? 'bg-slate-200 dark:bg-slate-800 text-slate-400 dark:text-slate-500 border border-slate-300 dark:border-slate-700 cursor-not-allowed opacity-70'
                       : 'bg-[#3A60AA] hover:bg-[#2E4D8A] text-white cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shadow-xs'
                   }`}
                 >
@@ -1882,17 +1976,40 @@ export const CreateGameModal: React.FC = () => {
                       <span className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
                       <span>{t('Saving...', 'جارٍ الحفظ...')}</span>
                     </>
-                  ) : createGamePrefill?.id ? (
+                  ) : isEditingGame ? (
                     t('Save Match Settings', 'حفظ تعديلات المباراة')
                   ) : (
                     t('Post Game & Open Spots', 'نشر المباراة وفتح الحجز')
                   )}
                 </button>
-                {isRestricted && (
-                  <span className="text-[10px] text-amber-600 dark:text-amber-400 font-semibold text-center sm:text-right rtl:sm:text-left">
+                {isRestricted ? (
+                  <span className="text-[10px] text-amber-600 dark:text-amber-400 font-semibold text-center sm:text-end">
                     {t('Account restricted from organizing games', 'حسابك مقيد من تنظيم المباريات')}
                   </span>
-                )}
+                ) : !isPrivilegeLoading && !isEditingGame && (firebaseUser || authStatus !== 'unauthenticated') && !hostingStatus.isExempt ? (
+                  <span
+                    data-testid="hosting-limit-indicator"
+                    data-hosting-state={
+                      effectiveDailyLimitReached
+                        ? 'daily-limit-reached'
+                        : effectiveCooldownActive
+                          ? 'cooldown-active'
+                          : 'available'
+                    }
+                    aria-live="polite"
+                    className="text-[11px] text-slate-500 dark:text-slate-400 font-medium leading-snug text-center sm:text-end break-words max-w-full"
+                  >
+                    {effectiveDailyLimitReached
+                      ? getDailyLimitReachedText(effectiveLanguage)
+                      : effectiveCooldownActive
+                        ? getCooldownCountdownText(effectiveCooldownRemainingMs, effectiveLanguage)
+                        : getRemainingAllowanceText(
+                            hostingStatus.remainingToday,
+                            hostingStatus.maxDailyPosts,
+                            effectiveLanguage
+                          )}
+                  </span>
+                ) : null}
               </div>
             </div>
           </div>

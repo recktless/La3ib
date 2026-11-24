@@ -134,11 +134,17 @@ import {
   deletePlayerInFirestore,
   adminEditGameInFirestore,
   adminModeratePlayerProfileInFirestore,
-  isGameExpiredKuwait
+  isGameExpiredKuwait,
+  subscribeUserHostingLimit
 } from '../lib/firebase';
 import type { User as FirebaseUser } from 'firebase/auth';
 import confetti from 'canvas-confetti';
 import { resolveGameLocation, coordinatesToLatLng } from '../lib/location';
+import {
+  HostingLimitRecord,
+  computeNextHostingLimitWrite,
+  fetchAuthoritativeServerTimeOffset
+} from '../config/hostingLimits';
 
 export const GUEST_USER: UserProfile = {
   id: 'guest',
@@ -262,6 +268,11 @@ interface AppContextType {
   supportDashboardOpen: boolean;
   setSupportDashboardOpen: (open: boolean) => void;
   unreadSupportTicketsCount: number;
+
+  // Daily Hosting Limit & Cooldown state
+  hostingLimitRecord: HostingLimitRecord | null;
+  serverTimeOffsetMs: number;
+  refreshServerTimeOffset: () => Promise<number>;
 
   // Actions
   bookCourtViaLi3ib: (court: Court, slot: { id: string; date: string; startTime: string; endTime: string; priceKWD: number }) => CourtBooking;
@@ -447,6 +458,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [isPlayersLoading, setIsPlayersLoading] = useState<boolean>(false);
   const [playersError, setPlayersError] = useState<string | null>(null);
   const [playersRefreshKey, setPlayersRefreshKey] = useState<number>(0);
+
+  // Daily Hosting Limit & Cooldown State (authoritative Firestore doc + server clock offset)
+  const [firestoreHostingLimitRecord, setFirestoreHostingLimitRecord] = useState<HostingLimitRecord | null>(null);
+  const [demoHostingLimitRecord, setDemoHostingLimitRecord] = useState<HostingLimitRecord | null>(null);
+  const [serverTimeOffsetMs, setServerTimeOffsetMs] = useState<number>(0);
+
+  const hostingLimitRecord =
+    authStatus === 'authenticated' && !isDemoActive
+      ? firestoreHostingLimitRecord
+      : demoHostingLimitRecord;
+
+  const refreshServerTimeOffset = async (): Promise<number> => {
+    const offset = await fetchAuthoritativeServerTimeOffset();
+    setServerTimeOffsetMs(offset);
+    return offset;
+  };
 
   // Scalable Blocked Players State (Step 6): Demo Mode vs Cloud Firestore
   const [demoBlockedUserIds, setDemoBlockedUserIds] = useState<Set<string>>(() => new Set());
@@ -1256,6 +1283,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setFirestoreBlockedUserIds(new Set());
     setMyFirestoreGames([]);
     setFirestoreNotifications([]);
+    setFirestoreHostingLimitRecord(null);
+    setDemoHostingLimitRecord(null);
     setSelectedGameForDetail(null);
     setSelectedGameForJoin(null);
     setSelectedPlayerProfile(null);
@@ -1676,6 +1705,43 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [authStatus, isDemoActive, firebaseUser?.uid]);
 
+  // Real-time Firestore hosting limit subscription for authenticated user
+  useEffect(() => {
+    if (authStatus !== 'authenticated' || isDemoActive || !firebaseUser?.uid) {
+      setFirestoreHostingLimitRecord(null);
+      return;
+    }
+
+    let isSubscribed = true;
+    const unsubscribe = subscribeUserHostingLimit(
+      firebaseUser.uid,
+      (record) => {
+        if (!isSubscribed) return;
+        setFirestoreHostingLimitRecord(record);
+      },
+      (err) => {
+        if (!isSubscribed) return;
+        console.warn('[AppContext] Hosting limit listener error:', err);
+      }
+    );
+
+    return () => {
+      isSubscribed = false;
+      unsubscribe();
+    };
+  }, [authStatus, isDemoActive, firebaseUser?.uid]);
+
+  // Sync authoritative server time on mount and whenever Create Game modal opens
+  useEffect(() => {
+    void refreshServerTimeOffset();
+  }, []);
+
+  useEffect(() => {
+    if (createGameModalOpen) {
+      void refreshServerTimeOffset();
+    }
+  }, [createGameModalOpen]);
+
   useEffect(() => {
     localStorage.setItem('la3ib_chats', JSON.stringify(chats));
   }, [chats]);
@@ -1803,7 +1869,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (currentUser?.canOrganize === false) {
       throw new Error('Your account is currently not allowed to organize games or book pitches. Please contact an administrator for assistance.');
     }
-    const gameId = 'game-' + Date.now();
+    const randomSuffix = Math.random().toString(36).slice(2, 8);
+    const gameId = `game-${Date.now()}-${randomSuffix}`;
 
     const resolvedLoc = resolveGameLocation({
       coordinates: gameData.coordinates,
@@ -1815,7 +1882,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       locationLabel: gameData.locationLabel
     });
 
-    // If authenticated with real Firebase account, save game directly to Cloud Firestore `games` collection
+    // If authenticated with real Firebase account, save game atomically to Cloud Firestore
+    // alongside `/hostingLimits/{uid}` with server-enforced daily limit & 5-min cooldown
     if (firebaseUser) {
       await createGameInFirestore(
         {
@@ -1854,8 +1922,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           cancellationPolicy: gameData.cancellationPolicy,
         },
         firebaseUser,
-        currentUser
+        currentUser,
+        serverTimeOffsetMs
       );
+    } else {
+      // Demo mode: enforce identical daily limit & cooldown rules cleanly in memory
+      const nowMs = Date.now() + serverTimeOffsetMs;
+      const { nextDailyCount } = computeNextHostingLimitWrite(demoHostingLimitRecord, nowMs);
+      setDemoHostingLimitRecord({
+        userId: currentUser.id,
+        dailyCount: nextDailyCount,
+        lastPublishedAtMs: nowMs,
+        lastGameId: gameId,
+        updatedAtMs: nowMs,
+      });
     }
 
     const effectiveOrganizerId = firebaseUser ? firebaseUser.uid : currentUser.id;
@@ -4022,6 +4102,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         supportDashboardOpen,
         setSupportDashboardOpen,
         unreadSupportTicketsCount,
+        hostingLimitRecord,
+        serverTimeOffsetMs,
+        refreshServerTimeOffset,
         bookCourtViaLi3ib,
         postBookingAsGame,
         createGame,

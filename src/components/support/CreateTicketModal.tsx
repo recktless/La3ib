@@ -18,7 +18,8 @@ import {
   createSupportTicket, 
   type CreateTicketInput 
 } from '../../lib/supportService';
-import { compressImageClient } from '../../lib/firebase';
+import { uploadSupportAttachment } from '../../lib/firebase';
+import { ALLOWED_SUPPORT_IMAGE_MIMES, MAX_SUPPORT_ATTACHMENT_BYTES } from '../../lib/supportSecurity';
 import type { 
   SupportTicketCategory, 
   SupportTicketPriority, 
@@ -87,24 +88,19 @@ export const CreateTicketModal: React.FC<CreateTicketModalProps> = ({
     setErrorNotice(null);
 
     try {
+      const uploaderUid = firebaseUser?.uid || currentUser.uid || currentUser.id || 'guest_user';
       const newAttachments: SupportTicketAttachment[] = [];
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
-        if (!file.type.startsWith('image/')) {
-          throw new Error(t('Please attach only image files (JPEG, PNG, WebP).', 'يرجى إرفاق صور فقط (JPEG, PNG, WebP).'));
+        if (!ALLOWED_SUPPORT_IMAGE_MIMES.has((file.type || '').toLowerCase())) {
+          throw new Error(t('Please attach only JPEG, PNG, or WebP images.', 'يرجى إرفاق صور بصيغة JPEG أو PNG أو WebP فقط.'));
         }
-        if (file.size > 10 * 1024 * 1024) {
-          throw new Error(t('Each image must be under 10MB.', 'يجب ألا يتجاوز حجم كل صورة ١٠ ميغابايت.'));
+        if (file.size > MAX_SUPPORT_ATTACHMENT_BYTES) {
+          throw new Error(t('Each image must be under 5MB.', 'يجب ألا يتجاوز حجم كل صورة ٥ ميغابايت.'));
         }
 
-        const { dataUrl } = await compressImageClient(file, 800, 0.85);
-        newAttachments.push({
-          id: `att_${Date.now()}_${i}`,
-          name: file.name,
-          url: dataUrl,
-          size: file.size,
-          type: file.type
-        });
+        const uploaded = await uploadSupportAttachment(uploaderUid, file, i);
+        newAttachments.push(uploaded);
       }
       setAttachments(prev => [...prev, ...newAttachments]);
     } catch (err: any) {
@@ -482,7 +478,7 @@ export const CreateTicketModal: React.FC<CreateTicketModalProps> = ({
                     <input
                       ref={fileInputRef}
                       type="file"
-                      accept="image/*"
+                      accept="image/jpeg,image/png,image/webp"
                       multiple
                       onChange={handleFileChange}
                       className="hidden"

@@ -55,8 +55,23 @@ export type EffectiveTheme = 'light' | 'dark';
 export interface PrivateAccountData {
   email: string;
   phone?: string;
+  age?: number | null;
+  privacy?: {
+    showAge: boolean;
+    showPhone: boolean;
+    allowDirectInvites: boolean;
+    isPrivateProfile?: boolean;
+  };
   uid: string;
   createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface UserProfileDetailsData {
+  uid: string;
+  bio: string;
+  favoriteSports: SportType[];
+  skills: { [key in SportType]?: SkillLevel };
   updatedAt?: string;
 }
 
@@ -80,6 +95,9 @@ export interface UserProfile {
   rating?: number;
   ratingAverage?: number;
   ratingCount?: number;
+  ratingSum?: number;
+  lastRatingId?: string;
+  lastSocialTargetId?: string;
   bannerUrl?: string;
   reliabilityScore?: number;
   mvpCount?: number;
@@ -103,10 +121,36 @@ export interface UserProfile {
   onboardingCompleted?: boolean;
   onboardingVersion?: number;
   isBanned?: boolean;
+  isSuspended?: boolean;
   banReason?: string;
   bannedAt?: string;
   banExpiresAt?: string | null;
   bannedBy?: string;
+  hostingRestrictionReason?: string | null;
+  hostingRestrictedAt?: string | null;
+  hostingRestrictionExpiresAt?: string | null;
+}
+
+export interface UserModerationRecord {
+  userId: string;
+  isBanned: boolean;
+  isSuspended?: boolean;
+  banReason?: string | null;
+  bannedAt?: string | null;
+  banExpiresAt?: string | null;
+  banExpiresAtTs?: unknown | null;
+  bannedBy?: string | null;
+  unbannedAt?: string | null;
+  unbannedBy?: string | null;
+  canOrganize: boolean;
+  hostingRestrictionReason?: string | null;
+  hostingRestrictedAt?: string | null;
+  hostingRestrictionExpiresAt?: string | null;
+  hostingRestrictionExpiresAtTs?: unknown | null;
+  hostingRestrictedBy?: string | null;
+  updatedAt: string;
+  updatedBy: string;
+  migratedFromLegacyUserDoc?: boolean;
 }
 
 export interface PlayerRating {
@@ -135,6 +179,27 @@ export const DEFAULT_GUEST_AVATAR = "data:image/svg+xml,%3Csvg xmlns='http://www
  * default profile picture with no human face.
  * Real registered/authenticated users preserve their Google photo, custom uploaded avatar, or profile photo.
  */
+function isSafeRenderableAvatarCandidate(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return false;
+  if (trimmed === DEFAULT_GUEST_AVATAR) return true;
+  if (trimmed.startsWith('/assets/') && !trimmed.includes('..') && !trimmed.includes('\\')) return true;
+  if (!trimmed.startsWith('https://')) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'firebasestorage.googleapis.com') {
+      // Never allow private booking confirmations to render as avatars
+      if (parsed.pathname.includes('/o/bookings%2F') || parsed.pathname.includes('..')) return false;
+      return /^\/v0\/b\/[A-Za-z0-9._-]+\/o\/users%2F/i.test(parsed.pathname);
+    }
+    return host === 'images.unsplash.com' || host.endsWith('.googleusercontent.com');
+  } catch {
+    return false;
+  }
+}
+
 export const resolvePlayerAvatar = (user?: Partial<UserProfile> | null): string => {
   if (!user) return DEFAULT_GUEST_AVATAR;
   const isGuest = user.id === 'guest' || user.username === 'guest';
@@ -142,9 +207,11 @@ export const resolvePlayerAvatar = (user?: Partial<UserProfile> | null): string 
     if (!user.avatar || user.avatar.includes('photo-1535713875002') || user.avatar.includes('photo-1534528741775')) {
       return DEFAULT_GUEST_AVATAR;
     }
-    return user.avatar;
+    return isSafeRenderableAvatarCandidate(user.avatar) ? user.avatar.trim() : DEFAULT_GUEST_AVATAR;
   }
-  return user.avatar || user.photoURL || DEFAULT_GUEST_AVATAR;
+  if (isSafeRenderableAvatarCandidate(user.avatar)) return user.avatar.trim();
+  if (isSafeRenderableAvatarCandidate(user.photoURL)) return user.photoURL.trim();
+  return DEFAULT_GUEST_AVATAR;
 };
 
 /**
@@ -290,6 +357,8 @@ export interface Game {
   date: string; // e.g. "2026-09-25"
   startTime: string; // "20:00"
   endTime: string; // "21:30"
+  endAt?: unknown; // Authoritative canonical Firestore Timestamp for scheduled end time (Kuwait UTC+3)
+  endAtISO?: string; // ISO-8601 mirror of canonical endAt for UI/diagnostics
   courtName: string;
   area: KuwaitArea | string;
   address: string;
@@ -447,7 +516,7 @@ export interface ReportDocument {
   reviewedAt?: string;
 }
 
-export type ModerationTargetType = 'user' | 'game' | 'report';
+export type ModerationTargetType = 'user' | 'game' | 'report' | 'support' | 'admin' | 'payment';
 
 export type ModerationAction = 
   | 'review_report'
@@ -455,13 +524,21 @@ export type ModerationAction =
   | 'dismiss_report'
   | 'cancel_game'
   | 'disable_game'
+  | 'delete_game'
   | 'ban_user'
   | 'unban_user'
   | 'delete_user'
+  | 'delete_player'
   | 'edit_game'
   | 'moderate_profile'
   | 'restrict_organizer'
-  | 'restore_organizer';
+  | 'restore_organizer'
+  | 'grant_admin'
+  | 'revoke_admin'
+  | 'support_reply'
+  | 'resolve_support_ticket'
+  | 'update_support_ticket'
+  | 'update_payment';
 
 export interface ModerationLogEntry {
   id: string;
@@ -474,6 +551,9 @@ export interface ModerationLogEntry {
   resolution?: string;
   modifiedFields?: string[];
   details?: string;
+  outcome?: 'success' | 'partial' | 'failed';
+  previousState?: string;
+  updatedState?: string;
   createdAt: string;
   createdAtISO: string;
 }
@@ -575,6 +655,11 @@ export interface GamePayment {
   updatedAt?: string;
   paidAt?: string;
   refundedAt?: string;
+
+  // Explicit provenance — distinguishes manual/admin adjustments from gateway-verified settlement.
+  verificationSource?: 'none' | 'free_game' | 'admin_manual_adjustment';
+  adjustedBy?: string;
+  adjustmentReason?: string;
 
   // Reserved for future payment provider integration.
   provider?: string;

@@ -21,7 +21,12 @@ import {
   updateTicketStatus,
   markTicketAsRead 
 } from '../../lib/supportService';
-import { compressImageClient } from '../../lib/firebase';
+import { uploadSupportAttachment } from '../../lib/firebase';
+import {
+  ALLOWED_SUPPORT_IMAGE_MIMES,
+  MAX_SUPPORT_ATTACHMENT_BYTES,
+  isSafeRenderableAttachmentUrl
+} from '../../lib/supportSecurity';
 import { 
   getTicketCategoryLabel, 
   getTicketStatusLabel, 
@@ -113,20 +118,18 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
     setIsCompressingFile(true);
     setErrorNotice(null);
     try {
+      const uploaderUid = firebaseUser?.uid || currentUser.uid || currentUser.id || 'user';
       const newAtts: SupportTicketAttachment[] = [];
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
-        if (!file.type.startsWith('image/')) {
-          throw new Error(t('Please attach image files only.', 'يرجى إرفاق صور فقط.'));
+        if (!ALLOWED_SUPPORT_IMAGE_MIMES.has((file.type || '').toLowerCase())) {
+          throw new Error(t('Please attach JPEG, PNG, or WebP images only.', 'يرجى إرفاق صور بصيغة JPEG أو PNG أو WebP فقط.'));
         }
-        const { dataUrl } = await compressImageClient(file, 800, 0.85);
-        newAtts.push({
-          id: `att_${Date.now()}_${i}`,
-          name: file.name,
-          url: dataUrl,
-          size: file.size,
-          type: file.type
-        });
+        if (file.size > MAX_SUPPORT_ATTACHMENT_BYTES) {
+          throw new Error(t('Each image must be under 5MB.', 'يجب ألا يتجاوز حجم كل صورة ٥ ميغابايت.'));
+        }
+        const uploaded = await uploadSupportAttachment(uploaderUid, file, i);
+        newAtts.push(uploaded);
       }
       setAttachments(prev => [...prev, ...newAtts]);
     } catch (err: any) {
@@ -171,7 +174,7 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
   const handleResolveTicket = async () => {
     setIsResolving(true);
     try {
-      await updateTicketStatus(ticket, 'resolved');
+      await updateTicketStatus(ticket, 'resolved', isStaffView);
     } catch (err: any) {
       setErrorNotice(err?.message || 'Failed to update ticket status.');
     } finally {
@@ -195,7 +198,7 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
   const handleReopenTicket = async () => {
     setIsResolving(true);
     try {
-      await updateTicketStatus(ticket, 'open');
+      await updateTicketStatus(ticket, 'open', isStaffView);
     } catch (err: any) {
       setErrorNotice(err?.message || 'Failed to reopen ticket.');
     } finally {
@@ -328,22 +331,24 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
                     }`}>
                       <p className="whitespace-pre-wrap">{msg.content}</p>
 
-                      {/* Attachments preview inside message bubble */}
-                      {msg.attachments && msg.attachments.length > 0 && (
+                      {/* Attachments preview inside message bubble (SEC-15: only trusted safe URLs) */}
+                      {msg.attachments && msg.attachments.filter(att => isSafeRenderableAttachmentUrl(att.url)).length > 0 && (
                         <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 mt-2.5 pt-2 border-t border-slate-200/60 dark:border-slate-700/60">
-                          {msg.attachments.map(att => (
-                            <button
-                              key={att.id}
-                              type="button"
-                              onClick={() => setPreviewImageUrl(att.url)}
-                              className="group relative rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 aspect-video bg-slate-100 dark:bg-slate-800 cursor-pointer"
-                            >
-                              <img src={att.url} alt={att.name} className="w-full h-full object-cover group-hover:scale-105 transition-transform" />
-                              <div className="absolute inset-0 bg-black/20 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
-                                <ExternalLink className="w-4 h-4 text-white" />
-                              </div>
-                            </button>
-                          ))}
+                          {msg.attachments
+                            .filter(att => isSafeRenderableAttachmentUrl(att.url))
+                            .map(att => (
+                              <button
+                                key={att.id}
+                                type="button"
+                                onClick={() => setPreviewImageUrl(att.url)}
+                                className="group relative rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 aspect-video bg-slate-100 dark:bg-slate-800 cursor-pointer"
+                              >
+                                <img src={att.url} alt={att.name} className="w-full h-full object-cover group-hover:scale-105 transition-transform" />
+                                <div className="absolute inset-0 bg-black/20 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                                  <ExternalLink className="w-4 h-4 text-white" />
+                                </div>
+                              </button>
+                            ))}
                         </div>
                       )}
                     </div>
@@ -428,7 +433,7 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept="image/*"
+                  accept="image/jpeg,image/png,image/webp"
                   multiple
                   onChange={handleFileChange}
                   className="hidden"
@@ -483,7 +488,7 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
       </div>
 
       {/* Lightbox Preview Modal for Attachments */}
-      {previewImageUrl && (
+      {previewImageUrl && isSafeRenderableAttachmentUrl(previewImageUrl) && (
         <div 
           className="fixed inset-0 z-[80] bg-black/85 flex items-center justify-center p-4 cursor-pointer"
           onClick={() => setPreviewImageUrl(null)}

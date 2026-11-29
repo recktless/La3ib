@@ -1,5 +1,5 @@
 import React from 'react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { formatTime12Hour } from '../src/types';
 import { CreateGameModal } from '../src/components/CreateGameModal';
@@ -30,6 +30,7 @@ vi.mock('@vis.gl/react-google-maps', () => ({
 
 describe('Stage 4: Universal Booking Upload, Map Carousel Fix & Date/Time Improvements', () => {
   beforeEach(() => {
+    vi.stubEnv('VITE_GOOGLE_MAPS_API_KEY', 'test-google-maps-key-only');
     mockAppContextValue.current = {
       currentUser: CURRENT_USER,
       activeTab: 'map',
@@ -52,6 +53,10 @@ describe('Stage 4: Universal Booking Upload, Map Carousel Fix & Date/Time Improv
       language: 'en',
       t: (en: string) => en
     };
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   describe('Task 3: 12-Hour AM/PM Time Formatter', () => {

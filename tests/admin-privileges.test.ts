@@ -73,6 +73,15 @@ describe('Verification Suite: Least Privilege & Administrator Security', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     _setTestDbInstance(mockDb);
+    mocks.runTransaction.mockImplementation(async (_db: any, updateFn: any) => {
+      const tx = {
+        get: async (ref: any) => mocks.getDoc(ref),
+        set: () => {},
+        update: () => {},
+        delete: () => {}
+      };
+      return await updateFn(tx);
+    });
   });
 
   describe('1. Normal account has no admin privileges', () => {
@@ -135,8 +144,8 @@ describe('Verification Suite: Least Privilege & Administrator Security', () => {
     });
   });
 
-  describe('2. Intended administrator retains admin access', () => {
-    it('grants admin privileges to intended admin with verified email (case-insensitive)', async () => {
+  describe('2. Intended administrator retains admin access via authoritative /admins/{uid}', () => {
+    it('rejects hardcoded email without active /admins/{uid} and grants access when active /admins/{uid} exists with verified email', async () => {
       _setTestAuthInstance({
         currentUser: {
           uid: 'admin-intended-uid',
@@ -145,7 +154,22 @@ describe('Verification Suite: Least Privilege & Administrator Security', () => {
         }
       } as any);
 
+      // Without /admins/{uid}, hardcoded email MUST NOT grant admin access (SEC-06)
       mocks.getDoc.mockResolvedValue(createDocSnap('admin-intended-uid', false));
+      expect(await checkIsAdminInFirestore()).toBe(false);
+
+      // With authoritative active /admins/{uid} + verified email, access is granted
+      mocks.getDoc.mockImplementation(async (ref: any) => {
+        if (ref.path === 'admins/admin-intended-uid') {
+          return createDocSnap('admin-intended-uid', true, {
+            uid: 'admin-intended-uid',
+            role: 'admin',
+            active: true,
+            revokedAt: null
+          });
+        }
+        return createDocSnap('other', false);
+      });
       mocks.setDoc.mockResolvedValue(undefined);
 
       const isAdmin = await checkIsAdminInFirestore();
@@ -160,7 +184,7 @@ describe('Verification Suite: Least Privilege & Administrator Security', () => {
       expect(profile.isAdmin).toBe(true);
     });
 
-    it('grants admin privileges to a UID present in admins/{uid}', async () => {
+    it('grants admin privileges to a UID present and active in admins/{uid}', async () => {
       _setTestAuthInstance({
         currentUser: {
           uid: 'admin-roled-uid',
@@ -172,7 +196,10 @@ describe('Verification Suite: Least Privilege & Administrator Security', () => {
       mocks.getDoc.mockImplementation(async (ref: any) => {
         if (ref.path === 'admins/admin-roled-uid') {
           return createDocSnap('admin-roled-uid', true, {
+            uid: 'admin-roled-uid',
             role: 'admin',
+            active: true,
+            revokedAt: null,
             email: 'moderator@la3ib.kw'
           });
         }
@@ -392,8 +419,11 @@ describe('Verification Suite: Least Privilege & Administrator Security', () => {
         area: 'Salmiya'
       });
 
-      expect(mocks.setDoc).toHaveBeenCalledTimes(1);
-      const [, payload] = mocks.setDoc.mock.calls[0];
+      const publicCall = mocks.setDoc.mock.calls.find(([ref]: any[]) => ref?.path === 'users/user-regular-123');
+      const detailsCall = mocks.setDoc.mock.calls.find(([ref]: any[]) => ref?.path === 'users/user-regular-123/profileDetails/details');
+      expect(publicCall).toBeDefined();
+      expect(detailsCall).toBeDefined();
+      const [, payload] = publicCall!;
       expect(payload.name).toBe('Updated Name');
       expect(payload.bio).toContain('Salmiya');
       expect(payload.area).toBe('Salmiya');
@@ -457,7 +487,7 @@ describe('Verification Suite: Least Privilege & Administrator Security', () => {
     });
 
     it('maintains intended administrator state across re-fetches and sign-in cycles', async () => {
-      // 1. Initial sign in
+      // 1. Initial sign in with authoritative active /admins/{uid}
       _setTestAuthInstance({
         currentUser: {
           uid: 'admin-khalid-uid',
@@ -466,7 +496,24 @@ describe('Verification Suite: Least Privilege & Administrator Security', () => {
         }
       } as any);
 
-      mocks.getDoc.mockResolvedValue(createDocSnap('admin-khalid-uid', true));
+      mocks.getDoc.mockImplementation(async (ref: any) => {
+        if (ref.path === 'admins/admin-khalid-uid') {
+          return createDocSnap('admin-khalid-uid', true, {
+            uid: 'admin-khalid-uid',
+            role: 'admin',
+            active: true,
+            revokedAt: null
+          });
+        }
+        if (ref.path === 'users/admin-khalid-uid') {
+          return createDocSnap('admin-khalid-uid', true, {
+            id: 'admin-khalid-uid',
+            name: 'Admin Khalid',
+            username: 'admin_khalid'
+          });
+        }
+        return createDocSnap('other', false);
+      });
       mocks.setDoc.mockResolvedValue(undefined);
 
       const isFirstAdmin = await checkIsAdminInFirestore();

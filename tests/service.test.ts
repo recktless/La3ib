@@ -237,8 +237,10 @@ describe('Phase 4: Service-Level Firestore Integration Tests', () => {
       await expect(joinGameInFirestore('game-1', validParticipant)).rejects.toThrow();
     });
 
-    it('coordinates atomic game update, payment record, and organizer notification upon valid join', async () => {
+    it('coordinates atomic game update, participant subdoc, payment record, and organizer notification upon valid join', async () => {
+      _setTestAuthInstance({ currentUser: { uid: 'user-player-2', email: 'khaled@example.com' } } as any);
       let updatedPayload: any = null;
+      let participantSubdocPayload: any = null;
       let paymentPayload: any = null;
       let notificationPayload: any = null;
 
@@ -266,7 +268,9 @@ describe('Phase 4: Service-Level Firestore Integration Tests', () => {
           }),
           set: vi.fn().mockImplementation((ref: any, payload: any) => {
             const path = ref?.path || ref?._path || ref?.id || '';
-            if (String(path).includes('payments') || payload.amountKWD !== undefined) {
+            if (String(path).includes('participants')) {
+              participantSubdocPayload = payload;
+            } else if (String(path).includes('payments') || payload.amountKWD !== undefined) {
               paymentPayload = payload;
             } else {
               notificationPayload = payload;
@@ -285,6 +289,11 @@ describe('Phase 4: Service-Level Firestore Integration Tests', () => {
       expect(updatedPayload.status).toBe('Open');
       expect(updatedPayload.participantIds).toContain('user-player-2');
 
+      // Authoritative participant subdoc initialization (SEC-04)
+      expect(participantSubdocPayload).not.toBeNull();
+      expect(participantSubdocPayload.userId).toBe('user-player-2');
+      expect(participantSubdocPayload.role).toBe('player');
+
       // Payment subcollection initialization
       expect(paymentPayload).not.toBeNull();
       expect(paymentPayload.userId).toBe('user-player-2');
@@ -299,6 +308,7 @@ describe('Phase 4: Service-Level Firestore Integration Tests', () => {
     });
 
     it('transitions game status to Almost Full and triggers almost-full notification', async () => {
+      _setTestAuthInstance({ currentUser: { uid: 'user-player-2', email: 'khaled@example.com' } } as any);
       const notifs: any[] = [];
 
       mocks.runTransaction.mockImplementation(async (_db: any, callback: any) => {
@@ -364,9 +374,11 @@ describe('Phase 4: Service-Level Firestore Integration Tests', () => {
       await expect(leaveGameInFirestore('game-1', 'user-auth-1')).rejects.toThrow();
     });
 
-    it('updates roster, adjusts capacity status, and transitions payment record to refunded on leave', async () => {
+    it('updates roster, adjusts capacity status, removes participant subdoc, and blocks client self-refund on paid leave (SEC-04 & SEC-12)', async () => {
+      _setTestAuthInstance({ currentUser: { uid: 'user-player-leaving', email: 'leaver@example.com' } } as any);
       let gameUpdates: any = null;
       let paymentUpdates: any = null;
+      let deletedSubdocPath: string | null = null;
 
       mocks.runTransaction.mockImplementation(async (_db: any, callback: any) => {
         const mockTx = {
@@ -374,6 +386,9 @@ describe('Phase 4: Service-Level Firestore Integration Tests', () => {
             const path = String(ref?.path || ref?._path || '');
             if (path.includes('payments')) {
               return createDocSnap('payment-1', true, { status: 'Paid', amountKWD: 3.0 });
+            }
+            if (path.includes('participants')) {
+              return createDocSnap('user-player-leaving', true, { gameId: 'game-1', userId: 'user-player-leaving', role: 'player' });
             }
             return createDocSnap('game-1', true, {
               organizerId: 'user-host',
@@ -394,6 +409,9 @@ describe('Phase 4: Service-Level Firestore Integration Tests', () => {
               gameUpdates = payload;
             }
           }),
+          delete: vi.fn().mockImplementation((ref: any) => {
+            deletedSubdocPath = String(ref?.path || ref?._path || '');
+          }),
           set: vi.fn()
         };
         return callback(mockTx);
@@ -406,10 +424,10 @@ describe('Phase 4: Service-Level Firestore Integration Tests', () => {
       expect(gameUpdates).not.toBeNull();
       expect(gameUpdates.currentPlayers).toBe(1);
       expect(gameUpdates.participantIds).toEqual(['user-host']);
+      expect(deletedSubdocPath).toContain('participants/user-player-leaving');
 
-      // Payment transition from Paid -> refunded
-      expect(paymentUpdates).not.toBeNull();
-      expect(paymentUpdates.status).toBe('refunded');
+      // SEC-12: Paid record must NOT be client-side self-refunded on leave
+      expect(paymentUpdates).toBeNull();
     });
 
     it('allows game organizer to cancel their own game and preserves roster and historical records', async () => {
@@ -1083,26 +1101,35 @@ describe('Phase 4: Service-Level Firestore Integration Tests', () => {
       expect(updated.status).toBe('Cancelled');
     });
 
-    it('setAthleteOrganizingStatus updates canOrganize and writes audit log', async () => {
+    it('setAthleteOrganizingStatus updates authoritative userModeration, scrubs public user doc, and writes audit log', async () => {
       let updatePayload: any = null;
+      let moderationPayload: any = null;
       let auditLogPayload: any = null;
 
       mocks.updateDoc.mockImplementation(async (_ref: any, payload: any) => {
         updatePayload = payload;
       });
 
-      mocks.setDoc.mockImplementation(async (_ref: any, payload: any) => {
-        auditLogPayload = payload;
+      mocks.setDoc.mockImplementation(async (ref: any, payload: any) => {
+        const refPath = String(ref?.path || '');
+        if (refPath.startsWith('userModeration/')) {
+          moderationPayload = payload;
+        } else {
+          auditLogPayload = payload;
+        }
       });
 
       await setAthleteOrganizingStatus('target-athlete-1', false, 'Excessive match no-shows');
 
+      expect(moderationPayload).not.toBeNull();
+      expect(moderationPayload.canOrganize).toBe(false);
+      expect(typeof moderationPayload.updatedAt).toBe('string');
+
       expect(updatePayload).not.toBeNull();
-      expect(updatePayload.canOrganize).toBe(false);
       expect(typeof updatePayload.updatedAt).toBe('string');
 
       expect(auditLogPayload).not.toBeNull();
-      expect(auditLogPayload.action).toBe('resolve_report');
+      expect(auditLogPayload.action).toBe('restrict_organizer');
       expect(auditLogPayload.targetType).toBe('user');
       expect(auditLogPayload.targetId).toBe('target-athlete-1');
       expect(auditLogPayload.reason).toBe('Excessive match no-shows');
@@ -1133,32 +1160,38 @@ describe('Phase 4: Service-Level Firestore Integration Tests', () => {
       expect(logs[0].action).toBe('resolve_report');
     });
 
-    it('checkIsAdminInFirestore recognizes admin email case-insensitively', async () => {
-      // Mock auth instance with lowercase email
+    it('checkIsAdminInFirestore enforces authoritative /admins/{uid} registry and verified email', async () => {
+      // Active /admins/{uid} + verified email -> true
       _setTestAuthInstance({
         currentUser: {
           uid: 'admin-uid-1',
-          email: 'khalidalami5555@gmail.com',
+          email: 'admin@la3ibkw.com',
           emailVerified: true
         }
       } as any);
 
-      mocks.getDoc.mockResolvedValue(createDocSnap('admin-uid-1', false));
-      mocks.setDoc.mockResolvedValue(undefined);
+      mocks.getDoc.mockResolvedValue(
+        createDocSnap('admin-uid-1', true, {
+          uid: 'admin-uid-1',
+          role: 'admin',
+          active: true,
+          revokedAt: null
+        })
+      );
 
       const isAdmin = await checkIsAdminInFirestore();
       expect(isAdmin).toBe(true);
 
-      // Also verify capital letter casing
+      // Missing /admins/{uid} doc -> false (even if email matches legacy owner address)
       _setTestAuthInstance({
         currentUser: {
-          uid: 'admin-uid-2',
+          uid: 'admin-uid-no-doc',
           email: 'Khalidalami5555@gmail.com',
           emailVerified: true
         }
       } as any);
-      const isAdminUpper = await checkIsAdminInFirestore();
-      expect(isAdminUpper).toBe(true);
+      mocks.getDoc.mockResolvedValue(createDocSnap('admin-uid-no-doc', false));
+      expect(await checkIsAdminInFirestore()).toBe(false);
 
       // Verify non-admin user
       _setTestAuthInstance({
@@ -1172,15 +1205,22 @@ describe('Phase 4: Service-Level Firestore Integration Tests', () => {
       const isRegularAdmin = await checkIsAdminInFirestore();
       expect(isRegularAdmin).toBe(false);
 
-      // Verify spoof attack: matching email but emailVerified is false
+      // Verify spoof attack: active /admins doc exists but emailVerified is false -> false
       _setTestAuthInstance({
         currentUser: {
           uid: 'attacker-uid',
-          email: 'khalidalami5555@gmail.com',
+          email: 'admin@la3ibkw.com',
           emailVerified: false
         }
       } as any);
-      mocks.getDoc.mockResolvedValue(createDocSnap('attacker-uid', false));
+      mocks.getDoc.mockResolvedValue(
+        createDocSnap('attacker-uid', true, {
+          uid: 'attacker-uid',
+          role: 'admin',
+          active: true,
+          revokedAt: null
+        })
+      );
       const isSpoofedAdmin = await checkIsAdminInFirestore();
       expect(isSpoofedAdmin).toBe(false);
 
@@ -1277,7 +1317,7 @@ describe('Phase 4: Service-Level Firestore Integration Tests', () => {
       expect(receivedReports[1].id).toBe('doc-old');
     });
 
-    it('createOrFetchUserProfile sets isAdmin: true for project admin on existing profile', async () => {
+    it('createOrFetchUserProfile sets isAdmin: true for verified /admins/{uid} admin on existing profile', async () => {
       _setTestAuthInstance({
         currentUser: {
           uid: 'admin-user-id',
@@ -1286,8 +1326,16 @@ describe('Phase 4: Service-Level Firestore Integration Tests', () => {
         }
       } as any);
 
-      // Mock existing public profile without isAdmin set
+      // Mock authoritative active /admins/{uid} + existing public profile
       mocks.getDoc.mockImplementation(async (ref: any) => {
+        if (ref.path === 'admins/admin-user-id') {
+          return createDocSnap('admin-user-id', true, {
+            uid: 'admin-user-id',
+            role: 'admin',
+            active: true,
+            revokedAt: null
+          });
+        }
         if (ref.path === 'users/admin-user-id') {
           return createDocSnap('admin-user-id', true, {
             id: 'admin-user-id',
@@ -1311,7 +1359,7 @@ describe('Phase 4: Service-Level Firestore Integration Tests', () => {
 
       expect(profile.isAdmin).toBe(true);
 
-      // Verify unverified email with matching address gets isAdmin: false
+      // Verify unverified email gets isAdmin: false even if profile exists
       _setTestAuthInstance({
         currentUser: {
           uid: 'unverified-uid',
@@ -1319,7 +1367,16 @@ describe('Phase 4: Service-Level Firestore Integration Tests', () => {
           emailVerified: false
         }
       } as any);
-      mocks.getDoc.mockResolvedValue(createDocSnap('unverified-uid', false));
+      mocks.getDoc.mockImplementation(async (ref: any) => {
+        if (ref.path === 'users/unverified-uid') {
+          return createDocSnap('unverified-uid', true, {
+            id: 'unverified-uid',
+            name: 'Unverified',
+            username: 'unverified_1'
+          });
+        }
+        return createDocSnap('not-found', false);
+      });
       const unverifiedProfile = await createOrFetchUserProfile({
         uid: 'unverified-uid',
         email: 'Khalidalami5555@gmail.com',

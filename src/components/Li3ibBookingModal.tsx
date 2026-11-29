@@ -9,6 +9,7 @@ import {
   getKuwaitAreaLabel,
   formatTimeRange12Hour
 } from '../types';
+import { sanitizeRenderableImageUrl } from '../lib/storageSecurity';
 import { 
   X, 
   Search, 
@@ -314,11 +315,18 @@ export const Li3ibBookingModal: React.FC = () => {
                                 : 'bg-white dark:bg-[#0D1C68] border-slate-200 dark:border-[#1F3590] hover:border-slate-300'
                             }`}
                           >
-                            <img 
-                              src={court.image} 
-                              alt={court.name}
-                              className="w-20 h-20 rounded-[4px] object-cover shrink-0"
-                            />
+                            {(() => {
+                              const safeImg = sanitizeRenderableImageUrl(court.image, 'venue', '');
+                              return safeImg ? (
+                                <img 
+                                  src={safeImg} 
+                                  alt={court.name}
+                                  className="w-20 h-20 rounded-[4px] object-cover shrink-0"
+                                />
+                              ) : (
+                                <div className="w-20 h-20 rounded-[4px] bg-slate-200 dark:bg-[#142578] shrink-0" />
+                              );
+                            })()}
                             <div className="flex-1 min-w-0">
                               <div className="flex items-center justify-between gap-1">
                                 <span className="text-[10px] font-bold text-[#3A60AA] dark:text-[#B9C9E0] uppercase tracking-wider">
@@ -373,11 +381,18 @@ export const Li3ibBookingModal: React.FC = () => {
                     {/* Compact Selected Court Summary */}
                     <div className="p-3 rounded-[6px] bg-[#EEF3F9] dark:bg-[#0D1C68] border border-[#B9C9E0] dark:border-[#1F3590] flex items-center justify-between gap-3">
                       <div className="flex items-center gap-2.5 min-w-0">
-                        <img 
-                          src={selectedCourt.image} 
-                          alt={selectedCourt.name}
-                          className="w-12 h-12 rounded-[4px] object-cover shrink-0"
-                        />
+                        {(() => {
+                          const safeImg = sanitizeRenderableImageUrl(selectedCourt.image, 'venue', '');
+                          return safeImg ? (
+                            <img 
+                              src={safeImg} 
+                              alt={selectedCourt.name}
+                              className="w-12 h-12 rounded-[4px] object-cover shrink-0"
+                            />
+                          ) : (
+                            <div className="w-12 h-12 rounded-[4px] bg-slate-200 dark:bg-[#142578] shrink-0" />
+                          );
+                        })()}
                         <div className="min-w-0">
                           <h4 className="font-bold text-xs text-[#06135B] dark:text-white truncate">{selectedCourt.name}</h4>
                           <p className="text-[11px] text-slate-500 dark:text-[#B9C9E0]/80 truncate">
@@ -597,11 +612,18 @@ export const Li3ibBookingModal: React.FC = () => {
                             : 'bg-white dark:bg-[#0D1C68] border-slate-200 dark:border-[#1F3590] hover:border-slate-300'
                         }`}
                       >
-                        <img 
-                          src={court.image} 
-                          alt={court.name}
-                          className="w-20 h-20 rounded-[4px] object-cover shrink-0"
-                        />
+                        {(() => {
+                          const safeImg = sanitizeRenderableImageUrl(court.image, 'venue', '');
+                          return safeImg ? (
+                            <img 
+                              src={safeImg} 
+                              alt={court.name}
+                              className="w-20 h-20 rounded-[4px] object-cover shrink-0"
+                            />
+                          ) : (
+                            <div className="w-20 h-20 rounded-[4px] bg-slate-200 dark:bg-[#142578] shrink-0" />
+                          );
+                        })()}
                         <div className="flex-1 min-w-0">
                           <div className="flex items-center justify-between gap-1">
                             <span className="text-[10px] font-bold text-[#3A60AA] dark:text-[#B9C9E0] uppercase tracking-wider">
@@ -640,11 +662,18 @@ export const Li3ibBookingModal: React.FC = () => {
                   <div className="space-y-4">
                     {/* Banner Image */}
                     <div className="relative h-40 rounded-[6px] overflow-hidden">
-                      <img 
-                        src={selectedCourt.image} 
-                        alt={selectedCourt.name}
-                        className="w-full h-full object-cover"
-                      />
+                      {(() => {
+                        const safeImg = sanitizeRenderableImageUrl(selectedCourt.image, 'venue', '');
+                        return safeImg ? (
+                          <img 
+                            src={safeImg} 
+                            alt={selectedCourt.name}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <div className="w-full h-full bg-slate-800" />
+                        );
+                      })()}
                       <div className="absolute inset-0 bg-slate-950/60 flex items-end p-4">
                         <div>
                           <span className="text-xs font-bold text-white bg-[#3A60AA] px-2 py-0.5 rounded-[4px]">

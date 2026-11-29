@@ -2,6 +2,7 @@ import React from 'react';
 import { useApp } from '../context/AppContext';
 import { GameCard } from './GameCard';
 import { SportType, getKuwaitAreaLabel } from '../types';
+import { isGameExpiredKuwait } from '../lib/gameLifecycle';
 import { 
   CalendarPlus, 
   Compass, 
@@ -24,6 +25,7 @@ export const HomeTab: React.FC = () => {
     firebaseUser,
     language,
     isDesktopSidebarCollapsed,
+    authoritativeNowMs,
     t 
   } = useApp();
 
@@ -37,10 +39,15 @@ export const HomeTab: React.FC = () => {
     { name: 'Other', labelAr: 'أخرى' },
   ];
 
-  // Open upcoming pickup games
+  // Open upcoming pickup games (strictly excluding terminal, moderated, or expired games)
   const openGames = games.filter(g => {
     if (selectedSport !== 'All' && g.sport !== selectedSport) return false;
-    return g.status !== 'Completed' && g.status !== 'Cancelled';
+    return (
+      g.status !== 'Completed' &&
+      g.status !== 'Cancelled' &&
+      g.moderated !== true &&
+      !isGameExpiredKuwait(g, authoritativeNowMs)
+    );
   });
 
   const isGuest = authStatus === 'unauthenticated' || !firebaseUser || currentUser.id === 'guest';

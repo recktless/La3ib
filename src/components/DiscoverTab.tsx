@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { GoogleMapDiscover } from './GoogleMapDiscover';
 import { BrandedLoader } from './BrandedLoader';
+import { isGameExpiredKuwait } from '../lib/gameLifecycle';
 
 export const DiscoverTab: React.FC = () => {
   const { 
@@ -29,6 +30,7 @@ export const DiscoverTab: React.FC = () => {
     isGamesLoading,
     gamesError,
     refetchGames,
+    authoritativeNowMs,
     language,
     t 
   } = useApp();
@@ -60,6 +62,15 @@ export const DiscoverTab: React.FC = () => {
   });
 
   const filteredGames = sortedGames.filter(g => {
+    // Exclude completed, cancelled, moderated, or expired games from discovery
+    if (
+      g.status === 'Completed' ||
+      g.status === 'Cancelled' ||
+      g.moderated === true ||
+      isGameExpiredKuwait(g, authoritativeNowMs)
+    ) {
+      return false;
+    }
     // Sport filter
     if (selectedSport !== 'All' && g.sport !== selectedSport) return false;
     // Skill filter
@@ -277,6 +288,7 @@ export const DiscoverTab: React.FC = () => {
                 onSelectGame={(g) => setSelectedGameForDetail(g)} 
                 language={language}
                 t={t}
+                authoritativeNowMs={authoritativeNowMs}
               />
             </div>
           ) : (

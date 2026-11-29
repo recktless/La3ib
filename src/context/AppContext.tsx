@@ -35,6 +35,7 @@ import {
   EffectiveTheme,
   AdminGameEditInput,
   AdminProfileModerationInput,
+  UserModerationRecord,
   isTicketUnreadByAdmin
 } from '../types';
 import { subscribeAllTickets } from '../lib/supportService';
@@ -135,11 +136,24 @@ import {
   adminEditGameInFirestore,
   adminModeratePlayerProfileInFirestore,
   isGameExpiredKuwait,
-  subscribeUserHostingLimit
+  isGameEligibleForAutoCompletionNow,
+  syncExpiredGameInFirestore,
+  subscribeUserHostingLimit,
+  setPendingRegistrationProfile,
+  clearPendingRegistrationProfile,
+  logAuthErrorSafely,
+  mapFirebaseAuthError,
+  ProfileInitializationError,
+  isProfileInitializationError,
+  subscribeToUserModeration,
+  subscribeToAllUserModeration,
+  subscribeToAdminStatus,
+  isAccountDeletedError
 } from '../lib/firebase';
 import type { User as FirebaseUser } from 'firebase/auth';
 import confetti from 'canvas-confetti';
 import { resolveGameLocation, coordinatesToLatLng } from '../lib/location';
+import { evaluateModerationStatus, mergeModerationIntoProfile } from '../lib/userModeration';
 import {
   HostingLimitRecord,
   computeNextHostingLimitWrite,
@@ -198,6 +212,9 @@ interface AppContextType {
   loginWithEmail: (email: string, pass: string) => Promise<void>;
   registerWithEmail: (email: string, pass: string, displayName: string, area?: KuwaitArea) => Promise<void>;
   loginWithGoogleAuth: () => Promise<void>;
+  needsProfileRecovery: boolean;
+  profileRecoveryError: string | null;
+  completeProfileRecovery: (info?: { name?: string; area?: KuwaitArea }) => Promise<void>;
   logout: () => Promise<void>;
   continueAsDemo: () => Promise<boolean>;
   sendPasswordResetEmailAction: (email: string) => Promise<void>;
@@ -272,6 +289,7 @@ interface AppContextType {
   // Daily Hosting Limit & Cooldown state
   hostingLimitRecord: HostingLimitRecord | null;
   serverTimeOffsetMs: number;
+  authoritativeNowMs: number;
   refreshServerTimeOffset: () => Promise<number>;
 
   // Actions
@@ -442,27 +460,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const [currentUser, setCurrentUser] = useState<UserProfile>(GUEST_USER);
+  const [needsProfileRecovery, setNeedsProfileRecovery] = useState<boolean>(false);
+  const [profileRecoveryError, setProfileRecoveryError] = useState<string | null>(null);
   const [isTutorialOpen, setIsTutorialOpen] = useState(false);
   const [tutorialStep, setTutorialStep] = useState(0);
   const [isNewlyRegistered, setIsNewlyRegistered] = useState(false);
   const [isTutorialPreview, setIsTutorialPreview] = useState(false);
 
-  const isAccountBanned = useMemo(() => {
-    if (!currentUser || currentUser.id === 'guest') return false;
-    if (!currentUser.isBanned) return false;
-    if (!currentUser.banExpiresAt) return true; // Permanent ban
-    return new Date(currentUser.banExpiresAt).getTime() > Date.now();
-  }, [currentUser]);
   const [demoPlayers, setDemoPlayers] = useState<UserProfile[]>(MOCK_PLAYERS);
   const [firestorePlayers, setFirestorePlayers] = useState<UserProfile[]>([]);
   const [isPlayersLoading, setIsPlayersLoading] = useState<boolean>(false);
   const [playersError, setPlayersError] = useState<string | null>(null);
   const [playersRefreshKey, setPlayersRefreshKey] = useState<number>(0);
 
+  // Authoritative Moderation State (/userModeration/{uid}) & Admin Moderation Map
+  const [firestoreUserModeration, setFirestoreUserModeration] = useState<UserModerationRecord | null>(null);
+  const [adminModerationMap, setAdminModerationMap] = useState<Record<string, UserModerationRecord>>({});
+
   // Daily Hosting Limit & Cooldown State (authoritative Firestore doc + server clock offset)
   const [firestoreHostingLimitRecord, setFirestoreHostingLimitRecord] = useState<HostingLimitRecord | null>(null);
   const [demoHostingLimitRecord, setDemoHostingLimitRecord] = useState<HostingLimitRecord | null>(null);
   const [serverTimeOffsetMs, setServerTimeOffsetMs] = useState<number>(0);
+
+  const isAccountBanned = useMemo(() => {
+    if (!currentUser || currentUser.id === 'guest') return false;
+    const authoritativeNowMs = Date.now() + serverTimeOffsetMs;
+    const status = evaluateModerationStatus(
+      authStatus === 'authenticated' && !isDemoActive ? firestoreUserModeration : null,
+      currentUser,
+      authoritativeNowMs
+    );
+    return status.isBanned;
+  }, [currentUser, firestoreUserModeration, serverTimeOffsetMs, authStatus, isDemoActive]);
 
   const hostingLimitRecord =
     authStatus === 'authenticated' && !isDemoActive
@@ -607,17 +636,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setPlayersRefreshKey(k => k + 1);
   };
 
-  // Base list of all loaded players before blocking filter
+  // Base list of all loaded players before blocking filter (with admin authoritative moderation overlay when signed in as admin)
   const allKnownPlayers = useMemo(() => {
+    const authoritativeNowMs = Date.now() + serverTimeOffsetMs;
+    const mergedFirestorePlayers =
+      Object.keys(adminModerationMap).length > 0
+        ? firestorePlayers.map((p) => {
+            const modRec = adminModerationMap[p.id] || (p.uid ? adminModerationMap[p.uid] : undefined);
+            return modRec ? mergeModerationIntoProfile(p, modRec, authoritativeNowMs) : p;
+          })
+        : firestorePlayers;
+
     return authStatus === 'authenticated'
-      ? (firestorePlayers.length > 0
+      ? (mergedFirestorePlayers.length > 0
           ? [
-              ...firestorePlayers,
-              ...demoPlayers.filter(m => m.id !== 'user-current' && !firestorePlayers.some(f => f.id === m.id || f.username === m.username))
+              ...mergedFirestorePlayers,
+              ...demoPlayers.filter(m => m.id !== 'user-current' && !mergedFirestorePlayers.some(f => f.id === m.id || f.username === m.username))
             ]
           : demoPlayers.filter(m => m.id !== 'user-current'))
       : demoPlayers;
-  }, [authStatus, firestorePlayers, demoPlayers]);
+  }, [authStatus, firestorePlayers, demoPlayers, adminModerationMap, serverTimeOffsetMs]);
 
   // Authenticated & Demo Mode: Exclude current user, dummy placeholders, and blocked users from normal player discovery and listings
   const players = useMemo(() => {
@@ -731,13 +769,62 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setGamesRefreshKey(k => k + 1);
   };
 
-  // Authenticated Mode reads real Firestore games; Demo Mode reads mock/localStorage games
-  const games = authStatus === 'authenticated' ? firestoreGames : demoGames;
+  // Shared lightweight lifecycle expiration clock (SEC-02):
+  // Ticks every 30s and immediately on tab visibility regain so expired games
+  // vanish from Discovery/Map and lock in Game Detail without needing new snapshots.
+  const [lifecycleClockMs, setLifecycleClockMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const tick = () => setLifecycleClockMs(Date.now());
+    const intervalId = window.setInterval(tick, 30000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        tick();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, []);
 
   // Real-time user-specific games for My Games section
   const [myFirestoreGames, setMyFirestoreGames] = useState<Game[]>([]);
   const [isMyGamesLoading, setIsMyGamesLoading] = useState<boolean>(false);
   const [myGamesError, setMyGamesError] = useState<string | null>(null);
+
+  const authoritativeNowMs = lifecycleClockMs + serverTimeOffsetMs;
+
+  // Trigger deduplicated server-verified auto-completion when a cached active Firestore game crosses endAt
+  useEffect(() => {
+    if (authStatus !== 'authenticated' || isDemoActive || !firebaseUser?.uid || isAccountBanned) {
+      return;
+    }
+    const candidateMap = new Map<string, Game>();
+    for (const g of firestoreGames) candidateMap.set(g.id, g);
+    for (const g of myFirestoreGames) candidateMap.set(g.id, g);
+
+    for (const g of candidateMap.values()) {
+      if (isGameEligibleForAutoCompletionNow(g, authoritativeNowMs)) {
+        syncExpiredGameInFirestore(g.id, g.status, serverTimeOffsetMs).catch(() => {});
+      }
+    }
+  }, [authStatus, isDemoActive, firebaseUser?.uid, isAccountBanned, firestoreGames, myFirestoreGames, authoritativeNowMs, serverTimeOffsetMs]);
+
+  // Authenticated Mode reads live non-expired discoverable Firestore games;
+  // Demo Mode reads local demo games (Discovery/Map tabs also filter expired games dynamically).
+  const activeFirestoreGames = useMemo(() => {
+    return firestoreGames.filter(
+      g =>
+        g.status !== 'Completed' &&
+        g.status !== 'Cancelled' &&
+        g.moderated !== true &&
+        !isGameExpiredKuwait(g, authoritativeNowMs)
+    );
+  }, [firestoreGames, authoritativeNowMs]);
+
+  const games = authStatus === 'authenticated' ? activeFirestoreGames : demoGames;
 
   // Authenticated Mode: real Cloud Firestore games (organized or joined)
   // Demo Mode: isolated local demo games (organized or joined by current demo user)
@@ -1100,47 +1187,73 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [authStatus, firebaseUser?.uid]);
 
+  // Safe minimal non-admin user placeholder while an authenticated user completes profile recovery
+  const buildPendingRecoveryUser = (user: FirebaseUser): UserProfile => ({
+    id: user.uid,
+    uid: user.uid,
+    name: user.displayName || (user.email ? user.email.split('@')[0] : 'Athlete'),
+    username: user.email
+      ? user.email.split('@')[0].toLowerCase().replace(/[^a-z0-9_]/g, '_')
+      : `player_${user.uid.slice(0, 5).toLowerCase()}`,
+    email: user.email || '',
+    avatar: (typeof user.photoURL === 'string' && user.photoURL.trim()) ? user.photoURL.trim() : DEFAULT_GUEST_AVATAR,
+    area: 'Kuwait City',
+    bio: '',
+    favoriteSports: ['Football', 'Padel'],
+    skills: { Football: 'Intermediate', Padel: 'Beginner' },
+    gamesPlayed: 0,
+    gamesHosted: 0,
+    attendanceRate: 100,
+    isOrganizer: false,
+    canOrganize: true,
+    isAdmin: false,
+    privacy: { showAge: true, showPhone: false, allowDirectInvites: true },
+    isDemoUser: false
+  });
+
   // Subscribe to real-time Firebase Auth state
   useEffect(() => {
     const unsubscribe = subscribeToAuthState(async (user) => {
+      // Immediately clear sensitive/admin UI state whenever the authenticated identity changes
+      setAdminModalOpen(false);
+      setSupportDashboardOpen(false);
+      setFirestoreReports([]);
+      setModerationLogs([]);
+      setAdminModerationMap({});
+      setUnreadSupportTicketsCount(0);
+
       if (user) {
         setFirebaseUser(user);
         try {
           const profile = await createOrFetchUserProfile(user);
-          const isEmailAdmin = (user.email || '').toLowerCase().trim() === 'khalidalami5555@gmail.com' && Boolean(user.emailVerified);
-          const isAdmin = isEmailAdmin || (await checkIsAdminInFirestore());
-          setCurrentUser({ ...profile, isAdmin });
+          setNeedsProfileRecovery(false);
+          setProfileRecoveryError(null);
+          setCurrentUser(profile);
           setAuthStatus('authenticated');
           setIsDemoActive(false);
         } catch (err) {
-          console.error('Failed to load profile from Firestore:', err);
-          const isEmailAdmin = (user.email || '').toLowerCase().trim() === 'khalidalami5555@gmail.com' && Boolean(user.emailVerified);
-          const isAdmin = isEmailAdmin || (await checkIsAdminInFirestore());
-          const fallbackProfile: UserProfile = {
-            id: user.uid,
-            uid: user.uid,
-            name: user.displayName || (user.email ? user.email.split('@')[0] : 'Athlete'),
-            username: user.email ? user.email.split('@')[0].toLowerCase().replace(/[^a-z0-9_]/g, '_') : `user_${user.uid.slice(0, 5)}`,
-            email: user.email || '',
-            avatar: user.photoURL || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=300&q=80',
-            area: 'Kuwait City',
-            bio: 'Sports lover on La3ib Kuwait.',
-            favoriteSports: ['Football', 'Padel'],
-            skills: { Football: 'Intermediate', Padel: 'Beginner' },
-            gamesPlayed: 0,
-            gamesHosted: 0,
-            attendanceRate: 100,
-            isOrganizer: false,
-            isAdmin,
-            privacy: { showAge: true, showPhone: false, allowDirectInvites: true },
-            isDemoUser: false
-          };
-          setCurrentUser(fallbackProfile);
+          logAuthErrorSafely('auth_state_profile_init', err);
+          if (isAccountDeletedError(err)) {
+            // Permanently deleted or pending-deletion account: never fall back to recovery or unrestricted session
+            setNeedsProfileRecovery(false);
+            setProfileRecoveryError(null);
+            setFirebaseUser(null);
+            setAuthStatus('unauthenticated');
+            setCurrentUser(GUEST_USER);
+            setIsDemoActive(false);
+            logoutUser().catch(() => {});
+            return;
+          }
+          setNeedsProfileRecovery(true);
+          setProfileRecoveryError(mapFirebaseAuthError(err, language));
+          setCurrentUser(buildPendingRecoveryUser(user));
           setAuthStatus('authenticated');
           setIsDemoActive(false);
         }
       } else {
         setFirebaseUser(null);
+        setNeedsProfileRecovery(false);
+        setProfileRecoveryError(null);
         if (isDemoActive) {
           setAuthStatus('demo');
           setCurrentUser({ ...CURRENT_USER, isDemoUser: true, isAdmin: false });
@@ -1158,40 +1271,151 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const user = await loginWithEmailPassword(email, pass);
     setIsDemoActive(false);
     setFirebaseUser(user);
-    const profile = await createOrFetchUserProfile(user);
-    const isEmailAdmin = (user.email || '').toLowerCase().trim() === 'khalidalami5555@gmail.com' && Boolean(user.emailVerified);
-    const isAdmin = isEmailAdmin || (await checkIsAdminInFirestore());
-    setCurrentUser({ ...profile, isAdmin });
-    setAuthStatus('authenticated');
+    try {
+      const profile = await createOrFetchUserProfile(user);
+      setNeedsProfileRecovery(false);
+      setProfileRecoveryError(null);
+      setCurrentUser(profile);
+      setAuthStatus('authenticated');
+    } catch (err) {
+      logAuthErrorSafely('login_profile_init', err);
+      if (isAccountDeletedError(err)) {
+        await logoutUser().catch(() => {});
+        setFirebaseUser(null);
+        setNeedsProfileRecovery(false);
+        setProfileRecoveryError(null);
+        setCurrentUser(GUEST_USER);
+        setAuthStatus('unauthenticated');
+        throw err;
+      }
+      const profileErr = isProfileInitializationError(err) ? err : new ProfileInitializationError('public_profile', true);
+      setNeedsProfileRecovery(true);
+      setProfileRecoveryError(mapFirebaseAuthError(profileErr, language));
+      setCurrentUser(buildPendingRecoveryUser(user));
+      setAuthStatus('authenticated');
+      throw profileErr;
+    }
   };
 
   const registerWithEmail = async (email: string, pass: string, displayName: string, area?: KuwaitArea) => {
-    const user = await registerWithEmailPassword(email, pass, displayName);
+    const cleanName = displayName.trim();
+    const chosenArea: KuwaitArea = area || 'Salmiya';
+    // Register intended profile metadata BEFORE Firebase Auth triggers onAuthStateChanged
+    setPendingRegistrationProfile(email, {
+      name: cleanName,
+      area: chosenArea
+    });
+
+    let user: FirebaseUser;
+    try {
+      user = await registerWithEmailPassword(email, pass, cleanName);
+    } catch (authErr) {
+      clearPendingRegistrationProfile(email);
+      throw authErr;
+    }
+
     setIsDemoActive(false);
     setFirebaseUser(user);
-    const profile = await createOrFetchUserProfile(user, {
-      name: displayName,
-      area: area || 'Salmiya'
-    });
-    const isEmailAdmin = (user.email || '').toLowerCase().trim() === 'khalidalami5555@gmail.com' && Boolean(user.emailVerified);
-    const isAdmin = isEmailAdmin || (await checkIsAdminInFirestore());
-    setCurrentUser({ ...profile, isAdmin });
-    setAuthStatus('authenticated');
-    setIsNewlyRegistered(true);
+
     try {
-      sessionStorage.setItem('la3ib_just_registered', user.uid);
-    } catch {}
+      const profile = await createOrFetchUserProfile(user, {
+        name: cleanName,
+        area: chosenArea
+      });
+      setNeedsProfileRecovery(false);
+      setProfileRecoveryError(null);
+      setCurrentUser(profile);
+      setAuthStatus('authenticated');
+      setIsNewlyRegistered(true);
+      try {
+        sessionStorage.setItem('la3ib_just_registered', user.uid);
+      } catch {}
+    } catch (err) {
+      logAuthErrorSafely('register_profile_init', err);
+      if (isAccountDeletedError(err)) {
+        await logoutUser().catch(() => {});
+        setFirebaseUser(null);
+        setNeedsProfileRecovery(false);
+        setProfileRecoveryError(null);
+        setCurrentUser(GUEST_USER);
+        setAuthStatus('unauthenticated');
+        throw err;
+      }
+      const profileErr = isProfileInitializationError(err) ? err : new ProfileInitializationError('public_profile', true);
+      setNeedsProfileRecovery(true);
+      setProfileRecoveryError(mapFirebaseAuthError(profileErr, language));
+      setCurrentUser(buildPendingRecoveryUser(user));
+      setAuthStatus('authenticated');
+      throw profileErr;
+    }
   };
 
   const loginWithGoogleAuth = async () => {
     const user = await loginWithGoogle();
     setIsDemoActive(false);
     setFirebaseUser(user);
-    const profile = await createOrFetchUserProfile(user);
-    const isEmailAdmin = (user.email || '').toLowerCase().trim() === 'khalidalami5555@gmail.com' && Boolean(user.emailVerified);
-    const isAdmin = isEmailAdmin || (await checkIsAdminInFirestore());
-    setCurrentUser({ ...profile, isAdmin });
-    setAuthStatus('authenticated');
+    try {
+      const profile = await createOrFetchUserProfile(user);
+      setNeedsProfileRecovery(false);
+      setProfileRecoveryError(null);
+      setCurrentUser(profile);
+      setAuthStatus('authenticated');
+    } catch (err) {
+      logAuthErrorSafely('google_profile_init', err);
+      if (isAccountDeletedError(err)) {
+        await logoutUser().catch(() => {});
+        setFirebaseUser(null);
+        setNeedsProfileRecovery(false);
+        setProfileRecoveryError(null);
+        setCurrentUser(GUEST_USER);
+        setAuthStatus('unauthenticated');
+        throw err;
+      }
+      const profileErr = isProfileInitializationError(err) ? err : new ProfileInitializationError('public_profile', true);
+      setNeedsProfileRecovery(true);
+      setProfileRecoveryError(mapFirebaseAuthError(profileErr, language));
+      setCurrentUser(buildPendingRecoveryUser(user));
+      setAuthStatus('authenticated');
+      throw profileErr;
+    }
+  };
+
+  const completeProfileRecovery = async (info?: { name?: string; area?: KuwaitArea }) => {
+    if (!firebaseUser) {
+      throw new ProfileInitializationError('unknown', false);
+    }
+    setProfileRecoveryError(null);
+    try {
+      const profile = await createOrFetchUserProfile(firebaseUser, {
+        ...(info?.name?.trim() ? { name: info.name.trim() } : {}),
+        ...(info?.area ? { area: info.area } : {})
+      });
+      setNeedsProfileRecovery(false);
+      setProfileRecoveryError(null);
+      setCurrentUser(profile);
+      setAuthStatus('authenticated');
+      if (!profile.onboardingCompleted) {
+        setIsNewlyRegistered(true);
+        try {
+          sessionStorage.setItem('la3ib_just_registered', firebaseUser.uid);
+        } catch {}
+      }
+    } catch (err) {
+      logAuthErrorSafely('profile_recovery', err);
+      if (isAccountDeletedError(err)) {
+        await logoutUser().catch(() => {});
+        setFirebaseUser(null);
+        setNeedsProfileRecovery(false);
+        setProfileRecoveryError(null);
+        setCurrentUser(GUEST_USER);
+        setAuthStatus('unauthenticated');
+        throw err;
+      }
+      const profileErr = isProfileInitializationError(err) ? err : new ProfileInitializationError('public_profile', true);
+      setNeedsProfileRecovery(true);
+      setProfileRecoveryError(mapFirebaseAuthError(profileErr, language));
+      throw profileErr;
+    }
   };
 
   const completeTutorial = async () => {
@@ -1236,7 +1460,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Trigger tutorial automatically ONCE for newly registered users after app is ready
   useEffect(() => {
-    if (authStatus === 'authenticated' && currentUser && currentUser.id && currentUser.id !== 'guest') {
+    if (authStatus === 'authenticated' && !needsProfileRecovery && currentUser && currentUser.id && currentUser.id !== 'guest') {
       const uid = currentUser.uid || currentUser.id;
       let isCompleted = false;
       try {
@@ -1258,7 +1482,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return () => clearTimeout(timer);
       }
     }
-  }, [authStatus, currentUser, isNewlyRegistered, isTutorialOpen]);
+  }, [authStatus, needsProfileRecovery, currentUser, isNewlyRegistered, isTutorialOpen]);
 
   const logout = async () => {
     setIsDemoActive(false);
@@ -1270,9 +1494,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     // Complete teardown of all user-specific state to prevent any stale state leak between accounts
     setFirebaseUser(null);
+    setNeedsProfileRecovery(false);
+    setProfileRecoveryError(null);
     setAuthStatus('unauthenticated');
     setCurrentUser(GUEST_USER);
     setAdminModalOpen(false);
+    setSupportDashboardOpen(false);
+    setUnreadSupportTicketsCount(0);
+    setFirestoreReports([]);
+    setModerationLogs([]);
     setIsTutorialOpen(false);
     setFirestoreFollowingIds(new Set());
     setFirestoreFriendIds(new Set());
@@ -1285,6 +1515,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setFirestoreNotifications([]);
     setFirestoreHostingLimitRecord(null);
     setDemoHostingLimitRecord(null);
+    setFirestoreUserModeration(null);
+    setAdminModerationMap({});
     setSelectedGameForDetail(null);
     setSelectedGameForJoin(null);
     setSelectedPlayerProfile(null);
@@ -1566,38 +1798,59 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const [notificationsModalOpen, setNotificationsModalOpen] = useState(false);
   const [safetyModalOpen, setSafetyModalOpen] = useState(false);
-  const [adminModalOpen, setAdminModalOpen] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    try {
-      if (sessionStorage.getItem('la3ib_open_admin_modal') === 'true') {
-        sessionStorage.removeItem('la3ib_open_admin_modal');
-        return true;
-      }
-    } catch {}
-    return false;
-  });
+  // Never auto-open admin modal from client-controlled sessionStorage flags.
+  const [adminModalOpen, setAdminModalOpen] = useState<boolean>(false);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
     try {
-      if (sessionStorage.getItem('la3ib_open_admin_modal') === 'true') {
-        sessionStorage.removeItem('la3ib_open_admin_modal');
-        setAdminModalOpen(true);
-      }
+      sessionStorage.removeItem('la3ib_open_admin_modal');
     } catch {}
   }, []);
 
   const [supportDashboardOpen, setSupportDashboardOpen] = useState(false);
   const [unreadSupportTicketsCount, setUnreadSupportTicketsCount] = useState(0);
 
-  // Real-time unread support tickets count for authorized administrators
+  // Authoritative real-time subscription to /admins/{uid} (SEC-06).
+  // Immediately revokes UI admin state and closes privileged panels when admin status is revoked.
   useEffect(() => {
-    const userEmail = (firebaseUser?.email || '').toLowerCase().trim();
+    if (!firebaseUser || authStatus !== 'authenticated' || currentUser.isDemoUser) {
+      return;
+    }
+
+    const unsubscribe = subscribeToAdminStatus(
+      firebaseUser.uid,
+      Boolean(firebaseUser.emailVerified),
+      (isActiveAdmin) => {
+        setCurrentUser(prev => {
+          if (prev.uid !== firebaseUser.uid && prev.id !== firebaseUser.uid) return prev;
+          if (Boolean(prev.isAdmin) === isActiveAdmin) return prev;
+          return { ...prev, isAdmin: isActiveAdmin };
+        });
+        if (!isActiveAdmin) {
+          setAdminModalOpen(false);
+          setSupportDashboardOpen(false);
+          setFirestoreReports([]);
+          setModerationLogs([]);
+          setAdminModerationMap({});
+          setUnreadSupportTicketsCount(0);
+        }
+      }
+    );
+
+    return () => {
+      unsubscribe();
+    };
+  }, [firebaseUser?.uid, firebaseUser?.emailVerified, authStatus, currentUser.isDemoUser]);
+
+  // Real-time unread support tickets count strictly for verified /admins/{uid} administrators
+  useEffect(() => {
     const isStaff = Boolean(
       firebaseUser &&
+      firebaseUser.emailVerified &&
       authStatus === 'authenticated' &&
       !currentUser.isDemoUser &&
-      (userEmail === 'khalidalami5555@gmail.com' || currentUser.isAdmin)
+      currentUser.isAdmin
     );
 
     if (!isStaff) {
@@ -1618,7 +1871,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => {
       unsubscribe();
     };
-  }, [authStatus, currentUser.isAdmin, currentUser.isDemoUser, currentUser.email, firebaseUser?.email]);
+  }, [authStatus, currentUser.isAdmin, currentUser.isDemoUser, firebaseUser?.uid, firebaseUser?.emailVerified]);
 
   // Pending game invitation state (for direct URLs /game/:gameId or ?game=:gameId)
   const [pendingInviteGameId, setPendingInviteGameId] = useState<string | null>(() => {
@@ -1730,6 +1983,64 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       unsubscribe();
     };
   }, [authStatus, isDemoActive, firebaseUser?.uid]);
+
+  // Real-time subscription to signed-in user's authoritative /userModeration/{uid} state (SEC-01)
+  useEffect(() => {
+    if (authStatus !== 'authenticated' || isDemoActive || !firebaseUser?.uid) {
+      setFirestoreUserModeration(null);
+      return;
+    }
+
+    let isSubscribed = true;
+    const unsubscribe = subscribeToUserModeration(
+      firebaseUser.uid,
+      (modRecord) => {
+        if (!isSubscribed) return;
+        setFirestoreUserModeration(modRecord);
+        if (modRecord) {
+          setCurrentUser((prev) =>
+            prev.id === 'guest'
+              ? prev
+              : mergeModerationIntoProfile(prev, modRecord, Date.now() + serverTimeOffsetMs)
+          );
+        }
+      },
+      (err) => {
+        if (!isSubscribed) return;
+        console.warn('[AppContext] User moderation listener error:', err);
+      }
+    );
+
+    return () => {
+      isSubscribed = false;
+      unsubscribe();
+    };
+  }, [authStatus, isDemoActive, firebaseUser?.uid, serverTimeOffsetMs]);
+
+  // Admin-only real-time subscription to /userModeration records so Admin Panel sees authoritative status & private reasons
+  useEffect(() => {
+    if (authStatus !== 'authenticated' || isDemoActive || !firebaseUser?.uid || !currentUser.isAdmin) {
+      setAdminModerationMap({});
+      return;
+    }
+
+    let isSubscribed = true;
+    const unsubscribe = subscribeToAllUserModeration(
+      (recordsByUserId) => {
+        if (!isSubscribed) return;
+        setAdminModerationMap(recordsByUserId);
+      },
+      (err) => {
+        if (!isSubscribed) return;
+        console.warn('[AppContext] Admin moderation directory listener error:', err);
+      }
+    );
+
+    return () => {
+      isSubscribed = false;
+      unsubscribe();
+    };
+  }, [authStatus, isDemoActive, firebaseUser?.uid, currentUser.isAdmin]);
 
   // Sync authoritative server time on mount and whenever Create Game modal opens
   useEffect(() => {
@@ -2064,7 +2375,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw new Error('Game not found.');
       }
 
-      if (target.status === 'Cancelled' || target.status === 'Completed' || isGameExpiredKuwait(target)) {
+      if (target.status === 'Cancelled' || target.status === 'Completed' || target.moderated === true || isGameExpiredKuwait(target, authoritativeNowMs)) {
         throw new Error(language === 'ar' ? 'هذه المباراة انتهت أو ألغيت ولا يمكن الانضمام إليها.' : 'This game has ended or was cancelled and cannot be joined.');
       }
 
@@ -2096,7 +2407,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // AUTHENTICATED MODE: Persist atomically to Cloud Firestore
       if (firebaseUser && !isDemoActive) {
         console.log('[AppContext] Executing Firestore join transaction for game:', gameId);
-        const updatedGame = await joinGameInFirestore(gameId, newParticipant);
+        const updatedGame = await joinGameInFirestore(gameId, newParticipant, serverTimeOffsetMs);
         
         // Update local state, My Games, and selected detail modal with updated game
         setFirestoreGames(prev =>
@@ -2213,7 +2524,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       throw new Error('The game organizer cannot leave the game.');
     }
 
-    if (target.status === 'Cancelled' || target.status === 'Completed' || isGameExpiredKuwait(target)) {
+    if (target.status === 'Cancelled' || target.status === 'Completed' || target.moderated === true || isGameExpiredKuwait(target, authoritativeNowMs)) {
       throw new Error(language === 'ar' ? 'هذه المباراة انتهت أو ألغيت وهي للعرض فقط.' : 'This game has ended or was cancelled and is read-only.');
     }
 
@@ -2225,7 +2536,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // AUTHENTICATED MODE: Persist atomically to Cloud Firestore
     if (firebaseUser && !isDemoActive) {
       console.log('[AppContext] Executing Firestore leave transaction for game:', gameId);
-      const updatedGame = await leaveGameInFirestore(gameId, effectiveUserId);
+      const updatedGame = await leaveGameInFirestore(gameId, effectiveUserId, serverTimeOffsetMs);
 
       // Update local state and selected detail modal with updated game
       setFirestoreGames(prev =>
@@ -2274,10 +2585,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Chat message
   const sendChatMessage = async (gameId: string, text: string, isAnnouncement: boolean = false): Promise<void> => {
     if (!text.trim()) return;
+    if (isAccountBanned) {
+      throw new Error(language === 'ar' ? 'تم تعليق حسابك ولا يمكنك إرسال رسائل في الدردشة.' : 'Your account is currently suspended and restricted from sending messages.');
+    }
 
-    // Game Status Check: Cancelled and Completed games are read-only
+    // Game Status Check: Cancelled, Completed, and expired games are read-only
     const targetGame = games.find(g => g.id === gameId) || (myGames && myGames.find(g => g.id === gameId));
-    if (targetGame && !currentUser.isAdmin && (targetGame.status === 'Cancelled' || targetGame.status === 'Completed' || isGameExpiredKuwait(targetGame))) {
+    if (targetGame && !currentUser.isAdmin && (targetGame.status === 'Cancelled' || targetGame.status === 'Completed' || targetGame.moderated === true || isGameExpiredKuwait(targetGame, authoritativeNowMs))) {
       throw new Error(language === 'ar' ? 'المباراة منتهية أو ملغاة. إرسال الرسائل معطل.' : 'This game has ended or was cancelled. Sending messages is disabled.');
     }
 
@@ -2924,13 +3238,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (target.status === 'Cancelled') {
       throw new Error(language === 'ar' ? 'هذه المباراة ملغاة بالفعل.' : 'This game is already cancelled.');
     }
-    if (target.status === 'Completed' || isGameExpiredKuwait(target)) {
+    if (target.status === 'Completed' || target.moderated === true || isGameExpiredKuwait(target, authoritativeNowMs)) {
       throw new Error(language === 'ar' ? 'لا يمكن إلغاء مباراة مكتملة أو منتهية.' : 'Cannot cancel a completed or ended game.');
     }
 
     if (authStatus === 'authenticated' && !isDemoActive && firebaseUser) {
       try {
-        const cancelled = await cancelGameInFirestore(gameId, firebaseUser.uid, reason);
+        const cancelled = await cancelGameInFirestore(gameId, firebaseUser.uid, reason, serverTimeOffsetMs);
         setFirestoreGames(prev => prev.map(g => g.id === gameId ? cancelled : g));
         setMyFirestoreGames(prev => prev.map(g => g.id === gameId ? cancelled : g));
         if (selectedGameForDetail && selectedGameForDetail.id === gameId) {
@@ -3009,9 +3323,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
 
+    if (target && (target.status === 'Cancelled' || target.status === 'Completed' || target.moderated === true || isGameExpiredKuwait(target, authoritativeNowMs))) {
+      throw new Error(language === 'ar' ? 'هذه المباراة منتهية أو ملغاة ولا يمكن تعديلها.' : 'This game has ended or was cancelled and cannot be edited.');
+    }
+
     if (authStatus === 'authenticated' && !isDemoActive && firebaseUser) {
       try {
-        const updated = await updateGameInFirestore(gameId, updates, firebaseUser.uid);
+        const updated = await updateGameInFirestore(gameId, updates, firebaseUser.uid, serverTimeOffsetMs);
         setFirestoreGames(prev => prev.map(g => g.id === gameId ? updated : g));
         setMyFirestoreGames(prev => prev.map(g => g.id === gameId ? updated : g));
         if (selectedGameForDetail && selectedGameForDetail.id === gameId) {
@@ -3494,8 +3812,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (isAccountBanned) {
       throw new Error('Your account is currently suspended and restricted from updating profile details.');
     }
-    // Strip privileged fields that cannot be self-assigned by a normal user
-    const { isAdmin: _omitAdmin, role: _omitRole, canOrganize: _omitOrganize, ...safeUpdates } = updates as any;
+    // Strip privileged & moderation fields that cannot be self-assigned by a normal user
+    const {
+      isAdmin: _omitAdmin,
+      role: _omitRole,
+      canOrganize: _omitOrganize,
+      isBanned: _omitBanned,
+      isSuspended: _omitSuspended,
+      banReason: _omitBanReason,
+      banExpiresAt: _omitBanExpiresAt,
+      bannedAt: _omitBannedAt,
+      bannedBy: _omitBannedBy,
+      ...safeUpdates
+    } = updates as any;
+    const previousUser = currentUser;
     setCurrentUser(prev => {
       const next = { ...prev, ...safeUpdates, isAdmin: prev.isAdmin };
       if (authStatus !== 'authenticated' || isDemoActive) {
@@ -3512,6 +3842,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         await updateUserProfileInFirestore(firebaseUser.uid, safeUpdates);
       } catch (err) {
+        // Restore previous valid user state (e.g., previous avatar/profile) on Firestore failure
+        setCurrentUser(previousUser);
         console.error('Failed to sync updated profile to Firestore:', err);
         throw err;
       }
@@ -3700,6 +4032,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (effectiveUserId === hostId) {
       throw new Error('Host cannot request a payment link from themselves.');
     }
+    if (
+      targetGame.status === 'Cancelled' ||
+      targetGame.status === 'Completed' ||
+      targetGame.moderated === true ||
+      isGameExpiredKuwait(targetGame, authoritativeNowMs)
+    ) {
+      throw new Error(language === 'ar' ? 'انتهت هذه المباراة ولا يمكن طلب رابط دفع جديد.' : 'This game has ended or was cancelled. New payment link requests are disabled.');
+    }
 
     if (authStatus === 'authenticated' && !isDemoActive && firebaseUser) {
       const created = await requestPaymentLinkInFirestore({
@@ -3852,7 +4192,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setDemoPlayers(updateFn);
         return true;
       } catch (err) {
-        console.warn('[Rating] Fallback to local rating state:', err);
+        // SEC-03: Never fabricate local success when authoritative Firestore rating write is rejected
+        setDemoRatings(prev => {
+          const gameRatings = { ...(prev[gameId] || {}) };
+          delete gameRatings[targetUserId];
+          return { ...prev, [gameId]: gameRatings };
+        });
+        throw err;
       }
     }
 
@@ -4053,6 +4399,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         loginWithEmail,
         registerWithEmail,
         loginWithGoogleAuth,
+        needsProfileRecovery,
+        profileRecoveryError,
+        completeProfileRecovery,
         logout,
         continueAsDemo,
         sendPasswordResetEmailAction,
@@ -4104,6 +4453,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         unreadSupportTicketsCount,
         hostingLimitRecord,
         serverTimeOffsetMs,
+        authoritativeNowMs,
         refreshServerTimeOffset,
         bookCourtViaLi3ib,
         postBookingAsGame,

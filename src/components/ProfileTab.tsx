@@ -34,7 +34,8 @@ import {
 import { SettingsView } from './SettingsView';
 import { BrandedLoader } from './BrandedLoader';
 import { SportType, SkillLevel, KuwaitArea, PlayerActivityStats, resolvePlayerAvatar, getSportLabel, getSkillLabel, formatPlayerRating } from '../types';
-import { isFirebaseConfigured, uploadUserProfilePicture, compressImageClient, validateUsername, mapFirebaseAuthError } from '../lib/firebase';
+import { isFirebaseConfigured, uploadUserProfilePicture, deleteUserStorageObject, validateUsername, mapFirebaseAuthError } from '../lib/firebase';
+import { validateUploadFile, sanitizeRenderableImageUrl } from '../lib/storageSecurity';
 
 const SPORT_ICONS: Record<SportType, string> = {
   Football: '',
@@ -109,13 +110,20 @@ export const ProfileTab: React.FC = () => {
     if (!file) return;
     e.target.value = '';
 
-    const isImage = file.type.startsWith('image/') || /\.(jpe?g|png|webp|gif|heic|bmp)$/i.test(file.name);
-    if (!isImage) {
-      setSaveError(t('Invalid file type. Please choose a valid image (JPEG, PNG, WEBP).', 'نوع الملف غير صالح. يرجى اختيار صورة صالحة.'));
+    const validation = validateUploadFile(file, 'banner');
+    if (!validation.valid) {
+      setSaveError(t(
+        validation.error || 'Invalid file type. Only JPEG, PNG, and WebP images are supported.',
+        validation.errorAr || 'نوع الملف غير صالح. يُسمح فقط بصور JPEG وPNG وWebP.'
+      ));
       return;
     }
-    if (file.size > 15 * 1024 * 1024) {
-      setSaveError(t('Banner image must be under 15MB.', 'يجب ألا يتجاوز حجم الغلاف ١٥ ميغابايت.'));
+
+    if (!isFirebaseConfigured || authStatus !== 'authenticated') {
+      setSaveError(t(
+        'Please sign in to your account to upload a profile banner.',
+        'يرجى تسجيل الدخول إلى حسابك لرفع صورة الغلاف.'
+      ));
       return;
     }
 
@@ -124,7 +132,7 @@ export const ProfileTab: React.FC = () => {
     try {
       await updateUserBanner(file);
     } catch (err: any) {
-      setSaveError(err?.message || 'Failed to upload banner.');
+      setSaveError(err?.message || t('Failed to upload banner. Your previous banner was kept.', 'فشل رفع الغلاف. تم الاحتفاظ بالغلاف السابق.'));
     } finally {
       setIsUploadingBanner(false);
     }
@@ -258,33 +266,45 @@ export const ProfileTab: React.FC = () => {
     if (!file) return;
     e.target.value = '';
 
-    const isImage = file.type.startsWith('image/') || /\.(jpe?g|png|webp|gif|heic|bmp)$/i.test(file.name);
-    if (!isImage) {
-      setSaveError(t('Invalid file type. Please choose a valid image (JPEG, PNG, WEBP, GIF).', 'نوع الملف غير صالح. يرجى اختيار صورة صالحة.'));
+    const validation = validateUploadFile(file, 'avatar');
+    if (!validation.valid) {
+      setSaveError(t(
+        validation.error || 'Invalid file type. Only JPEG, PNG, and WebP images are supported.',
+        validation.errorAr || 'نوع الملف غير صالح. يُسمح فقط بصور JPEG وPNG وWebP.'
+      ));
       return;
     }
 
-    if (file.size > 10 * 1024 * 1024) {
-      setSaveError(t('Image must be under 10MB.', 'يجب ألا يتجاوز حجم الصورة ١٠ ميغابايت.'));
+    if (!isFirebaseConfigured || authStatus !== 'authenticated') {
+      setSaveError(t(
+        'Please sign in to your account to upload a profile picture.',
+        'يرجى تسجيل الدخول إلى حسابك لرفع الصورة الشخصية.'
+      ));
       return;
     }
 
     setIsUploadingAvatar(true);
     setSaveError(null);
+    let uploadedUrl: string | null = null;
     try {
-      const userId = currentUser.uid || currentUser.id;
-      if (isFirebaseConfigured && authStatus === 'authenticated') {
-        const downloadUrl = await uploadUserProfilePicture(file, userId);
-        await updateCurrentUserProfile({ avatar: downloadUrl });
-      } else {
-        const { dataUrl } = await compressImageClient(file, 400, 0.82);
-        await updateCurrentUserProfile({ avatar: dataUrl });
-      }
+      const userId = firebaseUser?.uid || currentUser.uid || currentUser.id;
+      uploadedUrl = await uploadUserProfilePicture(file, userId);
+      await updateCurrentUserProfile({ avatar: uploadedUrl });
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 3000);
     } catch (err: any) {
+      if (uploadedUrl) {
+        // Clean up orphaned Storage object if Firestore profile sync failed
+        await deleteUserStorageObject(uploadedUrl).catch(() => {});
+      }
       console.error('Failed to upload avatar:', err);
-      setSaveError(t('Could not upload profile picture. Please try another image.', 'فشل تحميل الصورة الشخصية. يرجى تجربة صورة أخرى.'));
+      setSaveError(
+        err?.message ||
+        t(
+          'Could not upload profile picture. Your previous avatar was kept.',
+          'فشل تحميل الصورة الشخصية. تم الاحتفاظ بصورتك السابقة.'
+        )
+      );
     } finally {
       setIsUploadingAvatar(false);
     }
@@ -428,6 +448,7 @@ export const ProfileTab: React.FC = () => {
     ])
   );
   const unratedSports = AVAILABLE_SPORTS.filter(s => !activeSkillsList.includes(s));
+  const safeBannerUrl = sanitizeRenderableImageUrl(currentUser.bannerUrl, 'banner', '');
 
   return (
     <div className="max-w-4xl mx-auto space-y-6">
@@ -527,9 +548,9 @@ export const ProfileTab: React.FC = () => {
       <div className="relative rounded-3xl overflow-hidden bg-white dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E] transition-colors">
         {/* Banner Surface */}
         <div className="h-36 sm:h-44 relative w-full overflow-hidden bg-slate-900">
-          {currentUser.bannerUrl ? (
+          {safeBannerUrl ? (
             <img 
-              src={currentUser.bannerUrl} 
+              src={safeBannerUrl} 
               alt={currentUser.name} 
               className="w-full h-full object-cover" 
             />
@@ -538,7 +559,7 @@ export const ProfileTab: React.FC = () => {
           )}
 
           {/* Contrast scrim overlay only when a custom banner image is present */}
-          {currentUser.bannerUrl && (
+          {safeBannerUrl && (
             <div className="absolute inset-0 bg-gradient-to-b from-black/50 via-transparent to-black/30 pointer-events-none" />
           )}
 
@@ -561,7 +582,7 @@ export const ProfileTab: React.FC = () => {
             </button>
 
             {/* Remove custom banner button */}
-            {currentUser.bannerUrl && (
+            {safeBannerUrl && (
               <button
                 type="button"
                 onClick={handleRemoveBanner}
@@ -579,7 +600,7 @@ export const ProfileTab: React.FC = () => {
               type="file" 
               ref={bannerInputRef} 
               onChange={handleBannerFileChange} 
-              accept="image/*" 
+              accept="image/jpeg,image/png,image/webp" 
               className="hidden" 
             />
 
@@ -647,7 +668,7 @@ export const ProfileTab: React.FC = () => {
                   type="file" 
                   ref={fileInputRef}
                   onChange={handleAvatarFileChange}
-                  accept="image/*"
+                  accept="image/jpeg,image/png,image/webp"
                   className="hidden" 
                 />
                 <span className="absolute bottom-1 right-1 w-3.5 h-3.5 sm:w-4 sm:h-4 rounded-full bg-[#05BCD1] border-2 border-white dark:border-[#06135B]" />

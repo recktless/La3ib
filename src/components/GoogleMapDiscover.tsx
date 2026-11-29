@@ -7,8 +7,10 @@ import {
 } from '@vis.gl/react-google-maps';
 import { Game, getSportLabel, getKuwaitAreaLabel, formatTimeRange12Hour } from '../types';
 import { resolveGameLocation, formatLatLngDisplay } from '../lib/location';
+import { isGameExpiredKuwait } from '../lib/gameLifecycle';
 import { MapPin, Navigation, ExternalLink, Users, Calendar, Clock } from 'lucide-react';
-import { GOOGLE_MAPS_API_KEY, KUWAIT_DEFAULT_CENTER, KUWAIT_DEFAULT_ZOOM } from './MapLocationPicker';
+import { KUWAIT_DEFAULT_CENTER, KUWAIT_DEFAULT_ZOOM } from './MapLocationPicker';
+import { getGoogleMapsApiKey } from '../lib/mapsConfig';
 
 const GoogleMapsAPIProvider = APIProvider as React.ComponentType<any>;
 
@@ -17,6 +19,7 @@ interface GoogleMapDiscoverProps {
   onSelectGame: (game: Game) => void;
   language: 'en' | 'ar';
   t: (en: string, ar: string) => string;
+  authoritativeNowMs?: number;
 }
 
 function MapPanController({ targetCenter }: { targetCenter: { lat: number; lng: number } | null }) {
@@ -33,15 +36,24 @@ export const GoogleMapDiscover: React.FC<GoogleMapDiscoverProps> = ({
   games,
   onSelectGame,
   language,
-  t
+  t,
+  authoritativeNowMs
 }) => {
+  const effectiveMapsApiKey = getGoogleMapsApiKey();
   const [selectedGame, setSelectedGame] = useState<Game | null>(null);
+  const nowMs = authoritativeNowMs ?? Date.now();
 
-  // Filter games: only discoverable, non-private, non-cancelled games with valid coordinates
+  // Filter games: only discoverable, non-private, non-cancelled, non-completed, non-expired games with valid coordinates
   const discoverableGames = useMemo(() => {
     return games
       .filter((g) => {
-        if (g.visibility === 'Private' || g.status === 'Cancelled' || g.moderated === true) {
+        if (
+          g.visibility === 'Private' ||
+          g.status === 'Cancelled' ||
+          g.status === 'Completed' ||
+          g.moderated === true ||
+          isGameExpiredKuwait(g, nowMs)
+        ) {
           return false;
         }
         const hasLatLng = typeof g.latitude === 'number' && typeof g.longitude === 'number' && !isNaN(g.latitude) && !isNaN(g.longitude);
@@ -58,7 +70,13 @@ export const GoogleMapDiscover: React.FC<GoogleMapDiscoverProps> = ({
           mapsUrl: resolved.mapsUrl
         };
       });
-  }, [games]);
+  }, [games, nowMs]);
+
+  React.useEffect(() => {
+    if (selectedGame && !discoverableGames.some(item => item.game.id === selectedGame.id)) {
+      setSelectedGame(null);
+    }
+  }, [selectedGame, discoverableGames]);
 
   const targetCenter = useMemo(() => {
     if (!selectedGame) return null;
@@ -69,47 +87,65 @@ export const GoogleMapDiscover: React.FC<GoogleMapDiscoverProps> = ({
   return (
     <div className="relative w-full h-[580px] bg-white dark:bg-[#0B1120] border border-slate-200 dark:border-[#22304E] rounded-2xl overflow-hidden flex flex-col md:flex-row">
       <div className="relative flex-1 h-full min-h-[300px]">
-        <GoogleMapsAPIProvider 
-          apiKey={GOOGLE_MAPS_API_KEY} 
-          internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
-        >
-          <Map
-            defaultCenter={KUWAIT_DEFAULT_CENTER}
-            defaultZoom={KUWAIT_DEFAULT_ZOOM}
-            mapId="DEMO_MAP_ID"
-            disableDefaultUI={false}
-            gestureHandling="greedy"
-            style={{ width: '100%', height: '100%' }}
+        {effectiveMapsApiKey ? (
+          <GoogleMapsAPIProvider 
+            apiKey={effectiveMapsApiKey} 
+            internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
           >
-            <MapPanController targetCenter={targetCenter} />
+            <Map
+              defaultCenter={KUWAIT_DEFAULT_CENTER}
+              defaultZoom={KUWAIT_DEFAULT_ZOOM}
+              mapId="DEMO_MAP_ID"
+              disableDefaultUI={false}
+              gestureHandling="greedy"
+              style={{ width: '100%', height: '100%' }}
+            >
+              <MapPanController targetCenter={targetCenter} />
 
-            {discoverableGames.map(({ game, lat, lng }) => {
-              const isSelected = selectedGame?.id === game.id;
-              return (
-                <Marker
-                  key={game.id}
-                  position={{ lat, lng }}
-                  title={`${game.title} - ${game.courtName}`}
-                  onClick={() => setSelectedGame(game)}
-                  zIndex={isSelected ? 99 : 10}
-                />
-              );
-            })}
-          </Map>
+              {discoverableGames.map(({ game, lat, lng }) => {
+                const isSelected = selectedGame?.id === game.id;
+                return (
+                  <Marker
+                    key={game.id}
+                    position={{ lat, lng }}
+                    title={`${game.title} - ${game.courtName}`}
+                    onClick={() => setSelectedGame(game)}
+                    zIndex={isSelected ? 99 : 10}
+                  />
+                );
+              })}
+            </Map>
 
-          {/* Map Top Badge */}
-          <div className="absolute top-4 left-4 bg-white/95 dark:bg-[#131C31]/95 px-3 py-2 rounded-xl border border-slate-200 dark:border-[#22304E] text-xs text-slate-700 dark:text-slate-300 pointer-events-none z-10">
-            <div className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-white">
-              <Navigation className="w-3.5 h-3.5 text-[#1246DF] dark:text-[#05BCD1]" />
-              <span>{t('Kuwait Google Maps Radar', 'خريطة جوجل لمباريات الكويت')}</span>
+            {/* Map Top Badge */}
+            <div className="absolute top-4 left-4 bg-white/95 dark:bg-[#131C31]/95 px-3 py-2 rounded-xl border border-slate-200 dark:border-[#22304E] text-xs text-slate-700 dark:text-slate-300 pointer-events-none z-10">
+              <div className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-white">
+                <Navigation className="w-3.5 h-3.5 text-[#1246DF] dark:text-[#05BCD1]" />
+                <span>{t('Kuwait Google Maps Radar', 'خريطة جوجل لمباريات الكويت')}</span>
+              </div>
+              <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                {discoverableGames.length === 1
+                  ? t('1 game with verified coordinates on map', 'مباراة واحدة محددة على الخريطة')
+                  : t(`${discoverableGames.length} games available on Google Maps`, `${discoverableGames.length} مباريات متاحة على الخريطة`)}
+              </p>
             </div>
-            <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
-              {discoverableGames.length === 1
-                ? t('1 game with verified coordinates on map', 'مباراة واحدة محددة على الخريطة')
-                : t(`${discoverableGames.length} games available on Google Maps`, `${discoverableGames.length} مباريات متاحة على الخريطة`)}
+          </GoogleMapsAPIProvider>
+        ) : (
+          <div
+            data-testid="maps-unavailable-fallback"
+            className="w-full h-full flex flex-col items-center justify-center p-6 text-center bg-slate-50 dark:bg-[#0B1120]"
+          >
+            <MapPin className="w-8 h-8 text-[#1246DF] dark:text-[#05BCD1] mb-2 opacity-80" />
+            <p className="text-sm font-bold text-slate-900 dark:text-white">
+              {t('Interactive Google Map is unavailable', 'خريطة جوجل التفاعلية غير متاحة')}
+            </p>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-sm">
+              {t(
+                'Google Maps API key is not configured in this environment.',
+                'مفتاح خرائط جوجل غير مهيأ في هذه البيئة.'
+              )}
             </p>
           </div>
-        </GoogleMapsAPIProvider>
+        )}
       </div>
 
       {/* Selected Game Sidebar / Drawer */}

@@ -1,0 +1,925 @@
+/**
+ * Shared Authoritative Backend Administrative Operations (SEC-06, SEC-07, SEC-11)
+ *
+ * Used identically by both Node.js Express (`server.ts`) and Cloudflare Pages Functions
+ * (`functions/api/admin/[[path]].ts`) so both runtimes enforce the exact same security guarantees:
+ * - Authoritative Firebase Auth + `/admins/{uid}` check (ZERO Coming Soon bypass, ZERO hardcoded email)
+ * - Acting admin UID always derived exclusively from verified Firebase ID token
+ * - Rejects spoofed privileged identity fields & mass-assignment
+ * - Protects active administrators from being banned, deleted, or restricted by API calls
+ * - Real `/accountLifecycle/{uid}` resurrection-prevention tombstone + Firestore cleanup + optional
+ *   Firebase Auth deletion/disablement via Identity Toolkit Admin REST API
+ * - Immutable `/moderationLogs` audit trail
+ */
+
+import { moderateText } from './contentModeration';
+import {
+  canAdminTransitionPayment,
+  normalizePaymentStatus,
+  type CanonicalPaymentStatus
+} from './paymentSecurity';
+import {
+  cleanupFirebaseAuthUser,
+  decodeFirestoreDocumentFields,
+  DEFAULT_FIREBASE_PROJECT_ID,
+  DEFAULT_FIRESTORE_DATABASE_ID,
+  encodeFirestoreFields,
+  getFirestoreRestBaseUrl,
+  requireAuthorizedAdmin,
+  verifyAdminInFirestoreRest,
+  type VerifyFirebaseTokenOptions
+} from './serverAuth';
+
+export interface AdminActionContext {
+  action: string;
+  authHeader: string | null | undefined;
+  body: Record<string, any>;
+  projectId?: string;
+  databaseId?: string;
+  firebaseApiKey?: string;
+  serviceAccountJson?: string;
+  fetchImpl?: typeof fetch;
+  jwksOverride?: VerifyFirebaseTokenOptions['jwksOverride'];
+  checkLiveAccountStatus?: boolean;
+}
+
+export interface AdminActionResponse {
+  status: number;
+  body: Record<string, any>;
+}
+
+const VALID_RESOURCE_ID_RE = /^[A-Za-z0-9_-]{3,128}$/;
+
+const SPOOFABLE_IDENTITY_KEYS = [
+  'adminUid',
+  'adminId',
+  'moderatorId',
+  'actingAdminId',
+  'callerUid',
+  'isAdmin',
+  'role',
+  'bypassToken',
+  'comingSoonToken'
+];
+
+const ALLOWED_ADMIN_ACTIONS = new Set([
+  'ban-player',
+  'unban-player',
+  'delete-player',
+  'edit-game',
+  'cancel-game',
+  'delete-game',
+  'moderate-player-profile',
+  'set-organizing-status',
+  'update-payment',
+  'verify-admin'
+]);
+
+const PROHIBITED_PROFILE_FIELDS = new Set([
+  'email',
+  'phone',
+  'password',
+  'age',
+  'privacy',
+  'uid',
+  'id',
+  'role',
+  'isAdmin',
+  'isBanned',
+  'banReason',
+  'banExpiresAt',
+  'banType',
+  'bannedAt',
+  'bannedBy',
+  'canOrganize',
+  'hostingRestricted',
+  'hostingRestrictedReason',
+  'hostingRestrictedUntil',
+  'hostingRestrictedAt',
+  'hostingRestrictedBy',
+  'moderationVersion'
+]);
+
+const ALLOWED_PROFILE_MODERATION_FIELDS = new Set([
+  'name',
+  'nameAr',
+  'username',
+  'bio',
+  'avatar',
+  'favoriteSports',
+  'skills'
+]);
+
+const ALLOWED_GAME_EDIT_FIELDS = new Set([
+  'title',
+  'description',
+  'sport',
+  'date',
+  'time',
+  'duration',
+  'location',
+  'area',
+  'maxPlayers',
+  'price',
+  'skillLevel',
+  'gender',
+  'minAge',
+  'maxAge',
+  'status',
+  'latitude',
+  'longitude',
+  'endAt'
+]);
+
+function isValidResourceId(value: unknown): value is string {
+  return typeof value === 'string' && VALID_RESOURCE_ID_RE.test(value.trim());
+}
+
+function findSpoofedIdentityKeys(body: Record<string, any>): string[] {
+  return SPOOFABLE_IDENTITY_KEYS.filter((k) => Object.prototype.hasOwnProperty.call(body, k));
+}
+
+function sanitizeReason(reason: unknown, fallback: string): string {
+  if (typeof reason !== 'string') return fallback;
+  const trimmed = reason.trim();
+  if (!trimmed) return fallback;
+  return trimmed.slice(0, 500);
+}
+
+async function isTargetActiveAdmin(
+  targetUserId: string,
+  adminBearerToken: string,
+  projectId: string,
+  databaseId: string,
+  fetchImpl: typeof fetch
+): Promise<{ isAdmin: boolean; checkFailed?: boolean }> {
+  const res = await verifyAdminInFirestoreRest({
+    uid: targetUserId,
+    bearerToken: adminBearerToken,
+    projectId,
+    databaseId,
+    fetchImpl
+  });
+  if (res.isAdmin) {
+    return { isAdmin: true };
+  }
+  if (res.code === 'ADMIN_CHECK_UNAVAILABLE') {
+    return { isAdmin: false, checkFailed: true };
+  }
+  return { isAdmin: false };
+}
+
+async function writeFirestoreDocRest(
+  url: string,
+  bearerToken: string,
+  fieldsObj: Record<string, any>,
+  fetchImpl: typeof fetch
+): Promise<boolean> {
+  try {
+    const res = await fetchImpl(url, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${bearerToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ fields: encodeFirestoreFields(fieldsObj) })
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function patchFirestoreDocFieldsRest(
+  url: string,
+  bearerToken: string,
+  fieldsObj: Record<string, any>,
+  fetchImpl: typeof fetch
+): Promise<boolean> {
+  try {
+    const fieldPaths = Object.keys(fieldsObj).filter((k) => fieldsObj[k] !== undefined);
+    const maskParams = fieldPaths.map((p) => `updateMask.fieldPaths=${encodeURIComponent(p)}`).join('&');
+    const targetUrl = maskParams ? `${url}?${maskParams}` : url;
+    const res = await fetchImpl(targetUrl, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${bearerToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ fields: encodeFirestoreFields(fieldsObj) })
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function deleteFirestoreDocRest(
+  url: string,
+  bearerToken: string,
+  fetchImpl: typeof fetch
+): Promise<'deleted' | 'not_found' | 'failed'> {
+  try {
+    const res = await fetchImpl(url, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${bearerToken}`
+      }
+    });
+    if (res.ok) return 'deleted';
+    if (res.status === 404) return 'not_found';
+    return 'failed';
+  } catch {
+    return 'failed';
+  }
+}
+
+async function getFirestoreDocRest(
+  url: string,
+  bearerToken: string,
+  fetchImpl: typeof fetch
+): Promise<{ status: 'found'; data: Record<string, any> } | { status: 'not_found' } | { status: 'failed' }> {
+  try {
+    const res = await fetchImpl(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${bearerToken}`,
+        Accept: 'application/json'
+      }
+    });
+    if (res.status === 404) return { status: 'not_found' };
+    if (!res.ok) return { status: 'failed' };
+    const body = (await res.json()) as { fields?: Record<string, any> };
+    return { status: 'found', data: decodeFirestoreDocumentFields(body?.fields) };
+  } catch {
+    return { status: 'failed' };
+  }
+}
+
+async function appendAuditLogRest(
+  baseUrl: string,
+  bearerToken: string,
+  entry: {
+    action: string;
+    targetId: string;
+    targetType: 'user' | 'game' | 'support' | 'payment';
+    targetName?: string;
+    moderatorId: string;
+    moderatorName: string;
+    reason: string;
+    outcome: 'success' | 'partial' | 'failed';
+    previousState?: string;
+    updatedState?: string;
+    details?: string;
+  },
+  fetchImpl: typeof fetch
+): Promise<boolean> {
+  try {
+    const nowIso = new Date().toISOString();
+    const res = await fetchImpl(`${baseUrl}/moderationLogs`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${bearerToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        fields: encodeFirestoreFields({
+          action: entry.action,
+          targetId: entry.targetId,
+          targetType: entry.targetType,
+          targetName: entry.targetName || entry.targetId,
+          moderatorId: entry.moderatorId,
+          moderatorName: entry.moderatorName,
+          reason: entry.reason,
+          outcome: entry.outcome,
+          previousState: entry.previousState || '',
+          updatedState: entry.updatedState || '',
+          details: entry.details || '',
+          createdAt: nowIso
+        })
+      })
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function executeAdminAction(ctx: AdminActionContext): Promise<AdminActionResponse> {
+  const action = (ctx.action || '').replace(/^\/+|\/+$/g, '').trim();
+  const projectId = ctx.projectId || DEFAULT_FIREBASE_PROJECT_ID;
+  const databaseId = ctx.databaseId || DEFAULT_FIRESTORE_DATABASE_ID;
+  const fetchImpl = ctx.fetchImpl || fetch;
+
+  if (!ALLOWED_ADMIN_ACTIONS.has(action)) {
+    return {
+      status: 404,
+      body: { success: false, code: 'UNKNOWN_ADMIN_ACTION', error: `Unknown administrator action: ${action || '(empty)'}` }
+    };
+  }
+
+  // 1. Authoritative Authentication & Admin Registry Verification
+  const adminAuth = await requireAuthorizedAdmin(ctx.authHeader, {
+    projectId,
+    databaseId,
+    firebaseApiKey: ctx.firebaseApiKey,
+    fetchImpl,
+    jwksOverride: ctx.jwksOverride,
+    checkLiveAccountStatus: ctx.checkLiveAccountStatus ?? Boolean(ctx.firebaseApiKey)
+  });
+
+  if (!adminAuth.ok) {
+    return {
+      status: adminAuth.statusCode,
+      body: {
+        success: false,
+        code: adminAuth.code,
+        error: adminAuth.error
+      }
+    };
+  }
+
+  const adminUid = adminAuth.user.uid;
+  const adminDisplay = adminAuth.adminRecord.email || adminAuth.user.email || adminUid;
+  const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
+
+  // 2. Reject spoofed privileged identity fields (anti-spoofing / mass-assignment defense)
+  const spoofedKeys = findSpoofedIdentityKeys(body);
+  if (spoofedKeys.length > 0) {
+    return {
+      status: 400,
+      body: {
+        success: false,
+        code: 'PRIVILEGED_FIELD_REJECTED',
+        error: `Request payload must not supply privileged identity fields: ${spoofedKeys.join(', ')}.`
+      }
+    };
+  }
+
+  const baseUrl = getFirestoreRestBaseUrl(projectId, databaseId);
+
+  switch (action) {
+    case 'verify-admin': {
+      return {
+        status: 200,
+        body: {
+          success: true,
+          authorized: true,
+          uid: adminUid,
+          role: 'admin'
+        }
+      };
+    }
+
+    case 'ban-player': {
+      const { targetUserId, reason, isPermanent, expiresAt } = body;
+      if (!isValidResourceId(targetUserId)) {
+        return { status: 400, body: { success: false, error: 'Valid targetUserId is required.' } };
+      }
+      if (targetUserId === adminUid) {
+        return { status: 400, body: { success: false, error: 'Administrators cannot ban themselves.' } };
+      }
+
+      const targetAdmin = await isTargetActiveAdmin(targetUserId, adminAuth.token, projectId, databaseId, fetchImpl);
+      if (targetAdmin.checkFailed) {
+        return { status: 503, body: { success: false, error: 'Unable to verify target account privileges right now.' } };
+      }
+      if (targetAdmin.isAdmin) {
+        return { status: 403, body: { success: false, error: 'Cannot ban an active administrator account.' } };
+      }
+
+      if (!isPermanent) {
+        if (typeof expiresAt !== 'string' || Number.isNaN(Date.parse(expiresAt)) || Date.parse(expiresAt) <= Date.now()) {
+          return {
+            status: 400,
+            body: { success: false, error: 'Temporary suspensions require a valid future ISO expiresAt timestamp.' }
+          };
+        }
+      }
+
+      const cleanReason = sanitizeReason(reason, 'Violation of community guidelines');
+      return {
+        status: 200,
+        body: {
+          success: true,
+          action,
+          message: `Player ${targetUserId} ban validated.`,
+          targetUserId,
+          isPermanent: Boolean(isPermanent),
+          expiresAt: isPermanent ? null : expiresAt,
+          reason: cleanReason,
+          actedBy: adminUid
+        }
+      };
+    }
+
+    case 'unban-player': {
+      const { targetUserId, reason } = body;
+      if (!isValidResourceId(targetUserId)) {
+        return { status: 400, body: { success: false, error: 'Valid targetUserId is required.' } };
+      }
+
+      return {
+        status: 200,
+        body: {
+          success: true,
+          action,
+          message: `Player ${targetUserId} unban validated.`,
+          targetUserId,
+          reason: sanitizeReason(reason, 'Ban lifted by administrator'),
+          actedBy: adminUid
+        }
+      };
+    }
+
+    case 'set-organizing-status': {
+      const { targetUserId, canOrganize, reason } = body;
+      if (!isValidResourceId(targetUserId)) {
+        return { status: 400, body: { success: false, error: 'Valid targetUserId is required.' } };
+      }
+      if (typeof canOrganize !== 'boolean') {
+        return { status: 400, body: { success: false, error: 'Boolean canOrganize field is required.' } };
+      }
+      if (targetUserId === adminUid && !canOrganize) {
+        return { status: 400, body: { success: false, error: 'Administrators cannot restrict their own hosting access.' } };
+      }
+
+      const targetAdmin = await isTargetActiveAdmin(targetUserId, adminAuth.token, projectId, databaseId, fetchImpl);
+      if (targetAdmin.checkFailed) {
+        return { status: 503, body: { success: false, error: 'Unable to verify target account privileges right now.' } };
+      }
+      if (targetAdmin.isAdmin && !canOrganize) {
+        return { status: 403, body: { success: false, error: 'Cannot restrict an active administrator account.' } };
+      }
+
+      return {
+        status: 200,
+        body: {
+          success: true,
+          action,
+          message: `Organizer status for ${targetUserId} set to ${canOrganize}.`,
+          targetUserId,
+          canOrganize,
+          reason: sanitizeReason(reason, 'Hosting eligibility updated by administrator'),
+          actedBy: adminUid
+        }
+      };
+    }
+
+    case 'delete-player': {
+      const { targetUserId, confirmation, reason, authCleanupMode } = body;
+      if (!isValidResourceId(targetUserId)) {
+        return { status: 400, body: { success: false, error: 'Valid targetUserId is required.' } };
+      }
+      if (targetUserId === adminUid) {
+        return { status: 400, body: { success: false, error: 'Administrators cannot delete themselves.' } };
+      }
+      if (confirmation !== 'DELETE') {
+        return { status: 400, body: { success: false, error: 'Confirmation string "DELETE" is required.' } };
+      }
+
+      const targetAdmin = await isTargetActiveAdmin(targetUserId, adminAuth.token, projectId, databaseId, fetchImpl);
+      if (targetAdmin.checkFailed) {
+        return { status: 503, body: { success: false, error: 'Unable to verify target account privileges right now.' } };
+      }
+      if (targetAdmin.isAdmin) {
+        return { status: 403, body: { success: false, error: 'Cannot delete an active administrator account. Revoke admin privileges first.' } };
+      }
+
+      const cleanReason = sanitizeReason(reason, 'Administrative account deletion');
+      const nowIso = new Date().toISOString();
+
+      // Step 1: Read existing user doc to capture username & name for safe cleanup/audit
+      const userDocUrl = `${baseUrl}/users/${encodeURIComponent(targetUserId)}`;
+      const existingUser = await getFirestoreDocRest(userDocUrl, adminAuth.token, fetchImpl);
+      const targetName =
+        existingUser.status === 'found' && typeof existingUser.data.name === 'string'
+          ? existingUser.data.name
+          : targetUserId;
+      const existingUsername =
+        existingUser.status === 'found' && typeof existingUser.data.username === 'string'
+          ? existingUser.data.username.trim().replace(/^@+/, '').toLowerCase()
+          : '';
+
+      // Step 2: Write immutable resurrection-prevention tombstone in `/accountLifecycle/{targetUserId}` FIRST
+      const lifecycleUrl = `${baseUrl}/accountLifecycle/${encodeURIComponent(targetUserId)}`;
+      const tombstoneWritten = await writeFirestoreDocRest(
+        lifecycleUrl,
+        adminAuth.token,
+        {
+          uid: targetUserId,
+          state: 'deleted_by_admin',
+          deletionType: 'admin',
+          authCleanupStatus: 'pending',
+          initiatedBy: adminUid,
+          initiatedAt: nowIso,
+          reason: cleanReason,
+          cleanupSteps: {
+            profileDeleted: false,
+            privateDeleted: false,
+            usernameReleased: false,
+            authHandled: false
+          },
+          updatedAt: nowIso,
+          version: 1
+        },
+        fetchImpl
+      );
+
+      if (!tombstoneWritten) {
+        return {
+          status: 503,
+          body: {
+            success: false,
+            code: 'TOMBSTONE_WRITE_FAILED',
+            error: 'Failed to record account deletion lifecycle tombstone. Aborted to prevent inconsistent state.'
+          }
+        };
+      }
+
+      // Step 3: Clean up private account, profileDetails, public profile, and owned username reservation ONLY
+      // Preserve `/userModeration/{targetUserId}` and `/moderationLogs` for audit & anti-evasion!
+      const privateDel = await deleteFirestoreDocRest(
+        `${baseUrl}/users/${encodeURIComponent(targetUserId)}/private/account`,
+        adminAuth.token,
+        fetchImpl
+      );
+      await deleteFirestoreDocRest(
+        `${baseUrl}/users/${encodeURIComponent(targetUserId)}/profileDetails/details`,
+        adminAuth.token,
+        fetchImpl
+      );
+      const profileDel = await deleteFirestoreDocRest(userDocUrl, adminAuth.token, fetchImpl);
+
+      let usernameReleased = true;
+      if (existingUsername && /^[a-z0-9_]{3,25}$/.test(existingUsername)) {
+        const usernameUrl = `${baseUrl}/usernames/${encodeURIComponent(existingUsername)}`;
+        const usernameDoc = await getFirestoreDocRest(usernameUrl, adminAuth.token, fetchImpl);
+        if (usernameDoc.status === 'found' && usernameDoc.data.uid === targetUserId) {
+          const delRes = await deleteFirestoreDocRest(usernameUrl, adminAuth.token, fetchImpl);
+          usernameReleased = delRes === 'deleted' || delRes === 'not_found';
+        }
+      }
+
+      // Step 4: Clean up Firebase Auth account & revoke refresh tokens (when service account is configured)
+      const authCleanup = await cleanupFirebaseAuthUser(targetUserId, {
+        mode: authCleanupMode === 'disable' ? 'disable' : 'delete',
+        projectId,
+        serviceAccountJson: ctx.serviceAccountJson,
+        fetchImpl
+      });
+
+      const cleanupSteps = {
+        profileDeleted: profileDel === 'deleted' || profileDel === 'not_found',
+        privateDeleted: privateDel === 'deleted' || privateDel === 'not_found',
+        usernameReleased,
+        authHandled: authCleanup.status === 'deleted' || authCleanup.status === 'disabled'
+      };
+
+      const completedIso = new Date().toISOString();
+      await writeFirestoreDocRest(
+        lifecycleUrl,
+        adminAuth.token,
+        {
+          uid: targetUserId,
+          state: 'deleted_by_admin',
+          deletionType: 'admin',
+          authCleanupStatus: authCleanup.status,
+          authCleanupMessage: authCleanup.message,
+          initiatedBy: adminUid,
+          initiatedAt: nowIso,
+          completedAt: completedIso,
+          reason: cleanReason,
+          cleanupSteps,
+          updatedAt: completedIso,
+          version: 2
+        },
+        fetchImpl
+      );
+
+      const outcome: 'success' | 'partial' =
+        cleanupSteps.profileDeleted && cleanupSteps.privateDeleted && cleanupSteps.usernameReleased && cleanupSteps.authHandled
+          ? 'success'
+          : 'partial';
+
+      // Step 5: Write immutable audit log
+      await appendAuditLogRest(
+        baseUrl,
+        adminAuth.token,
+        {
+          action: 'delete_player',
+          targetId: targetUserId,
+          targetType: 'user',
+          targetName,
+          moderatorId: adminUid,
+          moderatorName: adminDisplay,
+          reason: cleanReason,
+          outcome,
+          previousState: existingUser.status === 'found' ? 'active' : 'missing_profile',
+          updatedState: `deleted_by_admin (auth:${authCleanup.status})`,
+          details: authCleanup.message
+        },
+        fetchImpl
+      );
+
+      return {
+        status: 200,
+        body: {
+          success: true,
+          action,
+          targetUserId,
+          actedBy: adminUid,
+          lifecycleState: 'deleted_by_admin',
+          authCleanupStatus: authCleanup.status,
+          authCleanupMessage: authCleanup.message,
+          cleanupSteps,
+          outcome,
+          message:
+            authCleanup.status === 'deleted' || authCleanup.status === 'disabled'
+              ? `Player account ${targetUserId} permanently removed and Firebase Auth access revoked.`
+              : `Player account ${targetUserId} removed and permanently blocked from resurrection in Firestore (${authCleanup.status}).`
+        }
+      };
+    }
+
+    case 'edit-game': {
+      const { gameId, updates, reason } = body;
+      if (!isValidResourceId(gameId)) {
+        return { status: 400, body: { success: false, error: 'Valid gameId is required.' } };
+      }
+      if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
+        return { status: 400, body: { success: false, error: 'Valid updates object is required.' } };
+      }
+
+      const unknownKeys = Object.keys(updates).filter((k) => !ALLOWED_GAME_EDIT_FIELDS.has(k));
+      if (unknownKeys.length > 0) {
+        return {
+          status: 400,
+          body: { success: false, error: `Disallowed game update fields: ${unknownKeys.join(', ')}.` }
+        };
+      }
+
+      if (updates.maxPlayers !== undefined) {
+        const maxP = Number(updates.maxPlayers);
+        if (!Number.isInteger(maxP) || maxP < 2 || maxP > 50) {
+          return { status: 400, body: { success: false, error: 'Maximum player capacity must be an integer between 2 and 50.' } };
+        }
+      }
+
+      if (typeof updates.title === 'string') {
+        const mod = moderateText(updates.title);
+        if (!mod.allowed) {
+          return { status: 400, body: { success: false, error: mod.explanationEn || 'Game title violates safety guidelines.' } };
+        }
+      }
+      if (typeof updates.description === 'string') {
+        const mod = moderateText(updates.description);
+        if (!mod.allowed) {
+          return { status: 400, body: { success: false, error: mod.explanationEn || 'Game description violates safety guidelines.' } };
+        }
+      }
+
+      return {
+        status: 200,
+        body: {
+          success: true,
+          action,
+          gameId,
+          modifiedFields: Object.keys(updates),
+          reason: sanitizeReason(reason, 'Administrative edit'),
+          actedBy: adminUid,
+          message: `Game ${gameId} update validated.`
+        }
+      };
+    }
+
+    case 'cancel-game':
+    case 'delete-game': {
+      const { gameId, reason } = body;
+      if (!isValidResourceId(gameId)) {
+        return { status: 400, body: { success: false, error: 'Valid gameId is required.' } };
+      }
+
+      return {
+        status: 200,
+        body: {
+          success: true,
+          action,
+          gameId,
+          reason: sanitizeReason(reason, 'Administrative action'),
+          actedBy: adminUid,
+          message: `Game ${gameId} ${action === 'cancel-game' ? 'cancellation' : 'deletion'} validated.`
+        }
+      };
+    }
+
+    case 'moderate-player-profile': {
+      const { targetUserId, updates, reason } = body;
+      if (!isValidResourceId(targetUserId)) {
+        return { status: 400, body: { success: false, error: 'Valid targetUserId is required.' } };
+      }
+      if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
+        return { status: 400, body: { success: false, error: 'Valid updates object is required.' } };
+      }
+
+      const prohibitedFound = Object.keys(updates).filter((k) => PROHIBITED_PROFILE_FIELDS.has(k));
+      if (prohibitedFound.length > 0) {
+        return {
+          status: 403,
+          body: {
+            success: false,
+            code: 'PROHIBITED_PROFILE_FIELDS',
+            error: `Administrator access violation: cannot modify restricted fields: ${prohibitedFound.join(', ')}.`
+          }
+        };
+      }
+
+      const unknownKeys = Object.keys(updates).filter((k) => !ALLOWED_PROFILE_MODERATION_FIELDS.has(k));
+      if (unknownKeys.length > 0) {
+        return {
+          status: 400,
+          body: { success: false, error: `Unsupported profile moderation fields: ${unknownKeys.join(', ')}.` }
+        };
+      }
+
+      const sanitizedUpdates: Record<string, any> = {};
+      for (const [k, v] of Object.entries(updates)) {
+        if (v !== undefined) sanitizedUpdates[k] = v;
+      }
+
+      if (sanitizedUpdates.username !== undefined) {
+        const uStr = String(sanitizedUpdates.username).trim().replace(/^@+/, '');
+        if (uStr.length < 3 || uStr.length > 25 || !/^[a-zA-Z0-9_]+$/.test(uStr)) {
+          return {
+            status: 400,
+            body: {
+              success: false,
+              error: 'Username must be between 3 and 25 characters and contain only letters, numbers, and underscores.'
+            }
+          };
+        }
+        const mod = moderateText(uStr);
+        if (!mod.allowed) {
+          return { status: 400, body: { success: false, error: mod.explanationEn || 'Username violates safety guidelines.' } };
+        }
+        sanitizedUpdates.username = uStr;
+      }
+
+      if (typeof sanitizedUpdates.name === 'string') {
+        const mod = moderateText(sanitizedUpdates.name);
+        if (!mod.allowed) {
+          return { status: 400, body: { success: false, error: mod.explanationEn || 'Display name violates safety guidelines.' } };
+        }
+      }
+      if (typeof sanitizedUpdates.bio === 'string') {
+        const mod = moderateText(sanitizedUpdates.bio);
+        if (!mod.allowed) {
+          return { status: 400, body: { success: false, error: mod.explanationEn || 'Bio violates safety guidelines.' } };
+        }
+      }
+
+      return {
+        status: 200,
+        body: {
+          success: true,
+          action,
+          targetUserId,
+          modifiedFields: Object.keys(sanitizedUpdates),
+          reason: sanitizeReason(reason, 'Public profile moderated'),
+          actedBy: adminUid,
+          message: `Player ${targetUserId} public profile moderation validated.`
+        }
+      };
+    }
+
+    case 'update-payment': {
+      // Authoritative admin manual payment adjustment / refund (SEC-12, SEC-16).
+      // Clearly distinguishes admin manual adjustments from gateway-verified settlement.
+      const { gameId, targetUserId, status: rawTargetStatus, reason } = body;
+      if (!isValidResourceId(gameId)) {
+        return { status: 400, body: { success: false, error: 'Valid gameId is required.' } };
+      }
+      if (!isValidResourceId(targetUserId)) {
+        return { status: 400, body: { success: false, error: 'Valid targetUserId is required.' } };
+      }
+
+      const targetStatus = normalizePaymentStatus(rawTargetStatus);
+      if (!targetStatus) {
+        return {
+          status: 400,
+          body: {
+            success: false,
+            error: 'Valid payment status is required (unpaid, pending, paid, refunded, or cancelled).'
+          }
+        };
+      }
+
+      const gameUrl = `${baseUrl}/games/${encodeURIComponent(gameId)}`;
+      const paymentUrl = `${baseUrl}/games/${encodeURIComponent(gameId)}/payments/${encodeURIComponent(targetUserId)}`;
+
+      const [gameDoc, paymentDoc] = await Promise.all([
+        getFirestoreDocRest(gameUrl, adminAuth.token, fetchImpl),
+        getFirestoreDocRest(paymentUrl, adminAuth.token, fetchImpl)
+      ]);
+
+      if (gameDoc.status === 'failed' || paymentDoc.status === 'failed') {
+        return {
+          status: 503,
+          body: { success: false, error: 'Unable to load authoritative game or payment record right now.' }
+        };
+      }
+      if (gameDoc.status === 'not_found') {
+        return { status: 404, body: { success: false, error: 'Game not found.' } };
+      }
+      if (paymentDoc.status === 'not_found') {
+        return { status: 404, body: { success: false, error: 'Payment record not found for this player.' } };
+      }
+
+      const currentStatus: CanonicalPaymentStatus =
+        normalizePaymentStatus(paymentDoc.data.status) || 'unpaid';
+
+      const transition = canAdminTransitionPayment({
+        fromStatus: currentStatus,
+        toStatus: targetStatus,
+        gameStatus: typeof gameDoc.data.status === 'string' ? gameDoc.data.status : '',
+        gameModerated: gameDoc.data.moderated === true
+      });
+      if (!transition.allowed) {
+        return {
+          status: 409,
+          body: {
+            success: false,
+            code: 'INVALID_PAYMENT_TRANSITION',
+            error: transition.reason || 'Requested payment status transition is not permitted.'
+          }
+        };
+      }
+
+      const cleanReason = sanitizeReason(reason, `Administrator manual payment adjustment (${currentStatus} -> ${targetStatus})`);
+      const nowIso = new Date().toISOString();
+      const patchPayload: Record<string, any> = {
+        status: targetStatus,
+        verificationSource: 'admin_manual_adjustment',
+        adjustedBy: adminUid,
+        adjustmentReason: cleanReason,
+        updatedAt: nowIso
+      };
+
+      if (targetStatus === 'paid') {
+        patchPayload.paidAt = nowIso;
+      } else if (targetStatus === 'refunded') {
+        patchPayload.refundedAt = nowIso;
+      }
+
+      const updated = await patchFirestoreDocFieldsRest(paymentUrl, adminAuth.token, patchPayload, fetchImpl);
+      if (!updated) {
+        return {
+          status: 503,
+          body: { success: false, error: 'Failed to persist payment adjustment to Firestore.' }
+        };
+      }
+
+      await appendAuditLogRest(
+        baseUrl,
+        adminAuth.token,
+        {
+          action: 'update_payment',
+          targetId: `${gameId}_${targetUserId}`,
+          targetType: 'payment',
+          targetName: typeof paymentDoc.data.userName === 'string' ? paymentDoc.data.userName : targetUserId,
+          moderatorId: adminUid,
+          moderatorName: adminDisplay,
+          reason: cleanReason,
+          outcome: 'success',
+          previousState: currentStatus,
+          updatedState: targetStatus,
+          details: 'verificationSource=admin_manual_adjustment (not gateway-settled)'
+        },
+        fetchImpl
+      );
+
+      return {
+        status: 200,
+        body: {
+          success: true,
+          action,
+          gameId,
+          targetUserId,
+          previousStatus: currentStatus,
+          status: targetStatus,
+          verificationSource: 'admin_manual_adjustment',
+          adjustedBy: adminUid,
+          reason: cleanReason,
+          updatedAt: nowIso,
+          message: `Payment status manually adjusted from ${currentStatus} to ${targetStatus} by administrator.`
+        }
+      };
+    }
+
+    default:
+      return {
+        status: 404,
+        body: { success: false, error: 'Unknown administrator action.' }
+      };
+  }
+}

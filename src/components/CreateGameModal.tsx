@@ -42,7 +42,8 @@ import {
 } from 'lucide-react';
 import { MapLocationPicker, MapLocationValue } from './MapLocationPicker';
 import { resolveGameLocation, getNearestKuwaitLocation } from '../lib/location';
-import { uploadBookingConfirmation, deleteBookingConfirmation } from '../lib/firebase';
+import { uploadBookingConfirmation, deleteBookingConfirmation, fetchPrivateBookingConfirmationBlob } from '../lib/firebase';
+import { validateUploadFile, isSafeBookingPreviewUrl, isValidBookingStoragePath } from '../lib/storageSecurity';
 import { isLocationInKuwait } from '../lib/kuwaitGeo';
 import {
   evaluateHostingLimitStatus,
@@ -139,9 +140,12 @@ export const CreateGameModal: React.FC = () => {
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // Universal Booking Confirmation Upload states
+  // Universal Booking Confirmation Upload states (SEC-05: private storagePath + ephemeral blob: previews only)
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(() => (createGamePrefill as any)?.bookingConfirmationUrl || null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [hasStoredBookingAttachment, setHasStoredBookingAttachment] = useState<boolean>(() =>
+    Boolean(createGamePrefill?.bookingStoragePath)
+  );
   const [isExtracting, setIsExtracting] = useState<boolean>(false);
   const [extractionError, setExtractionError] = useState<string | null>(null);
   const [extractedData, setExtractedData] = useState<ExtractedBookingData | null>(null);
@@ -158,11 +162,39 @@ export const CreateGameModal: React.FC = () => {
     endsAtMs: number;
   } | null>(null);
 
+  const previewObjectUrlRef = useRef<string | null>(null);
+  const setManagedPreviewUrl = (nextUrl: string | null) => {
+    if (previewObjectUrlRef.current && previewObjectUrlRef.current !== nextUrl) {
+      if (previewObjectUrlRef.current.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(previewObjectUrlRef.current);
+        } catch {
+          // Ignore revoke errors
+        }
+      }
+    }
+    previewObjectUrlRef.current = nextUrl;
+    setPreviewUrl(nextUrl && isSafeBookingPreviewUrl(nextUrl) ? nextUrl : null);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (previewObjectUrlRef.current?.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(previewObjectUrlRef.current);
+        } catch {
+          // Ignore cleanup errors
+        }
+        previewObjectUrlRef.current = null;
+      }
+    };
+  }, []);
+
   // Centralized confirmed booking lock: strictly and permanently locks Date, Start Time, and End Time
   const hasAttachedConfirmedBooking = !attachedBookingRemoved && Boolean(
     isLinkedLi3ibBooking || 
     confirmedBookingData || 
-    (createGamePrefill && (createGamePrefill.linkedBookingId || (createGamePrefill as any).bookingConfirmationUrl))
+    (createGamePrefill && (createGamePrefill.linkedBookingId || createGamePrefill.bookingStoragePath || (createGamePrefill as any).bookingConfirmationUrl))
   );
   const isDateTimeLocked = hasAttachedConfirmedBooking;
 
@@ -196,9 +228,9 @@ export const CreateGameModal: React.FC = () => {
       if (createGamePrefill.visibility) setVisibility(createGamePrefill.visibility);
       setIsLinkedLi3ibBooking(!!createGamePrefill.linkedBookingId);
 
-      if ((createGamePrefill as any).bookingConfirmationUrl) {
-        setPreviewUrl((createGamePrefill as any).bookingConfirmationUrl);
-      }
+      const existingStoragePath = createGamePrefill.bookingStoragePath;
+      setHasStoredBookingAttachment(Boolean(existingStoragePath && isValidBookingStoragePath(existingStoragePath)));
+      setManagedPreviewUrl(null);
 
       const resolved = resolveGameLocation(createGamePrefill);
       setMapLocation({
@@ -253,7 +285,8 @@ export const CreateGameModal: React.FC = () => {
 
       // Reset booking confirmation states
       setUploadedFile(null);
-      setPreviewUrl(null);
+      setHasStoredBookingAttachment(false);
+      setManagedPreviewUrl(null);
       setIsExtracting(false);
       setExtractionError(null);
       setExtractedData(null);
@@ -275,12 +308,53 @@ export const CreateGameModal: React.FC = () => {
     });
   }, [createGamePrefill, createGameModalOpen]);
 
-  // Clear transient server rejection block when modal closes or live Firestore limit record updates
+  // Clear transient server rejection block & revoke ephemeral preview URL when modal closes
   useEffect(() => {
     if (!createGameModalOpen) {
       setServerLimitBlock(null);
+      setManagedPreviewUrl(null);
     }
   }, [createGameModalOpen]);
+
+  // SEC-05: Load private booking confirmation preview via authenticated Storage getBlob() when editing
+  useEffect(() => {
+    const storedPath = createGamePrefill?.bookingStoragePath;
+    if (
+      !createGameModalOpen ||
+      !storedPath ||
+      attachedBookingRemoved ||
+      uploadedFile ||
+      authStatus !== 'authenticated' ||
+      !firebaseUser ||
+      !isValidBookingStoragePath(storedPath)
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    fetchPrivateBookingConfirmationBlob(storedPath)
+      .then((res) => {
+        if (cancelled) {
+          res.revoke();
+          return;
+        }
+        if (res.blob.type.startsWith('image/') && isSafeBookingPreviewUrl(res.objectUrl)) {
+          setManagedPreviewUrl(res.objectUrl);
+        } else {
+          res.revoke();
+          setManagedPreviewUrl(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setManagedPreviewUrl(null);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [createGameModalOpen, createGamePrefill?.bookingStoragePath, attachedBookingRemoved, uploadedFile, authStatus, firebaseUser]);
 
   useEffect(() => {
     if (hostingLimitRecord) {
@@ -374,13 +448,12 @@ export const CreateGameModal: React.FC = () => {
   // Handle booking file selection and call AI extraction endpoint
   const handleFileSelect = async (file: File) => {
     if (!file) return;
-    const validMimes = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
-    if (!validMimes.includes(file.type)) {
-      setExtractionError(t('Unsupported format. Please upload JPG, PNG, WebP, or PDF.', 'صيغة غير مدعومة. يرجى رفع ملف JPG أو PNG أو WebP أو PDF.'));
-      return;
-    }
-    if (file.size > 10 * 1024 * 1024) {
-      setExtractionError(t('File size exceeds 10MB limit.', 'حجم الملف يتجاوز الحد الأقصى 10 ميجابايت.'));
+    const validation = validateUploadFile(file, 'booking');
+    if (!validation.valid) {
+      setExtractionError(t(
+        validation.error || 'Unsupported format. Please upload JPG, PNG, WebP, or PDF.',
+        validation.errorAr || 'صيغة غير مدعومة. يرجى رفع ملف JPG أو PNG أو WebP أو PDF.'
+      ));
       return;
     }
 
@@ -392,8 +465,9 @@ export const CreateGameModal: React.FC = () => {
     }
 
     setUploadedFile(file);
+    setHasStoredBookingAttachment(false);
     const objectUrl = file.type.startsWith('image/') ? URL.createObjectURL(file) : null;
-    setPreviewUrl(objectUrl);
+    setManagedPreviewUrl(objectUrl);
     setExtractionError(null);
     setIsExtracting(true);
 
@@ -411,7 +485,21 @@ export const CreateGameModal: React.FC = () => {
       
       if (!res.ok) {
         const errorResult = await res.json().catch(() => null);
-        throw new Error(errorResult?.error || `Extraction failed: ${res.statusText}`);
+        if (res.status === 429) {
+          const retryAfter = Number(res.headers.get('Retry-After') || errorResult?.retryAfterSeconds || 60);
+          throw new Error(
+            t(
+              errorResult?.error || `Too many extraction requests. Please wait ${retryAfter} seconds or enter details manually.`,
+              errorResult?.errorAr || `طلبات تحليل كثيرة جداً. يرجى الانتظار ${retryAfter} ثانية أو إدخال التفاصيل يدوياً.`
+            )
+          );
+        }
+        throw new Error(
+          t(
+            errorResult?.error || 'Could not extract details automatically. You can enter them manually.',
+            errorResult?.errorAr || 'تعذر استخراج التفاصيل تلقائياً. يمكنك إدخالها يدوياً.'
+          )
+        );
       }
       const result = await res.json();
       const extracted = result.extraction || result.data;
@@ -423,7 +511,6 @@ export const CreateGameModal: React.FC = () => {
         setExtractionError(result?.error || t('Could not extract details automatically. You can enter them manually.', 'تعذر استخراج التفاصيل تلقائياً. يمكنك إدخالها يدوياً.'));
       }
     } catch (err: any) {
-      console.error('Booking extraction error:', err);
       setExtractionError(err?.message || t('Automatic extraction was unable to read this document. You can still create your game manually.', 'تعذر قراءة المستند تلقائياً. لا يزال بإمكانك إنشاء المباراة يدوياً.'));
     } finally {
       setIsExtracting(false);
@@ -496,16 +583,18 @@ export const CreateGameModal: React.FC = () => {
 
   // Remove uploaded booking confirmation and unlock fields
   const handleRemoveBooking = async () => {
-    if (confirmedBookingData?.storagePath) {
+    const pathToDelete = confirmedBookingData?.storagePath || createGamePrefill?.bookingStoragePath;
+    if (pathToDelete && isValidBookingStoragePath(pathToDelete)) {
       try {
-        await deleteBookingConfirmation(confirmedBookingData.storagePath);
+        await deleteBookingConfirmation(pathToDelete);
       } catch (e) {
         console.warn('Storage delete warning:', e);
       }
     }
     setAttachedBookingRemoved(true);
+    setHasStoredBookingAttachment(false);
     setUploadedFile(null);
-    setPreviewUrl(null);
+    setManagedPreviewUrl(null);
     setExtractedData(null);
     setConfirmedBookingData(null);
     setReviewFormData(null);
@@ -516,7 +605,7 @@ export const CreateGameModal: React.FC = () => {
     }
     if (createGamePrefill) {
       (createGamePrefill as any).bookingConfirmationUrl = undefined;
-      (createGamePrefill as any).bookingStoragePath = undefined;
+      createGamePrefill.bookingStoragePath = undefined;
       createGamePrefill.linkedBookingId = undefined;
       createGamePrefill.bookingRef = undefined;
     }
@@ -641,7 +730,7 @@ export const CreateGameModal: React.FC = () => {
           ));
           return;
         }
-      } else if (createGamePrefill && (createGamePrefill.linkedBookingId || (createGamePrefill as any).bookingConfirmationUrl)) {
+      } else if (createGamePrefill && (createGamePrefill.linkedBookingId || createGamePrefill.bookingStoragePath || (createGamePrefill as any).bookingConfirmationUrl)) {
         if (createGamePrefill.date && date !== createGamePrefill.date) {
           setErrorMessage(t(
             'Submission rejected: Game date does not match the attached booking date.',
@@ -670,18 +759,20 @@ export const CreateGameModal: React.FC = () => {
     setSubmitting(true);
     console.log('[CreateGame Diagnostic] Starting game submission, submitting set to true');
 
+    let newlyUploadedStoragePath: string | null = null;
     try {
-      // Upload booking confirmation file if present and user has an identity
-      let finalBookingUrl = (createGamePrefill as any)?.bookingConfirmationUrl || (confirmedBookingData?.storagePath ? previewUrl : undefined);
-      let finalStoragePath = (createGamePrefill as any)?.bookingStoragePath || confirmedBookingData?.storagePath;
+      // SEC-05: Upload private booking confirmation and persist ONLY the validated Storage path (never a public download URL)
+      let finalStoragePath: string | undefined = attachedBookingRemoved
+        ? undefined
+        : (createGamePrefill?.bookingStoragePath || confirmedBookingData?.storagePath || undefined);
 
       if (uploadedFile) {
         const targetUid = firebaseUser?.uid || currentUser?.id;
         if (targetUid && targetUid !== 'guest') {
           try {
             const uploadRes = await uploadBookingConfirmation(uploadedFile, targetUid);
-            finalBookingUrl = uploadRes.downloadUrl;
             finalStoragePath = uploadRes.storagePath;
+            newlyUploadedStoragePath = uploadRes.storagePath;
           } catch (uploadErr) {
             console.warn('Booking file storage upload warning:', uploadErr);
           }
@@ -710,7 +801,7 @@ export const CreateGameModal: React.FC = () => {
           gender,
           visibility,
           description: description.trim() || undefined,
-          bookingConfirmationUrl: finalBookingUrl,
+          bookingConfirmationUrl: undefined,
           bookingStoragePath: finalStoragePath,
           costSharing: {
             enabled: costSharingEnabled,
@@ -746,7 +837,7 @@ export const CreateGameModal: React.FC = () => {
           description: description.trim() || undefined,
           linkedBookingId: createGamePrefill?.linkedBookingId,
           bookingRef: createGamePrefill?.bookingRef,
-          bookingConfirmationUrl: finalBookingUrl,
+          bookingConfirmationUrl: undefined,
           bookingStoragePath: finalStoragePath,
           cancellationPolicy: 'Free cancellation up to 4 hours before kickoff.',
           costSharing: {
@@ -763,6 +854,10 @@ export const CreateGameModal: React.FC = () => {
       setCreateGamePrefill(null);
       setCreateGameModalOpen(false);
     } catch (err: any) {
+      if (newlyUploadedStoragePath) {
+        // Clean up orphaned private booking file when game creation/update fails or is rejected
+        await deleteBookingConfirmation(newlyUploadedStoragePath).catch(() => {});
+      }
       if (isHostingLimitError(err)) {
         const nowSyncMs = Date.now() + (Number.isFinite(serverTimeOffsetMs) ? serverTimeOffsetMs : 0);
         setServerLimitBlock({
@@ -1535,7 +1630,7 @@ export const CreateGameModal: React.FC = () => {
                 />
 
                 {/* Upload Zone / Button */}
-                {!uploadedFile && !previewUrl && !isExtracting && (
+                {!uploadedFile && !previewUrl && !hasStoredBookingAttachment && !isExtracting && (
                   <div
                     onClick={() => fileInputRef.current?.click()}
                     onDragOver={(e) => e.preventDefault()}
@@ -1577,10 +1672,10 @@ export const CreateGameModal: React.FC = () => {
                 )}
 
                 {/* Uploaded Confirmation Preview & Controls */}
-                {(uploadedFile || previewUrl) && !isExtracting && (
+                {(uploadedFile || previewUrl || hasStoredBookingAttachment) && !isExtracting && (
                   <div className="p-3 rounded-xl bg-white dark:bg-[#06135B] border border-[#B9C9E0] dark:border-[#1F3590] flex items-center justify-between gap-3">
                     <div className="flex items-center gap-2.5 min-w-0">
-                      {previewUrl ? (
+                      {previewUrl && isSafeBookingPreviewUrl(previewUrl) ? (
                         <img
                           src={previewUrl}
                           alt="Booking Confirmation Preview"

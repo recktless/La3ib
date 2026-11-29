@@ -23,6 +23,10 @@ import {
   SupportTicketAttachment,
   normalizeTicketStatus
 } from '../types';
+import {
+  validateSupportTicketCreateFields,
+  validateSupportMessageCreateFields
+} from './supportSecurity';
 
 export interface CreateTicketInput {
   userId: string;
@@ -102,15 +106,13 @@ export async function dispatchSupportNotification(payload: {
 
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
-      console.warn('[Support Email Dispatch] Notification response not ok:', errData);
       return { success: false, emailSent: false, message: errData.error || 'Server rejected email.' };
     }
 
     const data = await res.json().catch(() => ({ success: true, emailSent: true }));
     return data;
-  } catch (err: any) {
-    console.warn('[Support Email Dispatch] Notification skipped or offline:', err?.message || err);
-    return { success: false, emailSent: false, message: err?.message };
+  } catch {
+    return { success: false, emailSent: false, message: 'Support email notification skipped or offline.' };
   }
 }
 
@@ -151,6 +153,23 @@ export function removeUndefinedFields<T extends Record<string, any>>(obj: T): T 
 export async function createSupportTicket(input: CreateTicketInput): Promise<SupportTicket> {
   if (!db) {
     throw new Error('Database connection is not initialized. Please sign in or check connectivity.');
+  }
+
+  const activeUid = auth?.currentUser?.uid;
+  if (activeUid && activeUid !== input.userId) {
+    throw new Error('Cannot create a support ticket on behalf of another user.');
+  }
+
+  const validation = validateSupportTicketCreateFields({
+    userId: input.userId,
+    subject: input.subject,
+    description: input.description,
+    userEmail: input.userEmail,
+    category: input.category,
+    attachments: input.attachments
+  });
+  if (!validation.valid) {
+    throw new Error(validation.error || 'Support ticket contains invalid fields or attachments.');
   }
 
   const ticketId = `ticket_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
@@ -396,6 +415,21 @@ export async function addTicketMessage(
     throw new Error('Database is not initialized.');
   }
 
+  const activeUid = auth?.currentUser?.uid;
+  if (activeUid && activeUid !== params.senderId) {
+    throw new Error('Cannot post a support message on behalf of another user.');
+  }
+
+  const msgValidation = validateSupportMessageCreateFields({
+    senderId: params.senderId,
+    senderRole: params.senderRole,
+    content: params.content,
+    attachments: params.attachments
+  });
+  if (!msgValidation.valid) {
+    throw new Error(msgValidation.error || 'Support message contains invalid content or attachments.');
+  }
+
   const messageId = `msg_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   const nowISO = new Date().toISOString();
   const isInternal = Boolean(params.isInternalNote && params.senderRole === 'support');
@@ -453,7 +487,11 @@ export async function addTicketMessage(
     }
   }
 
-  if (params.targetStatus && params.targetStatus !== ticket.status) {
+  if (
+    params.targetStatus &&
+    params.targetStatus !== ticket.status &&
+    (params.senderRole === 'support' || params.targetStatus === 'open' || params.targetStatus === 'resolved')
+  ) {
     ticketUpdates.status = params.targetStatus;
   }
 
@@ -483,12 +521,18 @@ export async function addTicketMessage(
 
 /**
  * Updates the status of a ticket.
+ * Regular users may only transition between 'open' and 'resolved' and never clear `unreadBySupport`.
+ * Verified support staff (`isStaff = true`) may set any status and clear `unreadBySupport`.
  */
 export async function updateTicketStatus(
   ticket: SupportTicket,
-  newStatus: SupportTicketStatus
+  newStatus: SupportTicketStatus,
+  isStaff = false
 ): Promise<void> {
   if (!db) throw new Error('Database is not initialized.');
+  if (!isStaff && newStatus !== 'open' && newStatus !== 'resolved') {
+    throw new Error('Only support staff can set this ticket status.');
+  }
 
   const nowISO = new Date().toISOString();
   const ticketRef = doc(db, 'supportTickets', ticket.id);
@@ -497,15 +541,15 @@ export async function updateTicketStatus(
     const cleanUpdate = removeUndefinedFields({
       status: newStatus,
       updatedAt: nowISO,
-      ...(newStatus === 'resolved' ? { unreadBySupport: false } : {})
+      ...(isStaff && newStatus === 'resolved' ? { unreadBySupport: false } : {})
     });
     await updateDoc(ticketRef, cleanUpdate);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `supportTickets/${ticket.id}`);
   }
 
-  // If status is resolved, trigger email notification to user
-  if (newStatus === 'resolved') {
+  // If staff resolves the ticket, trigger resolution notification to user
+  if (isStaff && newStatus === 'resolved') {
     dispatchSupportNotification({
       event: 'ticket_resolved',
       ticket: { ...ticket, status: newStatus, updatedAt: nowISO }

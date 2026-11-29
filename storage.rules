@@ -1,44 +1,257 @@
 rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
-    // User profile images: /users/{userId}/profile.jpg
-    match /users/{userId}/{fileName} {
-      allow read: if true;
-      allow write: if request.auth != null 
-        && request.auth.uid == userId
-        && request.resource.size < 5 * 1024 * 1024 // 5MB max
-        && request.resource.contentType.matches('image/.*');
-      allow delete: if request.auth != null
-        && (
-          request.auth.uid == userId ||
-          request.auth.token.email == "Khalidalami5555@gmail.com" ||
-          firestore.exists(/databases/(default)/documents/admins/$(request.auth.uid))
+
+    // =========================================================================
+    // Hardened Storage Security Helpers (SEC-01, SEC-05, SEC-06, SEC-11, SEC-15, Task 7A)
+    // Targets La3ib's named Firestore database:
+    //   ai-studio-la3ib-c2efd6fd-7a67-4343-b3f5-86cd82af971d
+    // Zero hardcoded admin emails; strict MIME allowlists, size limits,
+    // filename/path sanitization, and account lifecycle / moderation enforcement.
+    //
+    // Lookup Budget Optimization (Task 7A):
+    // - Each helper passes fetched `.data` to pure validation functions so every
+    //   referenced Firestore document is fetched at most once (max <= 6 cross-service
+    //   calls per request, well under Firebase Storage Rules' 10-call ceiling).
+    // - Deployment Prerequisite: Verify cross-service named-DB Storage Rules with
+    //   `firebase emulators:exec --only firestore,storage "npm run test:storage-rules"`
+    //   (requires Java 21+) and `firebase deploy --only storage --dry-run` before launch.
+    // =========================================================================
+
+    function isValidStorageId(id) {
+      return id is string
+        && id.size() > 0
+        && id.size() <= 128
+        && id.matches('^[A-Za-z0-9_\\-]+$');
+    }
+
+    function isSafeStorageFileName(fileName) {
+      return fileName is string
+        && fileName.size() > 0
+        && fileName.size() <= 160
+        && fileName.matches('^[A-Za-z0-9._\\-]+$')
+        && !fileName.matches('.*\\.\\..*');
+    }
+
+    function isAllowedRasterImage() {
+      return request.resource != null
+        && request.resource.size > 0
+        && request.resource.contentType in ['image/jpeg', 'image/png', 'image/webp'];
+    }
+
+    function isAllowedBookingDocument() {
+      return request.resource != null
+        && request.resource.size > 0
+        && request.resource.contentType in ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
+    }
+
+    function isStorageAdminDataValid(adminData) {
+      return ('uid' in adminData) && adminData.uid == request.auth.uid
+        && ('role' in adminData) && adminData.role == 'admin'
+        && ('active' in adminData) && adminData.active == true
+        && (!('revokedAt' in adminData) || adminData.revokedAt == null);
+    }
+
+    function isStorageAdmin() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && firestore.exists(/databases/ai-studio-la3ib-c2efd6fd-7a67-4343-b3f5-86cd82af971d/documents/admins/$(request.auth.uid))
+        && isStorageAdminDataValid(
+          firestore.get(/databases/ai-studio-la3ib-c2efd6fd-7a67-4343-b3f5-86cd82af971d/documents/admins/$(request.auth.uid)).data
         );
     }
 
-    // Venue photos: /venues/{venueId}/{fileName}
-    match /venues/{venueId}/{fileName} {
-      allow read: if true;
-      allow write: if request.auth != null
-        && (
-          request.auth.token.email == "Khalidalami5555@gmail.com" ||
-          firestore.exists(/databases/(default)/documents/admins/$(request.auth.uid))
+    function isStorageLifecycleBlocked(lifecycleData) {
+      return ('state' in lifecycleData)
+        && lifecycleData.state in ['deleted_by_admin', 'deleted_by_user', 'deletion_pending'];
+    }
+
+    function isStorageAccountDeleted() {
+      return firestore.exists(/databases/ai-studio-la3ib-c2efd6fd-7a67-4343-b3f5-86cd82af971d/documents/accountLifecycle/$(request.auth.uid))
+        && isStorageLifecycleBlocked(
+          firestore.get(/databases/ai-studio-la3ib-c2efd6fd-7a67-4343-b3f5-86cd82af971d/documents/accountLifecycle/$(request.auth.uid)).data
+        );
+    }
+
+    function isStorageModBanActive(mod) {
+      return (
+        (('isBanned' in mod) && mod.isBanned == true) ||
+        (('isSuspended' in mod) && mod.isSuspended == true)
+      ) && (
+        !('banExpiresAtTs' in mod) ||
+        mod.banExpiresAtTs == null ||
+        !(mod.banExpiresAtTs is timestamp) ||
+        request.time < mod.banExpiresAtTs
+      );
+    }
+
+    function isStorageModHostingRestricted(mod) {
+      return (
+        ('canOrganize' in mod) && mod.canOrganize == false
+      ) && (
+        !('hostingRestrictionExpiresAtTs' in mod) ||
+        mod.hostingRestrictionExpiresAtTs == null ||
+        !(mod.hostingRestrictionExpiresAtTs is timestamp) ||
+        request.time < mod.hostingRestrictionExpiresAtTs
+      );
+    }
+
+    function isStorageModEligibleForHosting(mod) {
+      return !isStorageModBanActive(mod) && !isStorageModHostingRestricted(mod);
+    }
+
+    function isStorageUserBanned() {
+      return firestore.exists(/databases/ai-studio-la3ib-c2efd6fd-7a67-4343-b3f5-86cd82af971d/documents/userModeration/$(request.auth.uid))
+        ? isStorageModBanActive(
+            firestore.get(/databases/ai-studio-la3ib-c2efd6fd-7a67-4343-b3f5-86cd82af971d/documents/userModeration/$(request.auth.uid)).data
+          )
+        : (
+            firestore.exists(/databases/ai-studio-la3ib-c2efd6fd-7a67-4343-b3f5-86cd82af971d/documents/users/$(request.auth.uid))
+            && isStorageModBanActive(
+              firestore.get(/databases/ai-studio-la3ib-c2efd6fd-7a67-4343-b3f5-86cd82af971d/documents/users/$(request.auth.uid)).data
+            )
+          );
+    }
+
+    // Evaluates BOTH ban AND hosting restriction from a single fetched moderation/user document.
+    function isStorageUserEligibleForHostingDirect() {
+      return firestore.exists(/databases/ai-studio-la3ib-c2efd6fd-7a67-4343-b3f5-86cd82af971d/documents/userModeration/$(request.auth.uid))
+        ? isStorageModEligibleForHosting(
+            firestore.get(/databases/ai-studio-la3ib-c2efd6fd-7a67-4343-b3f5-86cd82af971d/documents/userModeration/$(request.auth.uid)).data
+          )
+        : (
+            !firestore.exists(/databases/ai-studio-la3ib-c2efd6fd-7a67-4343-b3f5-86cd82af971d/documents/users/$(request.auth.uid))
+            || isStorageModEligibleForHosting(
+              firestore.get(/databases/ai-studio-la3ib-c2efd6fd-7a67-4343-b3f5-86cd82af971d/documents/users/$(request.auth.uid)).data
+            )
+          );
+    }
+
+    // Combined owner eligibility check (checks admin once, lifecycle once, moderation once).
+    function canStorageUserWriteOwnMedia() {
+      return request.auth != null && (
+        isStorageAdmin() || (
+          !isStorageAccountDeleted()
+          && !isStorageUserBanned()
         )
-        && request.resource.size < 10 * 1024 * 1024 // 10MB max
-        && request.resource.contentType.matches('image/.*');
+      );
     }
 
-    // Private user booking confirmation documents: /bookings/{userId}/{fileName}
-    match /bookings/{userId}/{fileName} {
-      allow read: if request.auth != null && request.auth.uid == userId;
-      allow write: if request.auth != null 
+    // Combined booking upload eligibility check (checks admin once, lifecycle once, ban+hosting once).
+    function canStorageUserUploadBooking() {
+      return request.auth != null && (
+        isStorageAdmin() || (
+          !isStorageAccountDeleted()
+          && isStorageUserEligibleForHostingDirect()
+        )
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. User Profile Avatars & Banners (/users/{userId}/{fileName})
+    // Public display images: JPEG, PNG, or WebP ONLY (blocks SVG/HTML/JS/PDF).
+    // Strictly owner-only create/update (non-deleted, non-banned); owner or admin delete.
+    // Max size: 5MB for avatars, 8MB for banners.
+    // -------------------------------------------------------------------------
+    match /users/{userId}/{fileName} {
+      allow read: if isValidStorageId(userId) && isSafeStorageFileName(fileName);
+      allow create, update: if isValidStorageId(userId)
+        && isSafeStorageFileName(fileName)
+        && request.auth != null
         && request.auth.uid == userId
-        && request.resource.size < 10 * 1024 * 1024 // 10MB max
-        && (request.resource.contentType.matches('image/.*') || request.resource.contentType == 'application/pdf');
-      allow delete: if request.auth != null && request.auth.uid == userId;
+        && isAllowedRasterImage()
+        && (
+          (fileName.matches('^banner_.*') && request.resource.size <= 8 * 1024 * 1024)
+          || (!fileName.matches('^banner_.*') && request.resource.size <= 5 * 1024 * 1024)
+        )
+        && canStorageUserWriteOwnMedia();
+      allow delete: if isValidStorageId(userId)
+        && isSafeStorageFileName(fileName)
+        && request.auth != null
+        && (
+          (request.auth.uid == userId && !isStorageAccountDeleted() && !isStorageUserBanned())
+          || isStorageAdmin()
+        );
     }
 
-    // Default deny
+    // -------------------------------------------------------------------------
+    // 2. Venue / Court Photos (/venues/{venueId}/{fileName})
+    // Strictly verified administrator create/update/delete; JPEG, PNG, WebP <= 10MB.
+    // -------------------------------------------------------------------------
+    match /venues/{venueId}/{fileName} {
+      allow read: if isValidStorageId(venueId) && isSafeStorageFileName(fileName);
+      allow create, update: if isValidStorageId(venueId)
+        && isSafeStorageFileName(fileName)
+        && isAllowedRasterImage()
+        && request.resource.size <= 10 * 1024 * 1024
+        && isStorageAdmin();
+      allow delete: if isValidStorageId(venueId)
+        && isSafeStorageFileName(fileName)
+        && isStorageAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Private Booking Confirmation Documents (/bookings/{userId}/{fileName})
+    // Strictly PRIVATE: owner (non-deleted) or verified admin read/delete only.
+    // Create/update requires non-deleted, non-banned, hosting-eligible owner.
+    // Allowed formats: JPEG, PNG, WebP, PDF <= 10MB (blocks SVG/HTML/JS/executables).
+    // Clients must access via authenticated SDK (`getBlob`) without permanent token URLs.
+    // -------------------------------------------------------------------------
+    match /bookings/{userId}/{fileName} {
+      allow read: if isValidStorageId(userId)
+        && isSafeStorageFileName(fileName)
+        && request.auth != null
+        && (
+          (request.auth.uid == userId && !isStorageAccountDeleted())
+          || isStorageAdmin()
+        );
+      allow create, update: if isValidStorageId(userId)
+        && isSafeStorageFileName(fileName)
+        && request.auth != null
+        && request.auth.uid == userId
+        && isAllowedBookingDocument()
+        && request.resource.size <= 10 * 1024 * 1024
+        && canStorageUserUploadBooking();
+      allow delete: if isValidStorageId(userId)
+        && isSafeStorageFileName(fileName)
+        && request.auth != null
+        && (
+          (request.auth.uid == userId && !isStorageAccountDeleted())
+          || isStorageAdmin()
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Support Ticket Attachments (/supportAttachments/{userId}/{fileName})
+    // Preserves Task 4 appeal capability: banned/suspended non-deleted users
+    // may still upload support screenshots; deleted accounts are strictly blocked.
+    // Allowed formats: JPEG, PNG, WebP <= 5MB.
+    // -------------------------------------------------------------------------
+    match /supportAttachments/{userId}/{fileName} {
+      allow read: if isValidStorageId(userId)
+        && isSafeStorageFileName(fileName)
+        && request.auth != null
+        && (
+          (request.auth.uid == userId && !isStorageAccountDeleted())
+          || isStorageAdmin()
+        );
+      allow create, update: if isValidStorageId(userId)
+        && isSafeStorageFileName(fileName)
+        && request.auth != null
+        && request.auth.uid == userId
+        && isAllowedRasterImage()
+        && request.resource.size <= 5 * 1024 * 1024
+        && (!isStorageAccountDeleted() || isStorageAdmin());
+      allow delete: if isValidStorageId(userId)
+        && isSafeStorageFileName(fileName)
+        && request.auth != null
+        && (
+          (request.auth.uid == userId && !isStorageAccountDeleted())
+          || isStorageAdmin()
+        );
+    }
+
+    // Default deny catch-all for all other Storage paths
     match /{allPaths=**} {
       allow read, write: if false;
     }

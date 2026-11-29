@@ -30,12 +30,12 @@ export const HelpSupportSection: React.FC<HelpSupportSectionProps> = ({
 }) => {
   const { currentUser, firebaseUser, authStatus, language, t, setSupportDashboardOpen, unreadSupportTicketsCount } = useApp();
 
-  const userEmail = (firebaseUser?.email || '').toLowerCase().trim();
   const isAuthorizedStaff = Boolean(
     firebaseUser &&
+    firebaseUser.emailVerified &&
     authStatus === 'authenticated' &&
     !currentUser.isDemoUser &&
-    (userEmail === 'khalidalami5555@gmail.com' || currentUser.isAdmin)
+    currentUser.isAdmin
   );
 
   const [isCreateOpen, setIsCreateOpen] = useState(false);

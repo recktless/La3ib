@@ -1,5 +1,5 @@
 import React from 'react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { 
   isLocationInKuwait, 
@@ -57,6 +57,7 @@ vi.mock('@vis.gl/react-google-maps', () => ({
 describe('Kuwait Map Restrictions & Geographic Validation', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubEnv('VITE_GOOGLE_MAPS_API_KEY', 'test-google-maps-key-only');
     capturedMapProps.list = [];
     mockAppContextValue.current = {
       games: INITIAL_GAMES,
@@ -68,6 +69,10 @@ describe('Kuwait Map Restrictions & Geographic Validation', () => {
       language: 'en',
       t: (en: string, _ar: string) => en
     };
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   describe('isLocationInKuwait Boundary Check', () => {

@@ -175,7 +175,7 @@ describe('Permanent Date & Time Locks and Default Profile Banner', () => {
 
       expect(source).toContain('setAttachedBookingRemoved(true)');
       expect(source).toContain('setConfirmedBookingData(null)');
-      expect(source).toContain('setPreviewUrl(null)');
+      expect(source).toContain('setManagedPreviewUrl(null)');
       expect(source).toContain('setUploadedFile(null)');
     });
   });

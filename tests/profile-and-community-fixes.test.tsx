@@ -101,7 +101,7 @@ describe('La3ib — Task 7: Profile & Community Fixes Verification Suite', () =>
     it('provides avatar upload controls and accepts standard image types', () => {
       const html = renderToStaticMarkup(<ProfileTab />);
       expect(html).toContain('Upload Profile Photo');
-      expect(html).toContain('accept="image/*"');
+      expect(html).toContain('accept="image/jpeg,image/png,image/webp"');
       expect(html).toContain('type="file"');
     });
 

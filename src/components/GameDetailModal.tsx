@@ -93,6 +93,7 @@ export const GameDetailModal: React.FC<{ initialTab?: 'details' | 'chat' | 'orga
     markPaymentLinkRequestHandled,
     getPaymentLinkRequests,
     getGameWamdPhoneNumber,
+    authoritativeNowMs,
     language,
     t 
   } = useApp();
@@ -204,7 +205,7 @@ export const GameDetailModal: React.FC<{ initialTab?: 'details' | 'chat' | 'orga
     )
   );
   const isParticipant = isOrganizer || isJoined;
-  const isGameExpired = Boolean(game && isGameExpiredKuwait(game));
+  const isGameExpired = Boolean(game && isGameExpiredKuwait(game, authoritativeNowMs ?? Date.now()));
   const isGameCompleted = Boolean(game && (game.status === 'Completed' || isGameExpired));
   const isGameCancelled = Boolean(game && game.status === 'Cancelled');
   const isGameLocked = isGameCancelled || isGameCompleted;
@@ -274,7 +275,7 @@ export const GameDetailModal: React.FC<{ initialTab?: 'details' | 'chat' | 'orga
   const isLinkRequested = Boolean(userPendingRequest || paymentLinkRequested);
 
   const handleRequestLink = async () => {
-    if (!game) return;
+    if (!game || isGameLocked) return;
     if (isLinkRequested || isRequestingLink) return;
     setIsRequestingLink(true);
     setLinkRequestError(null);
@@ -995,8 +996,8 @@ export const GameDetailModal: React.FC<{ initialTab?: 'details' | 'chat' | 'orga
                     </div>
                   )}
 
-                  {/* Request Payment Link Action for eligible participants when Request Link is selected */}
-                  {isCostSharingMethodSelected(game.costSharing, 'request_link') && isJoined && !isOrganizer && (
+                  {/* Request Payment Link Action for eligible participants when Request Link is selected (active games only) */}
+                  {!isGameLocked && isCostSharingMethodSelected(game.costSharing, 'request_link') && isJoined && !isOrganizer && (
                     <div className="pt-2 border-t border-slate-200 dark:border-[#22304E] space-y-2">
                       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
                         <p className="text-[11px] text-slate-500 dark:text-slate-400">

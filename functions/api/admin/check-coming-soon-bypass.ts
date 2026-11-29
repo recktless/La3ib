@@ -3,7 +3,13 @@
  * Validates existing bypass tokens or cookies
  */
 
-interface Env {
+import {
+  buildCorsHeaders,
+  handleCorsPreflight,
+  type CorsEnvConfig
+} from '../../../src/lib/serverCors';
+
+interface Env extends CorsEnvConfig {
   ADMIN_BYPASS_SECRET?: string;
   [key: string]: any;
 }
@@ -26,20 +32,37 @@ export type PagesFunction<
 
 const DEFAULT_SECRET = 'la3ib_admin_bypass_secret_4709_kw_secure';
 
-function getCorsHeaders(request: Request): Headers {
-  const headers = new Headers();
-  headers.set('Content-Type', 'application/json; charset=utf-8');
+function getCorsHeaders(request: Request, env?: Env): Headers {
   const origin = request.headers.get('Origin');
-  if (origin) {
-    headers.set('Access-Control-Allow-Origin', origin);
-    headers.set('Access-Control-Allow-Credentials', 'true');
-  } else {
-    headers.set('Access-Control-Allow-Origin', '*');
+  const result = buildCorsHeaders(request, {
+    env,
+    allowedMethods: ['POST', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Accept'],
+    allowCredentials: true
+  });
+  // Temporary pre-launch Coming Soon preview compatibility (scheduled for removal at public launch;
+  // NEVER grants admin privileges or authorizes privileged APIs).
+  if (origin && !result.headers.get('Access-Control-Allow-Origin')) {
+    try {
+      const parsed = new URL(origin);
+      const host = parsed.hostname.toLowerCase();
+      const isPreviewHost =
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        host.endsWith('.la3ib.app') ||
+        host.endsWith('.run.app') ||
+        host.endsWith('.pages.dev');
+      if (isPreviewHost && (parsed.protocol === 'https:' || parsed.protocol === 'http:')) {
+        result.headers.set('Access-Control-Allow-Origin', `${parsed.protocol}//${parsed.host}`);
+        result.headers.set('Access-Control-Allow-Credentials', 'true');
+        result.headers.set('Access-Control-Allow-Methods', 'POST, OPTIONS');
+        result.headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept');
+      }
+    } catch {
+      // ignore malformed origin
+    }
   }
-  headers.set('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept, X-Requested-With');
-  headers.set('Access-Control-Max-Age', '86400');
-  return headers;
+  return result.headers;
 }
 
 function base64UrlEncode(bytes: Uint8Array): string {
@@ -102,13 +125,18 @@ async function verifyToken(secret: string, token: string): Promise<{ valid: bool
 }
 
 export const onRequestOptions: PagesFunction<Env> = async (context) => {
-  return new Response(null, { status: 204, headers: getCorsHeaders(context.request) });
+  return handleCorsPreflight(context.request, {
+    env: context.env,
+    allowedMethods: ['POST', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Accept'],
+    allowCredentials: true
+  });
 };
 
 export const onRequestPost: PagesFunction<Env> = async (context) => {
   const { request, env } = context;
   const secret = env.ADMIN_BYPASS_SECRET || DEFAULT_SECRET;
-  const headers = getCorsHeaders(request);
+  const headers = getCorsHeaders(request, env);
 
   try {
     let token: string | null = null;

@@ -6,3 +6,11 @@ coverage/
 *.log
 .env*
 !.env.example
+.dev.vars
+.dev.vars.*
+.wrangler/
+*.pem
+*.key
+*service-account*.json
+*serviceAccount*.json
+firebase-adminsdk*.json

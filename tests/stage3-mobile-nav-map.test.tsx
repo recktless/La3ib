@@ -1,5 +1,5 @@
 import React from 'react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { BottomNav } from '../src/components/BottomNav';
 import { Sidebar } from '../src/components/Sidebar';
@@ -155,6 +155,7 @@ describe('La3ib — Stage 3: Community Games & Players View', () => {
 
 describe('La3ib — Stage 3: Dedicated Kuwait Google Map & Carousel', () => {
   beforeEach(() => {
+    vi.stubEnv('VITE_GOOGLE_MAPS_API_KEY', 'test-google-maps-key-only');
     mockAppContextValue.current = {
       games: INITIAL_GAMES,
       selectedSport: 'All',
@@ -165,6 +166,10 @@ describe('La3ib — Stage 3: Dedicated Kuwait Google Map & Carousel', () => {
       language: 'en',
       t: (en: string) => en
     };
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   it('renders Google Map canvas and compact game cards carousel', () => {

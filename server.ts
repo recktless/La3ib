@@ -1,50 +1,206 @@
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI } from '@google/genai';
 import dotenv from 'dotenv';
 import crypto from 'crypto';
 import { moderateText } from './src/lib/contentModeration.ts';
 import { sendSupportEmail } from './src/lib/supportMail.ts';
+import {
+  DEFAULT_FIREBASE_PROJECT_ID,
+  DEFAULT_FIRESTORE_DATABASE_ID,
+  fetchAuthoritativeSupportTicketViaFirestoreRest,
+  requireActiveUser,
+  requireSupportCaller,
+  verifyAdminInFirestoreRest
+} from './src/lib/serverAuth.ts';
+import { evaluateOrigin } from './src/lib/serverCors.ts';
+import { buildSecurityHeaders } from './src/lib/securityHeaders.ts';
+import { executeAdminAction } from './src/lib/adminOperations.ts';
+import {
+  BOOKING_EXTRACTION_MODEL,
+  executeBookingExtractionWithGemini,
+  resolveGeminiTimeoutMs,
+  ScopedExtractionCache,
+  validateBookingExtractionPayload,
+  type GeminiInvokeFn
+} from './src/lib/bookingExtractionSecurity.ts';
+import {
+  DEFAULT_BOOKING_EXTRACTION_LIMITS,
+  DEFAULT_SUPPORT_NOTIFY_LIMITS,
+  EndpointRateLimiter,
+  extractSafeClientIp,
+  resolveRateLimitConfigFromEnv,
+  selectRateLimitStore,
+  type RateLimitRuleConfig
+} from './src/lib/rateLimiter.ts';
+import {
+  createSafeHttpErrorPayload,
+  createSecureLogger,
+  getOrCreateRequestId
+} from './src/lib/secureLogger.ts';
+import { validateServerEnvironment } from './src/lib/envSecurity.ts';
 
 dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const app = express();
+const serverLogger = createSecureLogger('express-server');
 
-// Universal CORS & Preflight Middleware for Mobile & Cross-Origin Compatibility
+// SEC-09: Rate limiters & per-UID SHA-256 extraction deduplication cache
+let bookingRateLimiter = new EndpointRateLimiter({
+  namespace: 'express_extract_booking',
+  rules: resolveRateLimitConfigFromEnv(DEFAULT_BOOKING_EXTRACTION_LIMITS, process.env, 'BOOKING_EXTRACT'),
+  store: selectRateLimitStore({
+    FIREBASE_SERVICE_ACCOUNT_JSON: process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
+    FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID,
+    FIRESTORE_DATABASE_ID: process.env.FIRESTORE_DATABASE_ID
+  })
+});
+
+let supportNotifyRateLimiter = new EndpointRateLimiter({
+  namespace: 'express_support_notify',
+  rules: DEFAULT_SUPPORT_NOTIFY_LIMITS
+});
+
+const expressExtractionCache = new ScopedExtractionCache();
+let expressGeminiInvokerOverride: GeminiInvokeFn | undefined;
+let expressActiveUserGuardOverride: typeof requireActiveUser | undefined;
+
+export function _setExpressBookingTestHooks(hooks: {
+  invokeGemini?: GeminiInvokeFn;
+  requireActiveUser?: typeof requireActiveUser;
+  rateLimitRules?: Partial<RateLimitRuleConfig>;
+}): void {
+  expressGeminiInvokerOverride = hooks.invokeGemini;
+  expressActiveUserGuardOverride = hooks.requireActiveUser;
+  expressExtractionCache.clear();
+  bookingRateLimiter = new EndpointRateLimiter({
+    namespace: 'express_extract_booking',
+    rules: { ...DEFAULT_BOOKING_EXTRACTION_LIMITS, ...(hooks.rateLimitRules || {}) }
+  });
+}
+
+export function _resetExpressSecurityStateForTests(): void {
+  expressGeminiInvokerOverride = undefined;
+  expressActiveUserGuardOverride = undefined;
+  expressExtractionCache.clear();
+  bookingRateLimiter = new EndpointRateLimiter({
+    namespace: 'express_extract_booking',
+    rules: resolveRateLimitConfigFromEnv(DEFAULT_BOOKING_EXTRACTION_LIMITS, process.env, 'BOOKING_EXTRACT')
+  });
+  supportNotifyRateLimiter = new EndpointRateLimiter({
+    namespace: 'express_support_notify',
+    rules: DEFAULT_SUPPORT_NOTIFY_LIMITS
+  });
+}
+
+export const app = express();
+
+// Strict HTTP Security Headers, Request Correlation ID & CORS Middleware (SEC-07, SEC-13, SEC-20)
+// - Emits tailored, non-wildcard CSP, HSTS (on HTTPS/prod), nosniff, Referrer-Policy, Permissions-Policy, X-Frame-Options
+// - Explicit origin allowlist (production: la3ibkw.com / www.la3ibkw.com / ALLOWED_ORIGINS; localhost in dev only)
+// - Never reflects arbitrary origins and never sends wildcard '*' with credentials
 app.use((req, res, next) => {
+  const requestId = getOrCreateRequestId(req.headers['x-request-id']);
+  res.locals.requestId = requestId;
+  res.setHeader('X-Request-Id', requestId);
+
+  const isProd = process.env.NODE_ENV === 'production';
+  const isHttps = Boolean(req.secure || req.headers['x-forwarded-proto'] === 'https');
+  const isApiRoute = req.path.startsWith('/api/');
+  const allowPreviewFraming = !isProd || process.env.ALLOW_PREVIEW_FRAMING === 'true';
+
+  const secHeaders = buildSecurityHeaders({
+    isProduction: isProd,
+    allowPreviewFraming,
+    isHttps,
+    isApiRoute
+  });
+  for (const [headerName, headerValue] of Object.entries(secHeaders)) {
+    res.setHeader(headerName, headerValue);
+  }
+
   const origin = req.headers.origin;
-  res.setHeader('Access-Control-Allow-Origin', origin || '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS, HEAD');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept, X-Requested-With');
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
-  res.setHeader('Access-Control-Max-Age', '86400');
+  const isComingSoonCookieRoute =
+    req.path === '/api/admin/verify-coming-soon-bypass' ||
+    req.path === '/api/admin/check-coming-soon-bypass' ||
+    req.path === '/api/admin/logout';
+
+  res.setHeader('Vary', 'Origin');
+
+  const originEval = evaluateOrigin(origin, {
+    env: {
+      NODE_ENV: process.env.NODE_ENV,
+      ENVIRONMENT: process.env.ENVIRONMENT,
+      ALLOWED_ORIGINS: process.env.ALLOWED_ORIGINS
+    }
+  });
+
+  if (originEval.hasOrigin && originEval.allowed && originEval.normalizedOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', originEval.normalizedOrigin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept');
+    res.setHeader('Access-Control-Max-Age', '86400');
+    if (isComingSoonCookieRoute) {
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+    }
+  }
 
   if (req.method === 'OPTIONS') {
+    if (originEval.hasOrigin && !originEval.allowed) {
+      return res.status(403).json({
+        success: false,
+        error: 'Cross-origin request from this origin is not permitted.',
+        requestId
+      });
+    }
     return res.status(204).end();
   }
   next();
 });
 
-app.use(express.json({ limit: '20mb' }));
+// Route-scoped JSON body size limits (SEC-09):
+// - 14MB allowed ONLY for booking document extraction upload (supports <= 10MB decoded file; down from 20MB)
+// - 64KB strict default for all other API endpoints (admin, support, moderation)
+const largeUploadJsonParser = express.json({ limit: '14mb' });
+const strictDefaultJsonParser = express.json({ limit: '64kb' });
 
-// Custom middleware to ensure JSON syntax errors return valid JSON instead of HTML
+app.use((req, res, next) => {
+  if (req.path === '/api/extract-booking') {
+    return largeUploadJsonParser(req, res, next);
+  }
+  return strictDefaultJsonParser(req, res, next);
+});
+
+// Ensure JSON syntax and payload-too-large errors always return structured JSON without stack traces
 app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  const requestId = res.locals?.requestId as string | undefined;
+  if (err?.type === 'entity.too.large') {
+    return res.status(413).json(
+      createSafeHttpErrorPayload({
+        code: 'PAYLOAD_TOO_LARGE',
+        message: 'Request payload exceeds the maximum allowed size.',
+        requestId
+      })
+    );
+  }
   if (err instanceof SyntaxError && 'body' in err) {
-    return res.status(400).json({
-      success: false,
-      error: 'Invalid JSON request payload.',
-      errorAr: 'حمولة الطلب غير صالحة.'
-    });
+    return res.status(400).json(
+      createSafeHttpErrorPayload({
+        code: 'INVALID_JSON',
+        message: 'Invalid JSON request payload.',
+        errorAr: 'حمولة الطلب غير صالحة.',
+        requestId
+      })
+    );
   }
   next(err);
 });
 
 // Healthcheck
 app.get('/api/health', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   res.json({ status: 'ok', time: new Date().toISOString() });
 });
 
@@ -55,600 +211,195 @@ app.get('/api/time', (_req, res) => {
   res.json({ serverTimeMs, iso: new Date(serverTimeMs).toISOString() });
 });
 
-// Helper: Decode base64url string to Uint8Array using Web standard APIs
-function base64UrlDecode(str: string): Uint8Array {
-  let base64 = str.replace(/-/g, '+').replace(/_/g, '/');
-  while (base64.length % 4) {
-    base64 += '=';
-  }
-  const binaryStr = atob(base64);
-  const len = binaryStr.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
-    bytes[i] = binaryStr.charCodeAt(i);
-  }
-  return bytes;
-}
-
-function parseJwtHeader(token: string): { alg?: string; kid?: string; typ?: string } | null {
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 3) return null;
-    const bytes = base64UrlDecode(parts[0]);
-    const jsonStr = new TextDecoder().decode(bytes);
-    return JSON.parse(jsonStr);
-  } catch {
-    return null;
-  }
-}
-
-function parseJwtPayload(token: string): {
-  aud?: string;
-  iss?: string;
-  sub?: string;
-  exp?: number;
-  auth_time?: number;
-  email?: string;
-  [key: string]: any;
-} | null {
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 3) return null;
-    const bytes = base64UrlDecode(parts[1]);
-    const jsonStr = new TextDecoder().decode(bytes);
-    return JSON.parse(jsonStr);
-  } catch {
-    return null;
-  }
-}
-
-let cachedJwks: { keys: any[]; expiresAt: number } | null = null;
-
-async function getGoogleJwks(): Promise<any[]> {
-  const now = Date.now();
-  if (cachedJwks && cachedJwks.expiresAt > now && cachedJwks.keys.length > 0) {
-    return cachedJwks.keys;
-  }
-
-  try {
-    const res = await fetch('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com');
-    if (!res.ok) throw new Error(`Google JWK fetch failed: ${res.statusText}`);
-    const data = await res.json() as { keys?: any[] };
-    if (!data.keys || !Array.isArray(data.keys)) throw new Error('Malformed Google JWK response');
-
-    let maxAgeSeconds = 3600;
-    const cacheControl = res.headers.get('cache-control');
-    if (cacheControl) {
-      const match = cacheControl.match(/max-age=(\d+)/i);
-      if (match && match[1]) maxAgeSeconds = parseInt(match[1], 10);
-    }
-
-    cachedJwks = { keys: data.keys, expiresAt: now + (maxAgeSeconds * 1000) };
-    return cachedJwks.keys;
-  } catch (err) {
-    console.warn('[server] Warning fetching Google JWKs:', err);
-    return cachedJwks?.keys || [];
-  }
-}
-
-async function verifyFirebaseToken(
-  token: string,
-  projectId = 'influential-odyssey-hggh3',
-  firebaseApiKey = 'AIzaSyAUd_jJLMDLetznk0prLaeE-_XvfG-0wOk'
-): Promise<{ valid: boolean; uid?: string; email?: string; error?: string }> {
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 3) return { valid: false, error: 'Malformed token structure' };
-
-    const header = parseJwtHeader(token);
-    const payload = parseJwtPayload(token);
-    if (!header || !payload) return { valid: false, error: 'Could not decode authentication token' };
-    if (header.alg !== 'RS256') return { valid: false, error: `Unsupported algorithm: ${header.alg}` };
-    if (!header.kid) return { valid: false, error: 'Missing key ID in token header' };
-
-    const nowSeconds = Math.floor(Date.now() / 1000);
-    if (typeof payload.exp !== 'number' || payload.exp < nowSeconds - 60) {
-      return { valid: false, error: 'Authentication session expired. Please sign in again.' };
-    }
-    if (typeof payload.auth_time !== 'number' || payload.auth_time > nowSeconds + 60) {
-      return { valid: false, error: 'Token issued in the future (invalid auth_time)' };
-    }
-    if (payload.aud !== projectId) {
-      return { valid: false, error: `Invalid token audience (${payload.aud} != ${projectId})` };
-    }
-    const expectedIssuer = `https://securetoken.google.com/${projectId}`;
-    if (payload.iss !== expectedIssuer) {
-      return { valid: false, error: `Invalid token issuer (${payload.iss} != ${expectedIssuer})` };
-    }
-    if (!payload.sub || typeof payload.sub !== 'string') {
-      return { valid: false, error: 'Invalid user ID in authentication token' };
-    }
-
-    const jwks = await getGoogleJwks();
-    const matchingKey = jwks.find((k: any) => k.kid === header.kid);
-    if (matchingKey) {
-      const cryptoKey = await crypto.subtle.importKey(
-        'jwk',
-        { kty: matchingKey.kty, alg: matchingKey.alg, n: matchingKey.n, e: matchingKey.e, ext: true },
-        { name: 'RSASSA-PKCS1-v1_5', hash: { name: 'SHA-256' } },
-        false,
-        ['verify']
-      );
-      const signedData = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
-      const signatureBytes = base64UrlDecode(parts[2]);
-      const isValid = await crypto.subtle.verify(
-        'RSASSA-PKCS1-v1_5',
-        cryptoKey,
-        signatureBytes as unknown as BufferSource,
-        signedData as unknown as BufferSource
-      );
-      if (isValid) return { valid: true, uid: payload.sub, email: payload.email };
-    }
-
-    if (firebaseApiKey) {
-      try {
-        const verifyRes = await fetch(
-          `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${firebaseApiKey}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ idToken: token })
-          }
-        );
-        if (verifyRes.ok) {
-          const verifyData = await verifyRes.json() as any;
-          if (verifyData.users && verifyData.users.length > 0) {
-            return { valid: true, uid: verifyData.users[0].localId, email: verifyData.users[0].email || payload?.email };
-          }
-        }
-      } catch (fbErr) {
-        console.warn('[server] Fallback token check error:', fbErr);
-      }
-    }
-
-    return { valid: false, error: 'Token cryptographic signature verification failed' };
-  } catch (err: any) {
-    return { valid: false, error: err?.message || 'Token verification error' };
-  }
-}
-
-// Universal Booking Confirmation Document Extraction API
+// Universal Booking Confirmation Document Extraction API (SEC-09: gemini-3.8-flash)
+// Validates fileBase64, mimeType, magic bytes, anti-SSRF, per-UID/IP rate limits, concurrency, timeout & deduplication.
 app.post('/api/extract-booking', async (req, res) => {
+  const requestId = res.locals.requestId as string;
+  let releaseRateLimit: (() => void) | null = null;
+
   try {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return res.status(401).json({
+    const projectId = process.env.FIREBASE_PROJECT_ID || DEFAULT_FIREBASE_PROJECT_ID;
+    const databaseId = (process.env.FIRESTORE_DATABASE_ID || DEFAULT_FIRESTORE_DATABASE_ID).trim();
+
+    const activeUserGuard = expressActiveUserGuardOverride || requireActiveUser;
+    const authResult = await activeUserGuard(req.headers.authorization, {
+      projectId,
+      databaseId,
+      firebaseApiKey: process.env.FIREBASE_API_KEY,
+      checkLiveAccountStatus: Boolean(process.env.FIREBASE_API_KEY),
+      requireHostingPrivilege: true
+    });
+
+    if (!authResult.ok) {
+      serverLogger.warn('extract_booking_auth_rejected', { code: authResult.code, statusCode: authResult.statusCode }, requestId);
+      return res.status(authResult.statusCode).json({
         success: false,
-        error: 'Authentication required. Missing or invalid Authorization header.'
+        code: authResult.code,
+        error: authResult.error,
+        requestId
       });
     }
 
-    const token = authHeader.slice(7).trim();
-    if (!token) {
-      return res.status(401).json({
-        success: false,
-        error: 'Authentication required. Bearer token is empty.'
-      });
+    const uid = authResult.user.uid;
+
+    // 1. Validate fileBase64, mimeType, decoded size (<=10MB), magic bytes, and reject remote URLs BEFORE Gemini
+    const validation = validateBookingExtractionPayload(req.body);
+    if (!validation.ok) {
+      serverLogger.warn('extract_booking_payload_rejected', { uid, code: validation.code, statusCode: validation.statusCode }, requestId);
+      return res.status(validation.statusCode).json(
+        createSafeHttpErrorPayload({
+          code: validation.code,
+          message: validation.error,
+          requestId
+        })
+      );
     }
 
-    const authCheck = await verifyFirebaseToken(token);
-    if (!authCheck.valid) {
-      return res.status(401).json({
-        success: false,
-        error: authCheck.error || 'Invalid or expired authentication token. Please sign in again.'
-      });
+    // 2. Server-side per-UID + per-IP rate limiting & atomic in-flight concurrency guard
+    const clientIp = extractSafeClientIp({
+      cfConnectingIp: typeof req.headers['cf-connecting-ip'] === 'string' ? req.headers['cf-connecting-ip'] : null,
+      xForwardedFor: req.headers['x-forwarded-for'],
+      remoteAddress: req.socket.remoteAddress || req.ip || null,
+      trustProxy: process.env.TRUST_PROXY === 'true'
+    });
+
+    const rateDecision = await bookingRateLimiter.acquire({ uid, clientIp });
+    if (!rateDecision.allowed) {
+      res.setHeader('Retry-After', String(rateDecision.retryAfterSeconds));
+      serverLogger.warn(
+        'extract_booking_rate_limited',
+        { uid, scope: rateDecision.scope, code: rateDecision.code, retryAfterSeconds: rateDecision.retryAfterSeconds },
+        requestId
+      );
+      return res.status(429).json(
+        createSafeHttpErrorPayload({
+          code: rateDecision.code,
+          message: rateDecision.error,
+          errorAr: rateDecision.errorAr,
+          retryAfterSeconds: rateDecision.retryAfterSeconds,
+          requestId
+        })
+      );
     }
+    releaseRateLimit = rateDecision.release;
+    res.setHeader('X-RateLimit-Remaining', String(rateDecision.remainingUidWindow));
 
-    const { fileBase64, mimeType, fileName } = req.body;
-    if (!fileBase64 || !mimeType) {
-      return res.status(400).json({ 
-        success: false, 
-        error: 'Missing fileBase64 or mimeType in request payload' 
-      });
-    }
-
-    if (typeof fileBase64 === 'string' && fileBase64.length > 20 * 1024 * 1024) {
-      return res.status(413).json({
-        success: false,
-        error: 'Document exceeds 10MB limit. Please upload a smaller file.'
-      });
-    }
-
-    // Ensure valid mime types
-    const validMimes = [
-      'image/jpeg',
-      'image/jpg',
-      'image/png',
-      'image/webp',
-      'application/pdf'
-    ];
-
-    if (!validMimes.includes(mimeType.toLowerCase())) {
-      return res.status(400).json({
-        success: false,
-        error: 'Unsupported document format. Please provide a JPG, PNG, WebP, or PDF.'
-      });
-    }
-
+    // 3. Server-only Gemini API key check (never exposed to client)
     const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      return res.status(503).json({
-        success: false,
-        error: 'Gemini API key is not configured on the server environment. Please set GEMINI_API_KEY.'
-      });
+    if (!apiKey || !apiKey.trim()) {
+      serverLogger.error('extract_booking_api_key_missing', { uid, model: BOOKING_EXTRACTION_MODEL }, requestId);
+      return res.status(503).json(
+        createSafeHttpErrorPayload({
+          code: 'EXTRACTION_SERVICE_UNCONFIGURED',
+          message: 'Automatic booking extraction is currently unavailable. Please enter details manually.',
+          errorAr: 'خدمة التحليل التلقائي غير متاحة حالياً. يرجى إدخال التفاصيل يدوياً.',
+          requestId
+        })
+      );
     }
 
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build'
-        }
-      }
+    // 4. Execute Gemini extraction with scoped SHA-256 cache, explicit timeout, and zero blind retries
+    const timeoutMs = resolveGeminiTimeoutMs(process.env.GEMINI_EXTRACTION_TIMEOUT_MS);
+    const extractionResult = await executeBookingExtractionWithGemini({
+      uid,
+      payload: validation.payload,
+      apiKey: apiKey.trim(),
+      timeoutMs,
+      cache: expressExtractionCache,
+      invokeGemini: expressGeminiInvokerOverride
     });
 
-    const systemPrompt = `You are a sports venue booking verification and extraction engine for Kuwait.
-Your task is to analyze this court/venue booking confirmation document (which may be in English or Arabic, e.g., from Li3ib, Padel In, Kuwait Youth Centers, or any booking app/email/receipt).
-
-Extract the following details as accurately as possible. DO NOT hallucinate. If a detail is missing or uncertain, return null.
-
-Fields to extract:
-- "venueName": (string or null) The name of the sports facility or club (e.g. "Padel In", "Mishref Youth Center Stadium", "Salmiya SC")
-- "courtName": (string or null) The specific court, pitch, or hall name/number (e.g. "Court 2", "Indoor Hall A", "Pitch 1")
-- "date": (string or null) The booking date normalized to "YYYY-MM-DD" in Kuwait local time.
-- "startTime": (string or null) Start time normalized to 24-hour "HH:MM" format (e.g. "20:00", "18:30")
-- "endTime": (string or null) End time normalized to 24-hour "HH:MM" format (e.g. "21:30", "20:00")
-- "area": (string or null) The area or district in Kuwait if mentioned (e.g. "Shuwaikh", "Mishref", "Salmiya", "Hawalli", "Kuwait City", "Jabriya")
-- "address": (string or null) Street address or location notes if mentioned
-- "sport": (string or null) Exactly one of: "Football" | "Padel" | "Basketball" | "Volleyball" | "Tennis" | "Badminton" | "Other" (or null if not explicitly mentioned)
-- "totalPriceKWD": (number or null) The total booking fee in Kuwaiti Dinars if mentioned
-- "notes": (string or null) Any pertinent booking details, booking reference code, or court number
-
-Return strictly a JSON object conforming to this schema, with no markdown code blocks or surrounding text.`;
-
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.8-flash',
-      contents: [
+    if (!extractionResult.ok) {
+      serverLogger.warn(
+        'extract_booking_failed',
         {
-          role: 'user',
-          parts: [
-            { text: systemPrompt },
-            {
-              inlineData: {
-                data: fileBase64,
-                mimeType: mimeType
-              }
-            }
-          ]
-        }
-      ],
-      config: {
-        responseMimeType: 'application/json'
-      }
-    });
-
-    const rawText = response.text || '{}';
-    let parsedData = {};
-    try {
-      parsedData = JSON.parse(rawText);
-    } catch {
-      const cleaned = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
-      parsedData = JSON.parse(cleaned);
+          uid,
+          model: BOOKING_EXTRACTION_MODEL,
+          code: extractionResult.code,
+          statusCode: extractionResult.statusCode,
+          mimeType: validation.payload.mimeType,
+          decodedBytes: validation.payload.decodedBytes,
+          durationMs: extractionResult.durationMs
+        },
+        requestId
+      );
+      return res.status(extractionResult.statusCode).json(
+        createSafeHttpErrorPayload({
+          code: extractionResult.code,
+          message: extractionResult.error,
+          errorAr: extractionResult.errorAr,
+          requestId
+        })
+      );
     }
 
+    serverLogger.info(
+      'extract_booking_succeeded',
+      {
+        uid,
+        model: BOOKING_EXTRACTION_MODEL,
+        mimeType: validation.payload.mimeType,
+        decodedBytes: validation.payload.decodedBytes,
+        cached: extractionResult.cached,
+        durationMs: extractionResult.durationMs
+      },
+      requestId
+    );
+
+    const parsedData = extractionResult.extraction;
     return res.json({
       success: true,
-      fileName,
+      cached: extractionResult.cached,
+      fileName: validation.payload.fileName,
       extraction: parsedData,
-      data: parsedData
+      data: parsedData,
+      requestId
     });
-  } catch (err: any) {
-    console.error('[API /api/extract-booking] Extraction error:', err);
-    return res.status(500).json({
-      success: false,
-      error: err?.message || 'Failed to analyze booking document with Gemini API.'
-    });
-  }
-});
-
-// Admin Authorization Middleware - ONLY authorizes authentic Firebase admin user
-async function checkAdminRequest(req: express.Request): Promise<{ authorized: boolean; uid?: string; error?: string }> {
-  const authHeader = req.headers.authorization;
-  const token = (authHeader && authHeader.startsWith('Bearer ')) ? authHeader.slice(7).trim() : null;
-
-  if (!token) {
-    return { authorized: false, error: 'Authentication required. Missing Bearer token.' };
-  }
-
-  // Verify Firebase Auth ID token
-  const tokenCheck = await verifyFirebaseToken(token);
-  if (!tokenCheck.valid || !tokenCheck.uid) {
-    return { authorized: false, error: tokenCheck.error || 'Invalid authentication token.' };
-  }
-  const email = (tokenCheck.email || '').toLowerCase().trim();
-  // Check if admin email or admin role
-  if (email === 'khalidalami5555@gmail.com') {
-    return { authorized: true, uid: tokenCheck.uid };
-  }
-  return { authorized: false, error: 'Access denied. Administrator privileges required.' };
-}
-
-// Admin API: Ban Player
-app.post('/api/admin/ban-player', async (req, res) => {
-  try {
-    const adminCheck = await checkAdminRequest(req);
-    if (!adminCheck.authorized) {
-      return res.status(403).json({ success: false, error: adminCheck.error });
-    }
-
-    const { targetUserId, reason, isPermanent, expiresAt } = req.body;
-    if (!targetUserId) {
-      return res.status(400).json({ success: false, error: 'Missing targetUserId.' });
-    }
-    if (targetUserId === adminCheck.uid) {
-      return res.status(400).json({ success: false, error: 'Administrators cannot ban themselves.' });
-    }
-
-    return res.json({
-      success: true,
-      message: `Player ${targetUserId} has been banned (${isPermanent ? 'Permanent' : 'Temporary until ' + expiresAt}).`,
-      targetUserId,
-      isPermanent: Boolean(isPermanent),
-      expiresAt: expiresAt || null
-    });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err?.message || 'Failed to ban player.' });
-  }
-});
-
-// Admin API: Unban Player
-app.post('/api/admin/unban-player', async (req, res) => {
-  try {
-    const adminCheck = await checkAdminRequest(req);
-    if (!adminCheck.authorized) {
-      return res.status(403).json({ success: false, error: adminCheck.error });
-    }
-
-    const { targetUserId } = req.body;
-    if (!targetUserId) {
-      return res.status(400).json({ success: false, error: 'Missing targetUserId.' });
-    }
-
-    return res.json({
-      success: true,
-      message: `Player ${targetUserId} has been unbanned.`,
-      targetUserId
-    });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err?.message || 'Failed to unban player.' });
-  }
-});
-
-// Admin API: Delete Player
-app.post('/api/admin/delete-player', async (req, res) => {
-  try {
-    const adminCheck = await checkAdminRequest(req);
-    if (!adminCheck.authorized) {
-      return res.status(403).json({ success: false, error: adminCheck.error });
-    }
-
-    const { targetUserId, confirmation, reason } = req.body;
-    if (!targetUserId) {
-      return res.status(400).json({ success: false, error: 'Missing targetUserId.' });
-    }
-    if (targetUserId === adminCheck.uid) {
-      return res.status(400).json({ success: false, error: 'Administrators cannot delete themselves.' });
-    }
-    if (confirmation !== 'DELETE') {
-      return res.status(400).json({ success: false, error: 'Confirmation string "DELETE" is required.' });
-    }
-
-    console.log(`[Admin API] Player ${targetUserId} scheduled for permanent deletion by admin ${adminCheck.uid}. Reason: ${reason || 'N/A'}`);
-
-    return res.json({
-      success: true,
-      message: `Player account ${targetUserId} successfully removed.`,
-      targetUserId
-    });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err?.message || 'Failed to delete player account.' });
+  } catch (err) {
+    serverLogger.error('extract_booking_unhandled_error', { error: err }, requestId);
+    return res.status(500).json(
+      createSafeHttpErrorPayload({
+        code: 'EXTRACTION_INTERNAL_ERROR',
+        message: 'Failed to analyze booking document. You can still enter your booking details manually.',
+        errorAr: 'تعذر تحليل مستند الحجز. لا يزال بإمكانك إدخال التفاصيل يدوياً.',
+        requestId
+      })
+    );
+  } finally {
+    releaseRateLimit?.();
   }
 });
 
 // Content Moderation API
 app.post('/api/moderate-content', async (req, res) => {
+  const requestId = res.locals.requestId as string;
   try {
-    const { text } = req.body;
+    const { text } = req.body || {};
     if (typeof text !== 'string') {
-      return res.status(400).json({ success: false, error: 'Text field must be a string' });
+      return res.status(400).json({ success: false, error: 'Text field must be a string', requestId });
+    }
+    if (text.length > 5000) {
+      return res.status(400).json({ success: false, error: 'Text exceeds maximum length (5000 characters).', requestId });
     }
     const result = moderateText(text);
     return res.json({ success: true, ...result });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err?.message || 'Moderation check failed.' });
+  } catch (err) {
+    serverLogger.error('moderate_content_error', { error: err }, requestId);
+    return res.status(500).json(
+      createSafeHttpErrorPayload({
+        code: 'MODERATION_ERROR',
+        message: 'Moderation check failed.',
+        requestId
+      })
+    );
   }
 });
 
-// Admin API: Edit Game
-app.post('/api/admin/edit-game', async (req, res) => {
-  try {
-    const adminCheck = await checkAdminRequest(req);
-    if (!adminCheck.authorized) {
-      return res.status(403).json({ success: false, error: adminCheck.error });
-    }
-
-    const { gameId, updates, reason } = req.body;
-    if (!gameId) {
-      return res.status(400).json({ success: false, error: 'Missing gameId.' });
-    }
-    if (!updates || typeof updates !== 'object') {
-      return res.status(400).json({ success: false, error: 'Missing or invalid updates payload.' });
-    }
-
-    // Capacity validation if maxPlayers is changed
-    if (updates.maxPlayers !== undefined) {
-      const maxP = Number(updates.maxPlayers);
-      if (isNaN(maxP) || maxP < 2 || maxP > 50) {
-        return res.status(400).json({ success: false, error: 'Maximum player capacity must be between 2 and 50.' });
-      }
-    }
-
-    // Content moderation validation on game title / description
-    if (updates.title) {
-      const mod = moderateText(updates.title);
-      if (!mod.allowed) {
-        return res.status(400).json({ success: false, error: mod.explanationEn || 'Game title violates safety guidelines.' });
-      }
-    }
-    if (updates.description) {
-      const mod = moderateText(updates.description);
-      if (!mod.allowed) {
-        return res.status(400).json({ success: false, error: mod.explanationEn || 'Game description violates safety guidelines.' });
-      }
-    }
-
-    const modifiedFields = Object.keys(updates);
-    console.log(`[Admin API] Game ${gameId} updated by admin ${adminCheck.uid}. Fields: ${modifiedFields.join(', ')}. Reason: ${reason || 'N/A'}`);
-
-    return res.json({
-      success: true,
-      message: `Game ${gameId} parameters successfully updated by administrator.`,
-      gameId,
-      modifiedFields,
-      adminUid: adminCheck.uid
-    });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err?.message || 'Failed to update game.' });
-  }
-});
-
-// Admin API: Moderate Player Profile (Strictly public, non-sensitive content only)
-app.post('/api/admin/moderate-player-profile', async (req, res) => {
-  try {
-    const adminCheck = await checkAdminRequest(req);
-    if (!adminCheck.authorized) {
-      return res.status(403).json({ success: false, error: adminCheck.error });
-    }
-
-    const { targetUserId, updates, reason } = req.body;
-    if (!targetUserId) {
-      return res.status(400).json({ success: false, error: 'Missing targetUserId.' });
-    }
-    if (!updates || typeof updates !== 'object') {
-      return res.status(400).json({ success: false, error: 'Missing or invalid updates payload.' });
-    }
-
-    // Strictly prohibited fields:
-    const prohibitedFields = ['email', 'phone', 'password', 'age', 'privacy', 'uid', 'id', 'role', 'isAdmin'];
-    const invalidKeys = Object.keys(updates).filter(k => prohibitedFields.includes(k));
-    if (invalidKeys.length > 0) {
-      return res.status(403).json({
-        success: false,
-        error: `Administrator access violation: cannot access or modify restricted private fields: ${invalidKeys.join(', ')}.`
-      });
-    }
-
-    // Permitted fields only:
-    const allowedFields = ['name', 'nameAr', 'username', 'bio', 'avatar', 'favoriteSports', 'skills'];
-    const sanitizedUpdates: Record<string, any> = {};
-    for (const key of allowedFields) {
-      if (updates[key] !== undefined) {
-        sanitizedUpdates[key] = updates[key];
-      }
-    }
-
-    if (sanitizedUpdates.username) {
-      const uStr = String(sanitizedUpdates.username).trim().replace(/^@/, '');
-      if (uStr.length < 3 || uStr.length > 25 || !/^[a-zA-Z0-9_]+$/.test(uStr)) {
-        return res.status(400).json({ success: false, error: 'Username must be between 3 and 25 characters and contain only letters, numbers, and underscores.' });
-      }
-      const mod = moderateText(uStr);
-      if (!mod.allowed) {
-        return res.status(400).json({ success: false, error: mod.explanationEn || 'Username violates safety guidelines.' });
-      }
-      sanitizedUpdates.username = uStr;
-    }
-
-    if (sanitizedUpdates.name) {
-      const mod = moderateText(sanitizedUpdates.name);
-      if (!mod.allowed) {
-        return res.status(400).json({ success: false, error: mod.explanationEn || 'Display name violates safety guidelines.' });
-      }
-    }
-    if (sanitizedUpdates.bio) {
-      const mod = moderateText(sanitizedUpdates.bio);
-      if (!mod.allowed) {
-        return res.status(400).json({ success: false, error: mod.explanationEn || 'Bio violates safety guidelines.' });
-      }
-    }
-
-    const modifiedFields = Object.keys(sanitizedUpdates);
-    console.log(`[Admin API] Player ${targetUserId} profile moderated by admin ${adminCheck.uid}. Fields: ${modifiedFields.join(', ')}. Reason: ${reason || 'N/A'}`);
-
-    return res.json({
-      success: true,
-      message: `Player ${targetUserId} public profile moderated successfully.`,
-      targetUserId,
-      modifiedFields,
-      adminUid: adminCheck.uid
-    });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err?.message || 'Failed to moderate player profile.' });
-  }
-});
-
-// Admin API: Cancel Game
-app.post('/api/admin/cancel-game', async (req, res) => {
-  try {
-    const adminCheck = await checkAdminRequest(req);
-    if (!adminCheck.authorized) {
-      return res.status(403).json({ success: false, error: adminCheck.error });
-    }
-
-    const { gameId, reason } = req.body || {};
-    if (!gameId) {
-      return res.status(400).json({ success: false, error: 'Missing gameId.' });
-    }
-
-    console.log(`[Admin API] Game ${gameId} cancelled by admin ${adminCheck.uid}. Reason: ${reason || 'Administrative action'}`);
-    return res.json({
-      success: true,
-      message: `Game ${gameId} cancelled successfully by administrator.`,
-      gameId,
-      adminUid: adminCheck.uid
-    });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err?.message || 'Failed to cancel game.' });
-  }
-});
-
-// Admin API: Set Athlete Organizing Status
-app.post('/api/admin/set-organizing-status', async (req, res) => {
-  try {
-    const adminCheck = await checkAdminRequest(req);
-    if (!adminCheck.authorized) {
-      return res.status(403).json({ success: false, error: adminCheck.error });
-    }
-
-    const { targetUserId, canOrganize, reason } = req.body || {};
-    if (!targetUserId) {
-      return res.status(400).json({ success: false, error: 'Missing targetUserId.' });
-    }
-
-    console.log(`[Admin API] User ${targetUserId} canOrganize set to ${Boolean(canOrganize)} by admin ${adminCheck.uid}. Reason: ${reason || 'N/A'}`);
-    return res.json({
-      success: true,
-      message: `Organizer status for ${targetUserId} set to ${Boolean(canOrganize)}.`,
-      targetUserId,
-      canOrganize: Boolean(canOrganize),
-      adminUid: adminCheck.uid
-    });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err?.message || 'Failed to set organizing status.' });
-  }
-});
-
-// In-memory rate limiting map for Coming Soon Admin Bypass attempts
+/* ============================================================================
+ * TEMPORARY PRE-LAUNCH COMING SOON BYPASS ROUTES (DELETE AT PUBLIC LAUNCH)
+ * Strictly isolated to website early-access preview ONLY.
+ * NEVER grants administrator privileges or authorizes any /api/admin/* action.
+ * ============================================================================ */
 const bypassAttemptMap = new Map<string, { attempts: number; blockedUntil: number }>();
 const BYPASS_SECRET = process.env.ADMIN_BYPASS_SECRET || 'la3ib_admin_bypass_secret_4709_kw_secure';
 
@@ -658,24 +409,27 @@ function getClientIp(req: express.Request): string {
   return req.socket.remoteAddress || 'unknown';
 }
 
-function generateAdminBypassToken(): string {
+function generateComingSoonBypassToken(): string {
   const payload = {
     role: 'website_visitor',
     access: true,
-    exp: Date.now() + 24 * 60 * 60 * 1000 // 24 hours
+    exp: Date.now() + 24 * 60 * 60 * 1000
   };
   const data = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const signature = crypto.createHmac('sha256', BYPASS_SECRET).update(data).digest('base64url');
   return `${data}.${signature}`;
 }
 
-function verifyAdminBypassToken(token: string): { valid: boolean } {
+function verifyComingSoonBypassToken(token: string): { valid: boolean } {
   try {
     const parts = token.split('.');
     if (parts.length !== 2) return { valid: false };
     const [data, signature] = parts;
     const expectedSignature = crypto.createHmac('sha256', BYPASS_SECRET).update(data).digest('base64url');
-    if (signature !== expectedSignature) return { valid: false };
+    if (signature.length !== expectedSignature.length) return { valid: false };
+    if (!crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expectedSignature))) {
+      return { valid: false };
+    }
     const payload = JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
     if (Date.now() > payload.exp) return { valid: false };
     return { valid: true };
@@ -684,7 +438,6 @@ function verifyAdminBypassToken(token: string): { valid: boolean } {
   }
 }
 
-// Website Early Access API: Password verification establishing visitor website session
 app.post('/api/admin/verify-coming-soon-bypass', async (req, res) => {
   res.setHeader('Content-Type', 'application/json');
   try {
@@ -704,12 +457,11 @@ app.post('/api/admin/verify-coming-soon-bypass', async (req, res) => {
 
     const { password } = req.body || {};
 
-    // 1. Check password securely
     if (password !== '4709') {
       const current = record || { attempts: 0, blockedUntil: 0 };
       current.attempts += 1;
       if (current.attempts >= 5) {
-        current.blockedUntil = now + 15 * 60 * 1000; // 15 mins block
+        current.blockedUntil = now + 15 * 60 * 1000;
       }
       bypassAttemptMap.set(clientIp, current);
       return res.status(401).json({
@@ -719,23 +471,22 @@ app.post('/api/admin/verify-coming-soon-bypass', async (req, res) => {
       });
     }
 
-    // Success: Clear rate-limit attempts
     bypassAttemptMap.delete(clientIp);
 
-    // Generate cryptographic token granting website early access
-    const bypassToken = generateAdminBypassToken();
-    console.log(`[Website Access] Visitor granted early access via password.`);
-
+    const bypassToken = generateComingSoonBypassToken();
     const isSecure = req.secure || req.headers['x-forwarded-proto'] === 'https';
-    res.setHeader('Set-Cookie', `la3ib_admin_session=${bypassToken}; Path=/; SameSite=Lax; Max-Age=86400; HttpOnly${isSecure ? '; Secure' : ''}`);
+    res.setHeader(
+      'Set-Cookie',
+      `la3ib_admin_session=${bypassToken}; Path=/; SameSite=Lax; Max-Age=86400; HttpOnly${isSecure ? '; Secure' : ''}`
+    );
 
     return res.status(200).json({
       success: true,
       bypassToken,
       message: 'Website access granted.'
     });
-  } catch (err: any) {
-    console.error('[Website Access] Server verification unexpected error:', err);
+  } catch (err) {
+    serverLogger.error('coming_soon_verify_error', { error: err }, res.locals.requestId as string);
     return res.status(500).json({
       success: false,
       error: 'An unexpected server error occurred during password verification.',
@@ -744,26 +495,26 @@ app.post('/api/admin/verify-coming-soon-bypass', async (req, res) => {
   }
 });
 
-// Website Early Access API: Validate existing website access session
 app.post('/api/admin/check-coming-soon-bypass', (req, res) => {
   res.setHeader('Content-Type', 'application/json');
   try {
     const cookieMatch = req.headers.cookie?.match(/la3ib_admin_session=([^;]+)/);
     const cookieToken = cookieMatch ? cookieMatch[1].trim() : null;
-    const token = req.body?.token || (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7).trim() : null) || cookieToken;
+    const token =
+      req.body?.token ||
+      (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7).trim() : null) ||
+      cookieToken;
 
-    if (!token) {
+    if (!token || typeof token !== 'string') {
       return res.status(200).json({ valid: false });
     }
-    const result = verifyAdminBypassToken(token);
+    const result = verifyComingSoonBypassToken(token);
     return res.status(200).json({ valid: result.valid });
-  } catch (err: any) {
-    console.error('[Website Access] Server check unexpected error:', err);
+  } catch {
     return res.status(200).json({ valid: false });
   }
 });
 
-// Admin Bypass API: Clear existing admin bypass session
 app.post('/api/admin/logout', (req, res) => {
   res.setHeader('Content-Type', 'application/json');
   const isSecure = req.secure || req.headers['x-forwarded-proto'] === 'https';
@@ -771,40 +522,117 @@ app.post('/api/admin/logout', (req, res) => {
     'Set-Cookie',
     `la3ib_admin_session=; Path=/; SameSite=Lax; Max-Age=0; HttpOnly; Expires=Thu, 01 Jan 1970 00:00:00 GMT${isSecure ? '; Secure' : ''}`
   );
-  return res.status(200).json({ success: true, message: 'Administrator session cleared successfully.' });
+  return res.status(200).json({ success: true, message: 'Preview session cleared successfully.' });
 });
+
+/* ============================================================================
+ * AUTHORITATIVE ADMINISTRATOR API ROUTES (SEC-06, SEC-07, SEC-11)
+ * Delegates to shared `executeAdminAction` (identical to Cloudflare Pages Function).
+ * Strictly requires Firebase ID Token + active `/admins/{uid}` Firestore registry.
+ * ============================================================================ */
+async function handleExpressAdminRoute(action: string, req: express.Request, res: express.Response) {
+  res.setHeader('Cache-Control', 'no-store');
+  const result = await executeAdminAction({
+    action,
+    authHeader: req.headers.authorization,
+    body: req.body || {},
+    projectId: process.env.FIREBASE_PROJECT_ID || DEFAULT_FIREBASE_PROJECT_ID,
+    databaseId: process.env.FIRESTORE_DATABASE_ID || DEFAULT_FIRESTORE_DATABASE_ID,
+    firebaseApiKey: process.env.FIREBASE_API_KEY,
+    serviceAccountJson: process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
+    checkLiveAccountStatus: Boolean(process.env.FIREBASE_API_KEY)
+  });
+  return res.status(result.status).json(result.body);
+}
+
+app.post('/api/admin/verify-admin', (req, res) => handleExpressAdminRoute('verify-admin', req, res));
+app.post('/api/admin/ban-player', (req, res) => handleExpressAdminRoute('ban-player', req, res));
+app.post('/api/admin/unban-player', (req, res) => handleExpressAdminRoute('unban-player', req, res));
+app.post('/api/admin/delete-player', (req, res) => handleExpressAdminRoute('delete-player', req, res));
+app.post('/api/admin/edit-game', (req, res) => handleExpressAdminRoute('edit-game', req, res));
+app.post('/api/admin/cancel-game', (req, res) => handleExpressAdminRoute('cancel-game', req, res));
+app.post('/api/admin/delete-game', (req, res) => handleExpressAdminRoute('delete-game', req, res));
+app.post('/api/admin/moderate-player-profile', (req, res) => handleExpressAdminRoute('moderate-player-profile', req, res));
+app.post('/api/admin/set-organizing-status', (req, res) => handleExpressAdminRoute('set-organizing-status', req, res));
+app.post('/api/admin/update-payment', (req, res) => handleExpressAdminRoute('update-payment', req, res));
 
 // Support notification duplicate tracking & rate limiting
 const supportNotificationCache = new Map<string, number>();
+const ALLOWED_SUPPORT_EVENTS = new Set(['ticket_created', 'user_reply', 'support_reply', 'ticket_resolved']);
 
-// Support Ticket System: Zoho Mail Transactional Notification API
+// Support Ticket System: Transactional Notification API
 app.post('/api/support/notify', async (req, res) => {
+  const requestId = res.locals.requestId as string;
   res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'no-store');
+  let releaseRateLimit: (() => void) | null = null;
+
   try {
-    const authHeader = req.headers.authorization;
-    const token = (authHeader && authHeader.startsWith('Bearer ')) ? authHeader.slice(7).trim() : null;
+    const projectId = process.env.FIREBASE_PROJECT_ID || DEFAULT_FIREBASE_PROJECT_ID;
+    const databaseId = (process.env.FIRESTORE_DATABASE_ID || DEFAULT_FIRESTORE_DATABASE_ID).trim();
 
-    if (!token) {
-      return res.status(401).json({
+    if (!databaseId || databaseId === '(default)') {
+      serverLogger.error('support_notify_invalid_db', {}, requestId);
+      return res.status(503).json(
+        createSafeHttpErrorPayload({
+          code: 'SERVER_CONFIG_ERROR',
+          message: 'Support service database configuration is invalid.',
+          requestId
+        })
+      );
+    }
+
+    // SEC-15: Allow banned/suspended (non-deleted) users to contact support / submit appeals
+    const authResult = await requireSupportCaller(req.headers.authorization, {
+      projectId,
+      databaseId,
+      firebaseApiKey: process.env.FIREBASE_API_KEY,
+      checkLiveAccountStatus: Boolean(process.env.FIREBASE_API_KEY)
+    });
+
+    if (!authResult.ok) {
+      return res.status(authResult.statusCode).json({
         success: false,
-        error: 'Authentication required. Missing Bearer token.'
+        code: authResult.code,
+        error: authResult.error,
+        requestId
       });
     }
 
-    const tokenCheck = await verifyFirebaseToken(token);
-    if (!tokenCheck.valid || !tokenCheck.uid) {
-      return res.status(401).json({
-        success: false,
-        error: tokenCheck.error || 'Invalid authentication token.'
-      });
+    const clientIp = extractSafeClientIp({
+      cfConnectingIp: typeof req.headers['cf-connecting-ip'] === 'string' ? req.headers['cf-connecting-ip'] : null,
+      xForwardedFor: req.headers['x-forwarded-for'],
+      remoteAddress: req.socket.remoteAddress || req.ip || null,
+      trustProxy: process.env.TRUST_PROXY === 'true'
+    });
+    const rateDecision = await supportNotifyRateLimiter.acquire({ uid: authResult.user.uid, clientIp });
+    if (!rateDecision.allowed) {
+      res.setHeader('Retry-After', String(rateDecision.retryAfterSeconds));
+      return res.status(429).json(
+        createSafeHttpErrorPayload({
+          code: rateDecision.code,
+          message: rateDecision.error,
+          errorAr: rateDecision.errorAr,
+          retryAfterSeconds: rateDecision.retryAfterSeconds,
+          requestId
+        })
+      );
     }
+    releaseRateLimit = rateDecision.release;
 
     const { event, ticket, messageContent, senderName, isInternalNote } = req.body || {};
 
-    if (!event || !ticket || !ticket.id || !ticket.ticketNumber) {
+    if (
+      typeof event !== 'string' ||
+      !ALLOWED_SUPPORT_EVENTS.has(event) ||
+      !ticket ||
+      typeof ticket !== 'object' ||
+      typeof ticket.id !== 'string' ||
+      !ticket.id.trim()
+    ) {
       return res.status(400).json({
         success: false,
-        error: 'Missing required support ticket notification payload.'
+        error: 'Missing or invalid support ticket notification payload.'
       });
     }
 
@@ -816,38 +644,67 @@ app.post('/api/support/notify', async (req, res) => {
       });
     }
 
-    const isStaff = (tokenCheck.email || '').toLowerCase().trim() === 'khalidalami5555@gmail.com';
+    // Authoritative staff check via `/admins/{uid}` (NO hardcoded email!)
+    let isStaff = false;
+    if (authResult.user.emailVerified) {
+      const staffCheck = await verifyAdminInFirestoreRest({
+        uid: authResult.user.uid,
+        bearerToken: authResult.token,
+        projectId,
+        databaseId
+      });
+      isStaff = staffCheck.isAdmin;
+    }
 
-    // Verify permissions based on event
-    if (event === 'ticket_created' || event === 'user_reply') {
-      if (tokenCheck.uid !== ticket.userId && !isStaff) {
-        return res.status(403).json({
-          success: false,
-          error: 'Access denied. You can only dispatch notifications for your own support tickets.'
-        });
-      }
-    } else if (event === 'support_reply' || event === 'ticket_resolved') {
-      if (!isStaff) {
-        return res.status(403).json({
-          success: false,
-          error: 'Access denied. Only authorized support staff can dispatch staff notification emails.'
-        });
-      }
-    } else {
-      return res.status(400).json({
+    if ((event === 'support_reply' || event === 'ticket_resolved') && !isStaff) {
+      return res.status(403).json({
         success: false,
-        error: 'Unsupported support notification event.'
+        error: 'Access denied. Verified administrator privileges required.'
       });
     }
 
+    // SEC-15: Always fetch authoritative ticket metadata directly from Firestore
+    // (never trust client-supplied userEmail, userName, ticketNumber, or subject)
+    const authoritativeFetch = await fetchAuthoritativeSupportTicketViaFirestoreRest({
+      ticketId: ticket.id,
+      bearerToken: authResult.token,
+      projectId,
+      databaseId
+    });
+
+    if (!authoritativeFetch.ok) {
+      return res.status(authoritativeFetch.statusCode).json({
+        success: false,
+        error: authoritativeFetch.error
+      });
+    }
+
+    const authoritativeTicket = authoritativeFetch.ticket;
+
+    if ((event === 'ticket_created' || event === 'user_reply') && !isStaff) {
+      if (authoritativeTicket.userId !== authResult.user.uid) {
+        return res.status(403).json({
+          success: false,
+          error: 'Access denied. You can only notify for your own support tickets.'
+        });
+      }
+    }
+
+    const safeMessageContent =
+      typeof messageContent === 'string' ? messageContent.trim().slice(0, 4000) : undefined;
+    const safeSenderName =
+      typeof senderName === 'string' && senderName.trim()
+        ? senderName.trim().slice(0, 100)
+        : authoritativeTicket.userName;
+
     // Deduplication (15s bucket per ticket+event)
     const timeBucket = Math.floor(Date.now() / 15000);
-    const cacheKey = `${event}_${ticket.id}_${timeBucket}`;
+    const cacheKey = `${event}_${authoritativeTicket.id}_${timeBucket}`;
     if (supportNotificationCache.has(cacheKey)) {
       return res.status(200).json({
         success: true,
         emailSent: false,
-        message: 'Duplicate notification suppressed (persistent dedup).'
+        message: 'Duplicate notification suppressed.'
       });
     }
     supportNotificationCache.set(cacheKey, Date.now());
@@ -859,37 +716,55 @@ app.post('/api/support/notify', async (req, res) => {
       }
     }
 
-    // Backend configuration flag: disabled by default for launch (in-app only)
     const isEmailEnabled = process.env.SUPPORT_EMAIL_ENABLED === 'true';
     if (!isEmailEnabled) {
       return res.status(200).json({
         success: true,
         emailSent: false,
+        ticketNumber: authoritativeTicket.ticketNumber,
         message: 'Support email notifications are disabled for launch (SUPPORT_EMAIL_ENABLED=false).'
       });
     }
 
-    const safeTicket = {
-      ...ticket,
-      status: ticket.status === 'in_progress' ? 'open' : (ticket.status === 'closed' ? 'resolved' : ticket.status)
+    const safeTicket: any = {
+      id: authoritativeTicket.id,
+      ticketNumber: authoritativeTicket.ticketNumber,
+      userId: authoritativeTicket.userId,
+      userName: authoritativeTicket.userName,
+      userEmail: authoritativeTicket.userEmail,
+      subject: authoritativeTicket.subject,
+      description: authoritativeTicket.description,
+      category: authoritativeTicket.category,
+      priority: authoritativeTicket.priority,
+      origin: authoritativeTicket.origin,
+      status:
+        authoritativeTicket.status === 'in_progress'
+          ? 'open'
+          : authoritativeTicket.status === 'closed'
+            ? 'resolved'
+            : authoritativeTicket.status
     };
 
     const result = await sendSupportEmail({
-      event,
+      event: event as any,
       ticket: safeTicket,
-      messageContent,
-      senderName,
+      messageContent: safeMessageContent,
+      senderName: safeSenderName,
       isInternalNote: false
     });
 
-    return res.status(200).json(result);
-  } catch (err: any) {
-    console.error('[Support Notification API] Unexpected error sending email:', err);
-    return res.status(200).json({
-      success: true,
-      emailSent: false,
-      message: 'Email service error recorded safely: ' + (err?.message || 'Unknown error')
-    });
+    return res.status(result.success ? 200 : 502).json(result);
+  } catch (err) {
+    serverLogger.error('support_notify_unhandled_error', { error: err }, requestId);
+    return res.status(500).json(
+      createSafeHttpErrorPayload({
+        code: 'SUPPORT_NOTIFY_ERROR',
+        message: 'Email notification processing failed.',
+        requestId
+      })
+    );
+  } finally {
+    releaseRateLimit?.();
   }
 });
 
@@ -945,11 +820,43 @@ app.get('/game/:gameId', async (req, res, next) => {
   next();
 });
 
+// Final catch-all Express error middleware (SEC-20: never leaks stack traces in production)
+app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  const requestId = res.locals?.requestId as string | undefined;
+  serverLogger.error('express_unhandled_middleware_error', { error: err }, requestId);
+  if (res.headersSent) return;
+  res.status(500).json(
+    createSafeHttpErrorPayload({
+      code: 'INTERNAL_SERVER_ERROR',
+      message: 'An unexpected server error occurred.',
+      requestId
+    })
+  );
+});
+
 async function start() {
   const portArgIndex = process.argv.indexOf('--port');
   const portFromArgs = portArgIndex !== -1 ? Number(process.argv[portArgIndex + 1]) : null;
   const PORT = portFromArgs || Number(process.env.PORT) || 3000;
   const isProd = process.env.NODE_ENV === 'production';
+
+  // SEC-24: Validate environment, TLS enforcement, and secret hygiene at startup (never prints secret values)
+  const envCheck = validateServerEnvironment(process.env);
+  if (envCheck.warnings.length > 0) {
+    serverLogger.warn('startup_env_warnings', {
+      environment: envCheck.environment,
+      warnings: envCheck.warnings
+    });
+  }
+  if (!envCheck.ok) {
+    serverLogger.error('startup_env_validation_failed', {
+      environment: envCheck.environment,
+      errors: envCheck.errors
+    });
+    if (isProd) {
+      throw new Error(`Fatal production environment configuration error (${envCheck.errors.length} issue(s)).`);
+    }
+  }
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
@@ -967,11 +874,16 @@ async function start() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[La3ib Server] Running on http://0.0.0.0:${PORT} in ${isProd ? 'production' : 'development'} mode`);
+    serverLogger.info('server_listening', {
+      port: PORT,
+      environment: envCheck.environment
+    });
   });
 }
 
-start().catch((err) => {
-  console.error('[La3ib Server] Fatal startup error:', err);
-  process.exit(1);
-});
+if (!process.env.VITEST) {
+  start().catch((err) => {
+    serverLogger.error('server_fatal_startup_error', { error: err });
+    process.exit(1);
+  });
+}

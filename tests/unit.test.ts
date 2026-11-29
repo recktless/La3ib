@@ -324,12 +324,14 @@ describe('4. Financial & Payment Logic', () => {
     expect(organizerShare).toBe(24.0);
   });
 
-  it('transitions payment status on leave using production getLeavePaymentStatusTransition', () => {
-    expect(getLeavePaymentStatusTransition('Paid')).toBe('refunded');
-    expect(getLeavePaymentStatusTransition('paid')).toBe('refunded');
-    expect(getLeavePaymentStatusTransition('unpaid')).toBe('cancelled');
-    expect(getLeavePaymentStatusTransition('pending')).toBe('cancelled');
-    expect(getLeavePaymentStatusTransition('Pending')).toBe('cancelled');
+  it('transitions payment status on leave using production getLeavePaymentStatusTransition (SEC-12 no client self-refund)', () => {
+    expect(getLeavePaymentStatusTransition('Paid', 5)).toBeNull();
+    expect(getLeavePaymentStatusTransition('paid', 3.5)).toBeNull();
+    expect(getLeavePaymentStatusTransition('paid')).toBeNull();
+    expect(getLeavePaymentStatusTransition('paid', 0)).toBe('cancelled');
+    expect(getLeavePaymentStatusTransition('unpaid', 3)).toBe('cancelled');
+    expect(getLeavePaymentStatusTransition('pending', 3)).toBe('cancelled');
+    expect(getLeavePaymentStatusTransition('Pending', 3)).toBe('cancelled');
     expect(getLeavePaymentStatusTransition('other')).toBeNull();
   });
 

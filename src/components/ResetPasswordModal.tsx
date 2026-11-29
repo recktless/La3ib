@@ -13,6 +13,7 @@ import {
   RefreshCw
 } from 'lucide-react';
 import { clearAuthActionParams } from '../lib/firebase';
+import { validateNewPasswordPolicy } from '../lib/accountLifecycle';
 
 export const ResetPasswordModal: React.FC = () => {
   const {
@@ -109,9 +110,10 @@ export const ResetPasswordModal: React.FC = () => {
       return;
     }
 
-    if (newPassword.length < 6) {
+    const passwordPolicy = validateNewPasswordPolicy(newPassword);
+    if (!passwordPolicy.valid) {
       setErrorMessage(
-        t('Password must be at least 6 characters long.', 'يجب أن تتكون كلمة المرور من 6 أحرف على الأقل.')
+        language === 'ar' ? (passwordPolicy.errorAr || '') : (passwordPolicy.errorEn || '')
       );
       return;
     }
@@ -248,7 +250,7 @@ export const ResetPasswordModal: React.FC = () => {
                     required
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
-                    placeholder={t('Minimum 6 characters', '6 أحرف على الأقل')}
+                    placeholder={t('At least 8 characters (letter + number)', '8 أحرف على الأقل (حرف ورقم)')}
                     className="w-full bg-slate-50 dark:bg-[#1B253D] border border-slate-200 dark:border-[#2A3B5C] rounded-xl pl-9 pr-10 rtl:pl-10 rtl:pr-9 py-2.5 text-xs text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:border-[#1246DF] dark:focus:border-[#05BCD1] transition-colors"
                   />
                   <button
@@ -259,6 +261,9 @@ export const ResetPasswordModal: React.FC = () => {
                     {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  {t('Use at least 8 characters with a letter and a number.', 'استخدم 8 أحرف على الأقل تتضمن حرفاً ورقماً.')}
+                </p>
               </div>
 
               <div>
@@ -287,7 +292,7 @@ export const ResetPasswordModal: React.FC = () => {
 
               <button
                 type="submit"
-                disabled={submitting || newPassword.length < 6 || !confirmPassword}
+                disabled={submitting || !validateNewPasswordPolicy(newPassword).valid || !confirmPassword}
                 className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-[#1246DF] hover:bg-[#0E38B8] text-white font-bold text-xs sm:text-sm transition-colors disabled:opacity-50 cursor-pointer mt-2"
               >
                 {submitting ? (

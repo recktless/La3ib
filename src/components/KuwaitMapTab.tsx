@@ -15,7 +15,8 @@ import {
   formatTimeRange12Hour
 } from '../types';
 import { resolveGameLocation } from '../lib/location';
-import { GOOGLE_MAPS_API_KEY } from './MapLocationPicker';
+import { isGameExpiredKuwait } from '../lib/gameLifecycle';
+import { getGoogleMapsApiKey } from '../lib/mapsConfig';
 import { 
   KUWAIT_CAMERA_BOUNDS, 
   KUWAIT_MIN_ZOOM, 
@@ -92,10 +93,12 @@ export const KuwaitMapTab: React.FC = () => {
     setSelectedGameForDetail, 
     setCreateGameModalOpen,
     setCreateGamePrefill,
+    authoritativeNowMs,
     language, 
     t 
   } = useApp();
 
+  const effectiveMapsApiKey = getGoogleMapsApiKey();
   const [activeSportFilter, setActiveSportFilter] = useState<SportType | 'All'>(selectedSport || 'All');
   const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
   const [cameraTargetCenter, setCameraTargetCenter] = useState<{ lat: number; lng: number } | null>(null);
@@ -115,11 +118,17 @@ export const KuwaitMapTab: React.FC = () => {
     }
   }, [selectedSport]);
 
-  // Real, available games with valid coordinates (strictly excluding completed, cancelled, or moderated)
+  // Real, available games with valid coordinates (strictly excluding completed, cancelled, expired, or moderated)
   const availableGames = useMemo<ResolvedGameItem[]>(() => {
     return (games || [])
       .filter((g) => {
-        if (g.status === 'Completed' || g.status === 'Cancelled' || g.visibility === 'Private' || g.moderated === true) {
+        if (
+          g.status === 'Completed' ||
+          g.status === 'Cancelled' ||
+          g.visibility === 'Private' ||
+          g.moderated === true ||
+          isGameExpiredKuwait(g, authoritativeNowMs)
+        ) {
           return false;
         }
         if (activeSportFilter !== 'All' && g.sport !== activeSportFilter) {
@@ -141,7 +150,7 @@ export const KuwaitMapTab: React.FC = () => {
           spotsLeft
         };
       });
-  }, [games, activeSportFilter]);
+  }, [games, activeSportFilter, authoritativeNowMs]);
 
   // Scroll card into view in carousel smoothly when user explicitly selects a marker
   const scrollToCard = useCallback((gameId: string) => {
@@ -242,46 +251,64 @@ export const KuwaitMapTab: React.FC = () => {
     <div className="relative w-full h-full min-h-[500px] flex-1 flex flex-col bg-[#EEF3F9] dark:bg-[#06135B] select-none overflow-hidden">
       {/* 1. Google Maps Canvas filling the entire available viewport */}
       <div className="absolute inset-0 w-full h-full">
-        <GoogleMapsAPIProvider 
-          apiKey={GOOGLE_MAPS_API_KEY} 
-          internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
-        >
-          <Map
-            defaultCenter={KUWAIT_DEFAULT_CENTER}
-            defaultZoom={KUWAIT_DEFAULT_ZOOM}
-            minZoom={KUWAIT_MIN_ZOOM}
-            restriction={{
-              latLngBounds: KUWAIT_CAMERA_BOUNDS,
-              strictBounds: true
-            }}
-            clickableIcons={false}
-            streetViewControl={false}
-            mapTypeControl={false}
-            fullscreenControl={false}
-            mapId="KUWAIT_GAMES_MAP_ID"
-            disableDefaultUI={false}
-            gestureHandling="greedy"
-            style={{ width: '100%', height: '100%' }}
+        {effectiveMapsApiKey ? (
+          <GoogleMapsAPIProvider 
+            apiKey={effectiveMapsApiKey} 
+            internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
           >
-            <MapCameraController 
-              targetCenter={cameraTargetCenter} 
-              recenterTrigger={recenterCount} 
-            />
+            <Map
+              defaultCenter={KUWAIT_DEFAULT_CENTER}
+              defaultZoom={KUWAIT_DEFAULT_ZOOM}
+              minZoom={KUWAIT_MIN_ZOOM}
+              restriction={{
+                latLngBounds: KUWAIT_CAMERA_BOUNDS,
+                strictBounds: true
+              }}
+              clickableIcons={false}
+              streetViewControl={false}
+              mapTypeControl={false}
+              fullscreenControl={false}
+              mapId="KUWAIT_GAMES_MAP_ID"
+              disableDefaultUI={false}
+              gestureHandling="greedy"
+              style={{ width: '100%', height: '100%' }}
+            >
+              <MapCameraController 
+                targetCenter={cameraTargetCenter} 
+                recenterTrigger={recenterCount} 
+              />
 
-            {availableGames.map(({ game, lat, lng }) => {
-              const isSelected = selectedGameId === game.id;
-              return (
-                <Marker
-                  key={game.id}
-                  position={{ lat, lng }}
-                  title={`${game.title} - ${game.courtName}`}
-                  onClick={() => handleMarkerClick(game.id)}
-                  zIndex={isSelected ? 999 : 20}
-                />
-              );
-            })}
-          </Map>
-        </GoogleMapsAPIProvider>
+              {availableGames.map(({ game, lat, lng }) => {
+                const isSelected = selectedGameId === game.id;
+                return (
+                  <Marker
+                    key={game.id}
+                    position={{ lat, lng }}
+                    title={`${game.title} - ${game.courtName}`}
+                    onClick={() => handleMarkerClick(game.id)}
+                    zIndex={isSelected ? 999 : 20}
+                  />
+                );
+              })}
+            </Map>
+          </GoogleMapsAPIProvider>
+        ) : (
+          <div
+            data-testid="maps-unavailable-fallback"
+            className="w-full h-full flex flex-col items-center justify-center p-6 text-center bg-[#EEF3F9] dark:bg-[#06135B]"
+          >
+            <MapPin className="w-8 h-8 text-[#3A60AA] dark:text-[#05BCD1] mb-2 opacity-80" />
+            <p className="text-sm font-bold text-[#06135B] dark:text-white">
+              {t('Map preview is temporarily unavailable', 'معاينة الخريطة غير متاحة مؤقتاً')}
+            </p>
+            <p className="text-xs text-slate-500 dark:text-[#B9C9E0]/80 mt-1 max-w-xs">
+              {t(
+                'Browse available Kuwait games below and tap any card for venue details.',
+                'تصفح المباريات المتاحة في الكويت أدناه واضغط على أي بطاقة لعرض التفاصيل.'
+              )}
+            </p>
+          </div>
+        )}
       </div>
 
       {/* 2. Floating Top Controls: Sport filter strip & Recenter Button */}

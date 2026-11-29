@@ -123,19 +123,22 @@ describe('Focused Authentication Tests: Password Reset Flow', () => {
       );
     });
 
-    it('handles user-disabled error', async () => {
+    it('suppresses user-disabled enumeration with generic invalid reset link error', async () => {
       authMocks.verifyPasswordResetCode.mockRejectedValueOnce({ code: 'auth/user-disabled' });
 
       await expect(verifyResetCode('disabled-user-code')).rejects.toThrow(
-        'This user account has been disabled.'
+        'This password reset link is invalid or has already been used. Please request a new one.'
       );
     });
   });
 
   describe('3. confirmResetPassword', () => {
-    it('rejects short passwords (< 6 characters) before calling Firebase', async () => {
+    it('rejects short or weak passwords (< 8 characters or missing letter/number) before calling Firebase', async () => {
       await expect(confirmResetPassword('code-123', '12345')).rejects.toThrow(
-        'Password must be at least 6 characters long.'
+        'Password must be at least 8 characters long.'
+      );
+      await expect(confirmResetPassword('code-123', 'abcdefgh')).rejects.toThrow(
+        'Password must include at least one letter and one number.'
       );
       expect(authMocks.confirmPasswordReset).not.toHaveBeenCalled();
     });
@@ -155,8 +158,8 @@ describe('Focused Authentication Tests: Password Reset Flow', () => {
     it('handles weak-password rejection from Firebase', async () => {
       authMocks.confirmPasswordReset.mockRejectedValueOnce({ code: 'auth/weak-password' });
 
-      await expect(confirmResetPassword('code-123', 'abcdef')).rejects.toThrow(
-        'Password is too weak. Must be at least 6 characters.'
+      await expect(confirmResetPassword('code-123', 'abcdef12')).rejects.toThrow(
+        'Password is too weak. Must be at least 8 characters with a letter and a number.'
       );
     });
 

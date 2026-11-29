@@ -26,12 +26,13 @@ import { JoinPaymentModal } from './components/JoinPaymentModal';
 import { GameDetailModal } from './components/GameDetailModal';
 import { AdminPanelModal } from './components/AdminPanelModal';
 import { SupportDashboardModal } from './components/support/SupportDashboardModal';
+import { CreateTicketModal } from './components/support/CreateTicketModal';
 import { AuthModal } from './components/AuthModal';
 import { ResetPasswordModal } from './components/ResetPasswordModal';
 import { NotificationsModal } from './components/NotificationsModal';
 import { PlayerProfileModal } from './components/PlayerProfileModal';
 import { OnboardingTutorial } from './components/OnboardingTutorial';
-import { LogIn, Ban, AlertCircle, X } from 'lucide-react';
+import { LogIn, Ban, AlertCircle, X, LifeBuoy } from 'lucide-react';
 import { 
   COMING_SOON_MODE, 
   ADMIN_BYPASS_STORAGE_KEY, 
@@ -65,6 +66,7 @@ export const AppContent: React.FC<{ onReturnToComingSoon?: () => void }> = ({ on
   } = useApp();
 
   const [deepLinkToast, setDeepLinkToast] = useState<{ message: string; messageAr: string } | null>(null);
+  const [bannedSupportModalOpen, setBannedSupportModalOpen] = useState(false);
 
   // Enforce browser tab title strictly as "La3ib" across all routes
   useEffect(() => {
@@ -249,13 +251,23 @@ export const AppContent: React.FC<{ onReturnToComingSoon?: () => void }> = ({ on
                   </p>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={logout}
-                className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold transition-colors cursor-pointer shrink-0"
-              >
-                {t('Sign Out', 'تسجيل الخروج')}
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setBannedSupportModalOpen(true)}
+                  className="px-3 py-1.5 rounded-lg border border-rose-300 dark:border-rose-700 bg-white/80 dark:bg-rose-900/40 hover:bg-white dark:hover:bg-rose-900/70 text-rose-700 dark:text-rose-200 font-semibold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+                >
+                  <LifeBuoy className="w-3.5 h-3.5" />
+                  <span>{t('Contact Support', 'تواصل مع الدعم')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={logout}
+                  className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold transition-colors cursor-pointer shrink-0"
+                >
+                  {t('Sign Out', 'تسجيل الخروج')}
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -318,6 +330,12 @@ export const AppContent: React.FC<{ onReturnToComingSoon?: () => void }> = ({ on
       <GameDetailModal />
       <AdminPanelModal />
       <SupportDashboardModal isOpen={supportDashboardOpen} onClose={() => setSupportDashboardOpen(false)} />
+      <CreateTicketModal
+        isOpen={bannedSupportModalOpen}
+        onClose={() => setBannedSupportModalOpen(false)}
+        initialCategory="account_profile"
+        initialOrigin="help_and_support"
+      />
       <AuthModal />
       <ResetPasswordModal />
       <NotificationsModal />

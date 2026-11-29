@@ -21,7 +21,7 @@ import {
   Check
 } from 'lucide-react';
 import { Game, SportType, getSportLabel, getKuwaitAreaLabel, formatPlayerRating, resolvePlayerAvatar, formatTimeRange12Hour } from '../types';
-import { isGamePast } from '../lib/firebase';
+import { isGameExpiredKuwait } from '../lib/gameLifecycle';
 import { shareGame } from '../lib/sharing';
 
 export const MyGamesTab: React.FC<{ defaultSubTab?: 'upcoming' | 'past' | 'bookings' }> = ({
@@ -43,6 +43,7 @@ export const MyGamesTab: React.FC<{ defaultSubTab?: 'upcoming' | 'past' | 'booki
     confirmAttendance,
     submitPlayerRating,
     getUserGameRatings,
+    authoritativeNowMs,
     language,
     t 
   } = useApp();
@@ -67,18 +68,20 @@ export const MyGamesTab: React.FC<{ defaultSubTab?: 'upcoming' | 'past' | 'booki
   // Relevant games: organized or joined
   const userGames = (myGames || []).filter(g => isUserOrganizer(g) || isUserParticipant(g));
 
+  const nowMs = authoritativeNowMs ?? Date.now();
+
   // Upcoming games: scheduled date/time has not passed. Earliest first.
   const upcomingGames = userGames
-    .filter(g => !isGamePast(g))
+    .filter(g => !isGameExpiredKuwait(g, nowMs))
     .sort((a, b) => {
       const dtA = `${a.date || ''}T${a.startTime || '00:00'}`;
       const dtB = `${b.date || ''}T${b.startTime || '00:00'}`;
       return dtA.localeCompare(dtB);
     });
 
-  // Past games: scheduled date/time has already passed. Most recent first.
+  // Past games: scheduled date/time has already passed or marked Completed/Cancelled. Most recent first.
   const pastGames = userGames
-    .filter(g => isGamePast(g))
+    .filter(g => isGameExpiredKuwait(g, nowMs))
     .sort((a, b) => {
       const dtA = `${a.date || ''}T${a.startTime || '00:00'}`;
       const dtB = `${b.date || ''}T${b.startTime || '00:00'}`;

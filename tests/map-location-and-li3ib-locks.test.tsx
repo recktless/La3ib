@@ -1,5 +1,5 @@
 import React from 'react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { 
   resolveGameLocation, 
@@ -46,7 +46,7 @@ vi.mock('firebase/firestore', () => {
         courtName: 'Mishref Youth Center Stadium',
         venue: 'Mishref Youth Center Stadium',
         sport: 'Football',
-        date: '2026-10-25',
+        date: '2027-02-25',
         startTime: '19:00',
         endTime: '20:30',
         address: 'Block 6, Mishref Oasis Road',
@@ -62,7 +62,7 @@ vi.mock('firebase/firestore', () => {
         organizerId: 'user-organizer',
         courtName: 'Open Pitch',
         sport: 'Football',
-        date: '2026-10-26',
+        date: '2027-02-26',
         startTime: '18:00',
         endTime: '19:30',
         address: 'Block 1',
@@ -98,6 +98,14 @@ vi.mock('firebase/firestore', () => {
 
 describe('Task 2 Revision: Google Maps + Li3ib Booking Locks', () => {
   const tHelper = (en: string, _ar: string) => en;
+
+  beforeEach(() => {
+    vi.stubEnv('VITE_GOOGLE_MAPS_API_KEY', 'test-google-maps-key-only');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
 
   describe('1. Location & Coordinate Utilities (src/lib/location.ts)', () => {
     it('converts relative map coordinates to standard WGS84 lat/lng within Kuwait bounds', () => {
@@ -314,7 +322,7 @@ describe('Task 2 Revision: Google Maps + Li3ib Booking Locks', () => {
           coordinates: { x: 55, y: 52 },
           latitude: 29.2731,
           longitude: 48.0536,
-          date: '2026-10-25',
+          date: '2027-02-25',
           startTime: '20:00',
           endTime: '21:30',
           maxPlayers: 10,
@@ -543,7 +551,7 @@ describe('Task 2 Revision: Google Maps + Li3ib Booking Locks', () => {
     it('allows regular non-Li3ib games to update their date, times, location, and coordinates freely', async () => {
       await expect(
         updateGameInFirestore('game-regular-1', {
-          date: '2026-11-05',
+          date: '2027-03-05',
           startTime: '19:30',
           endTime: '21:00',
           courtName: 'New Pitch Location',

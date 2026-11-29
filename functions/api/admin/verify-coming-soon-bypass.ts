@@ -3,7 +3,13 @@
  * Edge-compatible Administrator Password Verification Endpoint
  */
 
-interface Env {
+import {
+  buildCorsHeaders,
+  handleCorsPreflight,
+  type CorsEnvConfig
+} from '../../../src/lib/serverCors';
+
+interface Env extends CorsEnvConfig {
   ADMIN_BYPASS_SECRET?: string;
   [key: string]: any;
 }
@@ -25,22 +31,14 @@ export type PagesFunction<
 > = (context: EventContext<Env, Params, Data>) => Response | Promise<Response>;
 
 const DEFAULT_SECRET = 'la3ib_admin_bypass_secret_4709_kw_secure';
-const AUTHORIZED_ADMIN_EMAIL = 'khalidalami5555@gmail.com';
 
-function getCorsHeaders(request: Request): Headers {
-  const headers = new Headers();
-  headers.set('Content-Type', 'application/json; charset=utf-8');
-  const origin = request.headers.get('Origin');
-  if (origin) {
-    headers.set('Access-Control-Allow-Origin', origin);
-    headers.set('Access-Control-Allow-Credentials', 'true');
-  } else {
-    headers.set('Access-Control-Allow-Origin', '*');
-  }
-  headers.set('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept, X-Requested-With');
-  headers.set('Access-Control-Max-Age', '86400');
-  return headers;
+function getCorsHeaders(request: Request, env?: Env): Headers {
+  return buildCorsHeaders(request, {
+    env,
+    allowedMethods: ['POST', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Accept'],
+    allowCredentials: true
+  }).headers;
 }
 
 function base64UrlEncode(bytes: Uint8Array): string {
@@ -91,16 +89,18 @@ function getClientIp(request: Request): string {
 }
 
 export const onRequestOptions: PagesFunction<Env> = async (context) => {
-  return new Response(null, {
-    status: 204,
-    headers: getCorsHeaders(context.request)
+  return handleCorsPreflight(context.request, {
+    env: context.env,
+    allowedMethods: ['POST', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Accept'],
+    allowCredentials: true
   });
 };
 
 export const onRequestPost: PagesFunction<Env> = async (context) => {
   const { request, env } = context;
   const secret = env.ADMIN_BYPASS_SECRET || DEFAULT_SECRET;
-  const headers = getCorsHeaders(request);
+  const headers = getCorsHeaders(request, env);
   const clientIp = getClientIp(request);
   const now = Date.now();
 

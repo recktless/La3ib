@@ -268,12 +268,17 @@ export const MOCK_COURTS: Court[] = [
   }
 ];
 
+const getUpcomingDemoKuwaitDate = (daysAhead: number): string =>
+  new Date(Date.now() + 3 * 60 * 60 * 1000 + daysAhead * 24 * 60 * 60 * 1000)
+    .toISOString()
+    .slice(0, 10);
+
 export const INITIAL_GAMES: Game[] = [
   {
     id: 'game-friday-football',
     title: 'Friday Night Football ⚽',
     sport: 'Football',
-    date: '2026-09-25',
+    date: getUpcomingDemoKuwaitDate(2),
     startTime: '20:00',
     endTime: '21:30',
     courtName: 'Mishref Youth Center Stadium',
@@ -382,7 +387,7 @@ export const INITIAL_GAMES: Game[] = [
     id: 'game-padel-doubles',
     title: 'Padel In 2v2 Smash Battle 🎾',
     sport: 'Padel',
-    date: '2026-09-25',
+    date: getUpcomingDemoKuwaitDate(2),
     startTime: '20:00',
     endTime: '21:30',
     courtName: 'Padel In - Shuwaikh Industrial',
@@ -447,7 +452,7 @@ export const INITIAL_GAMES: Game[] = [
     id: 'game-salmiya-derby',
     title: 'Salmiya Weekend 6v6 Football',
     sport: 'Football',
-    date: '2026-09-26',
+    date: getUpcomingDemoKuwaitDate(3),
     startTime: '20:00',
     endTime: '21:30',
     courtName: 'Salmiya Sports Club Courts',
@@ -501,7 +506,7 @@ export const INITIAL_GAMES: Game[] = [
     id: 'game-village-hoops',
     title: 'The Village 4v4 Pickup Hoops 🏀',
     sport: 'Basketball',
-    date: '2026-09-25',
+    date: getUpcomingDemoKuwaitDate(2),
     startTime: '19:00',
     endTime: '20:30',
     courtName: 'The Village Basketball Court',
@@ -563,7 +568,7 @@ export const INITIAL_GAMES: Game[] = [
     id: 'game-beach-volleyball',
     title: 'Sunset Beach Volleyball 🏐',
     sport: 'Volleyball',
-    date: '2026-09-25',
+    date: getUpcomingDemoKuwaitDate(2),
     startTime: '18:30',
     endTime: '20:00',
     courtName: 'Marina Beach Volleyball Arena',

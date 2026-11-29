@@ -31,8 +31,11 @@ import {
   getSportLabel, 
   getSkillLabel, 
   getKuwaitAreaLabel,
-  formatPlayerRating
+  formatPlayerRating,
+  UserProfileDetailsData
 } from '../types';
+import { fetchAuthorizedUserProfileDetails } from '../lib/firebase';
+import { sanitizeRenderableImageUrl } from '../lib/storageSecurity';
 
 const REPORT_REASONS: { key: ReportReason; en: string; ar: string }[] = [
   { key: 'spam', en: 'Spam or advertising', ar: 'إعلانات مزعجة أو سبام' },
@@ -74,6 +77,7 @@ export const PlayerProfileModal: React.FC = () => {
   const [activityStats, setActivityStats] = useState<PlayerActivityStats | null>(null);
   const [isActivityLoading, setIsActivityLoading] = useState(false);
   const [activityError, setActivityError] = useState<string | null>(null);
+  const [authorizedDetails, setAuthorizedDetails] = useState<UserProfileDetailsData | null>(null);
 
   const [showMoreMenu, setShowMoreMenu] = useState(false);
   const [showReportModal, setShowReportModal] = useState(false);
@@ -159,6 +163,44 @@ export const PlayerProfileModal: React.FC = () => {
     };
   }, [targetId, loadPlayerActivity]);
 
+  // SEC-14: When viewing a private profile as an authorized viewer (owner, accepted friend, or admin),
+  // fetch privacy-gated extended details (bio, favoriteSports, skills) from /users/{uid}/profileDetails/details.
+  const isTargetPrivateProfile = Boolean(selectedPlayerProfile?.privacy?.isPrivateProfile);
+  const viewerFriendshipStatus = targetId ? getFriendshipStatus(targetId) : 'none';
+  const isViewerSelf = Boolean(targetId && currentUid && (currentUid === selectedPlayerProfile?.id || (Boolean(selectedPlayerProfile?.uid) && currentUid === selectedPlayerProfile?.uid)));
+  const isViewerAuthorizedForPrivateDetails =
+    isViewerSelf || viewerFriendshipStatus === 'friends' || Boolean(currentUser?.isAdmin);
+
+  useEffect(() => {
+    if (
+      !targetId ||
+      !isTargetPrivateProfile ||
+      !isViewerAuthorizedForPrivateDetails ||
+      authStatus !== 'authenticated' ||
+      isDemoActive
+    ) {
+      setAuthorizedDetails(null);
+      return;
+    }
+
+    let isSubscribed = true;
+    fetchAuthorizedUserProfileDetails(targetId)
+      .then((details) => {
+        if (isSubscribed) {
+          setAuthorizedDetails(details);
+        }
+      })
+      .catch(() => {
+        if (isSubscribed) {
+          setAuthorizedDetails(null);
+        }
+      });
+
+    return () => {
+      isSubscribed = false;
+    };
+  }, [targetId, isTargetPrivateProfile, isViewerAuthorizedForPrivateDetails, authStatus, isDemoActive]);
+
   if (!selectedPlayerProfile) return null;
 
   const isBlocked = blockedUserIds.has(targetId);
@@ -207,7 +249,26 @@ export const PlayerProfileModal: React.FC = () => {
   const friendshipStatus = getFriendshipStatus(targetId);
   const isFriendLoading = isFriendActionLoading(targetId);
   const isBlockLoading = isBlockActionLoading(targetId);
-  const isProfilePrivateToViewer = Boolean(player.privacy?.isPrivateProfile) && !isSelf && friendshipStatus !== 'friends';
+  const isProfilePrivateToViewer =
+    Boolean(player.privacy?.isPrivateProfile) &&
+    !isSelf &&
+    friendshipStatus !== 'friends' &&
+    !currentUser.isAdmin;
+
+  const safeBannerUrl = sanitizeRenderableImageUrl(player.bannerUrl, 'banner', '');
+  const effectiveBio = isProfilePrivateToViewer
+    ? ''
+    : (player.bio || authorizedDetails?.bio || '');
+  const effectiveFavoriteSports = isProfilePrivateToViewer
+    ? []
+    : ((player.favoriteSports && player.favoriteSports.length > 0)
+        ? player.favoriteSports
+        : (authorizedDetails?.favoriteSports || []));
+  const effectiveSkills = isProfilePrivateToViewer
+    ? {}
+    : ((player.skills && Object.keys(player.skills).length > 0)
+        ? player.skills
+        : (authorizedDetails?.skills || {}));
 
   const handleBlockConfirm = async () => {
     try {
@@ -288,16 +349,16 @@ export const PlayerProfileModal: React.FC = () => {
         <div className="p-4 sm:p-6 space-y-5 sm:space-y-6 overflow-y-auto">
           {/* Visitor Banner Surface (No edit controls for visitors) */}
           <div className="h-28 sm:h-32 w-[calc(100%+2rem)] sm:w-[calc(100%+3rem)] -mx-4 sm:-mx-6 -mt-4 sm:-mt-6 mb-2 relative overflow-hidden bg-[#B9C9E0] border-b border-slate-100 dark:border-[#1F3590]">
-            {player.bannerUrl ? (
+            {safeBannerUrl ? (
               <img 
-                src={player.bannerUrl} 
+                src={safeBannerUrl} 
                 alt={player.name} 
                 className="w-full h-full object-cover" 
               />
             ) : (
               <div className="w-full h-full bg-[#B9C9E0]" />
             )}
-            {player.bannerUrl && (
+            {safeBannerUrl && (
               <div className="absolute inset-0 bg-gradient-to-b from-black/30 via-transparent to-black/20 pointer-events-none" />
             )}
           </div>
@@ -695,56 +756,60 @@ export const PlayerProfileModal: React.FC = () => {
             )}
           </div>
 
-          {/* Bio Section */}
-          {player.bio ? (
-            <div className="bg-slate-50 dark:bg-[#1B253D] p-4 rounded-2xl border border-slate-200 dark:border-[#2A3B5C]">
-              <h4 className="text-xs font-bold text-slate-600 dark:text-slate-400 uppercase tracking-wider mb-1.5 flex items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5 text-[#1246DF] dark:text-[#05BCD1]" />
-                <span>{t('About', 'نبذة')}</span>
-              </h4>
-              <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-300 leading-relaxed whitespace-pre-line">
-                {player.bio}
-              </p>
-            </div>
-          ) : (
-            <div className="bg-slate-50 dark:bg-[#1B253D] p-3 rounded-2xl border border-slate-200 dark:border-[#2A3B5C] text-xs text-slate-400 italic">
-              {t('No player bio provided yet.', 'لم يقم اللاعب بإضافة نبذة بعد.')}
-            </div>
-          )}
-
-          {/* Favorite Sports & Skill Levels */}
-          <div className="space-y-3">
-            <h4 className="text-xs font-bold text-slate-600 dark:text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
-              <Activity className="w-3.5 h-3.5 text-[#1246DF] dark:text-[#05BCD1]" />
-              <span>{t('Sports & Skill Levels', 'الرياضات والمستوى')}</span>
-            </h4>
-
-            {player.favoriteSports && player.favoriteSports.length > 0 ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                {player.favoriteSports.map((sport) => {
-                  const skill = player.skills?.[sport] || 'Casual';
-                  return (
-                    <div 
-                      key={sport}
-                      className="flex items-center justify-between p-3 rounded-xl bg-slate-50 dark:bg-[#1B253D] border border-slate-200 dark:border-[#2A3B5C]"
-                    >
-                      <div className="flex items-center gap-2">
-                        <span className="text-base">{getSportIcon(sport)}</span>
-                        <span className="text-xs font-bold text-slate-900 dark:text-white">{getSportLabel(sport, language)}</span>
-                      </div>
-                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded-lg bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-900/60 text-[#1246DF] dark:text-[#05BCD1]">
-                        {getSkillLabel(skill, language)}
-                      </span>
-                    </div>
-                  );
-                })}
+          {/* Bio Section (privacy-gated for private profiles) */}
+          {!isProfilePrivateToViewer && (
+            effectiveBio ? (
+              <div className="bg-slate-50 dark:bg-[#1B253D] p-4 rounded-2xl border border-slate-200 dark:border-[#2A3B5C]">
+                <h4 className="text-xs font-bold text-slate-600 dark:text-slate-400 uppercase tracking-wider mb-1.5 flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-[#1246DF] dark:text-[#05BCD1]" />
+                  <span>{t('About', 'نبذة')}</span>
+                </h4>
+                <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-300 leading-relaxed whitespace-pre-line">
+                  {effectiveBio}
+                </p>
               </div>
             ) : (
-              <p className="text-xs text-slate-500">
-                {t('No sports listed.', 'لم يتم تحديد رياضات مفضلة.')}
-              </p>
-            )}
-          </div>
+              <div className="bg-slate-50 dark:bg-[#1B253D] p-3 rounded-2xl border border-slate-200 dark:border-[#2A3B5C] text-xs text-slate-400 italic">
+                {t('No player bio provided yet.', 'لم يقم اللاعب بإضافة نبذة بعد.')}
+              </div>
+            )
+          )}
+
+          {/* Favorite Sports & Skill Levels (privacy-gated for private profiles) */}
+          {!isProfilePrivateToViewer && (
+            <div className="space-y-3">
+              <h4 className="text-xs font-bold text-slate-600 dark:text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
+                <Activity className="w-3.5 h-3.5 text-[#1246DF] dark:text-[#05BCD1]" />
+                <span>{t('Sports & Skill Levels', 'الرياضات والمستوى')}</span>
+              </h4>
+
+              {effectiveFavoriteSports.length > 0 ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {effectiveFavoriteSports.map((sport) => {
+                    const skill = effectiveSkills?.[sport] || 'Casual';
+                    return (
+                      <div 
+                        key={sport}
+                        className="flex items-center justify-between p-3 rounded-xl bg-slate-50 dark:bg-[#1B253D] border border-slate-200 dark:border-[#2A3B5C]"
+                      >
+                        <div className="flex items-center gap-2">
+                          <span className="text-base">{getSportIcon(sport)}</span>
+                          <span className="text-xs font-bold text-slate-900 dark:text-white">{getSportLabel(sport, language)}</span>
+                        </div>
+                        <span className="text-[11px] font-semibold px-2 py-0.5 rounded-lg bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-900/60 text-[#1246DF] dark:text-[#05BCD1]">
+                          {getSkillLabel(skill, language)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="text-xs text-slate-500">
+                  {t('No sports listed.', 'لم يتم تحديد رياضات مفضلة.')}
+                </p>
+              )}
+            </div>
+          )}
 
           {/* Community Info Notice */}
           <div className="p-3 bg-slate-50 dark:bg-[#1B253D] rounded-2xl border border-slate-200 dark:border-[#2A3B5C] flex items-center gap-2.5 text-xs text-slate-500 dark:text-slate-400">

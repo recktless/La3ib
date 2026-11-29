@@ -21,11 +21,12 @@ import {
   KUWAIT_DEFAULT_ZOOM,
   isLocationInKuwait
 } from '../lib/kuwaitGeo';
+import { getGoogleMapsApiKey } from '../lib/mapsConfig';
 
-export { KUWAIT_DEFAULT_CENTER, KUWAIT_DEFAULT_ZOOM, KUWAIT_CAMERA_BOUNDS, KUWAIT_MIN_ZOOM };
+export { KUWAIT_DEFAULT_CENTER, KUWAIT_DEFAULT_ZOOM, KUWAIT_CAMERA_BOUNDS, KUWAIT_MIN_ZOOM, getGoogleMapsApiKey };
 
-export const GOOGLE_MAPS_API_KEY = 
-  import.meta.env.VITE_GOOGLE_MAPS_API_KEY || 'AIzaSyDhptS1jdCokoThPk61B9DdE-WGzdotF8s';
+// SEC-18: Environment-only browser key (ZERO hardcoded production fallback key)
+export const GOOGLE_MAPS_API_KEY = getGoogleMapsApiKey();
 
 const GoogleMapsAPIProvider = APIProvider as React.ComponentType<any>;
 
@@ -50,6 +51,8 @@ export interface MapLocationPickerProps {
   isLocked?: boolean;
   lockReason?: string;
   venueName?: string;
+  /** Optional explicit API key override (primarily for controlled testing) */
+  apiKeyOverride?: string;
 }
 
 /**
@@ -170,8 +173,10 @@ export const MapLocationPicker: React.FC<MapLocationPickerProps> = ({
   value,
   onChange,
   isLocked = false,
-  venueName
+  venueName,
+  apiKeyOverride
 }) => {
+  const effectiveMapsApiKey = getGoogleMapsApiKey(apiKeyOverride);
   let t: (en: string, ar: string) => string = (en: string, _ar: string) => en;
   let language = 'en';
   try {
@@ -273,78 +278,95 @@ export const MapLocationPicker: React.FC<MapLocationPickerProps> = ({
         </div>
       </div>
 
-      <GoogleMapsAPIProvider 
-        apiKey={GOOGLE_MAPS_API_KEY} 
-        internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
-      >
-        {/* Places Search Autocomplete (prioritized/restricted to Kuwait) */}
-        <PlacesSearchBar
-          disabled={isLocked}
-          onSelectPlace={(place) => {
-            handleLocationUpdate(place.lat, place.lng, place.name, place.formatted_address);
-          }}
-          placeholder={
-            isLocked
-              ? locationLabel || t('Location locked', 'الموقع مقفل')
-              : t('Search venue or area in Kuwait...', 'ابحث عن ملعب أو منطقة في الكويت...')
-          }
-        />
-
-        {/* Unobtrusive Kuwait boundary rejection alert banner */}
-        {geoWarning && (
-          <div 
-            role="alert"
-            className="flex items-center gap-2 p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800/80 text-xs text-amber-900 dark:text-amber-200 animate-in fade-in duration-200 shadow-xs"
-          >
-            <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
-            <span className="flex-1 font-medium leading-tight">{geoWarning}</span>
-          </div>
-        )}
-
-        {/* Real Interactive Google Map */}
-        <div className="relative w-full h-52 sm:h-60 rounded-xl overflow-hidden border border-slate-200 dark:border-[#22304E]">
-          <Map
-            defaultCenter={currentCenter}
-            defaultZoom={KUWAIT_DEFAULT_ZOOM}
-            minZoom={KUWAIT_MIN_ZOOM}
-            restriction={{
-              latLngBounds: KUWAIT_CAMERA_BOUNDS,
-              strictBounds: true
+      {effectiveMapsApiKey ? (
+        <GoogleMapsAPIProvider 
+          apiKey={effectiveMapsApiKey} 
+          internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
+        >
+          {/* Places Search Autocomplete (prioritized/restricted to Kuwait) */}
+          <PlacesSearchBar
+            disabled={isLocked}
+            onSelectPlace={(place) => {
+              handleLocationUpdate(place.lat, place.lng, place.name, place.formatted_address);
             }}
-            clickableIcons={false}
-            streetViewControl={false}
-            mapTypeControl={false}
-            fullscreenControl={false}
-            mapId="DEMO_MAP_ID"
-            disableDefaultUI={false}
-            gestureHandling={isLocked ? 'none' : 'greedy'}
-            style={{ width: '100%', height: '100%' }}
-          >
-            <MapController
-              center={currentCenter}
-              onClick={(lat, lng) => handleLocationUpdate(lat, lng)}
-              isLocked={isLocked}
-            />
+            placeholder={
+              isLocked
+                ? locationLabel || t('Location locked', 'الموقع مقفل')
+                : t('Search venue or area in Kuwait...', 'ابحث عن ملعب أو منطقة في الكويت...')
+            }
+          />
 
-            <Marker
-              position={currentCenter}
-              draggable={!isLocked}
-              onDragEnd={(e) => {
-                if (e.latLng && !isLocked) {
-                  handleLocationUpdate(e.latLng.lat(), e.latLng.lng());
-                }
-              }}
-            />
-          </Map>
-
-          {!isLocked && (
-            <div className="absolute bottom-2 left-2 right-2 bg-white/95 dark:bg-[#131C31]/95 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#22304E] text-[10px] text-slate-700 dark:text-slate-300 flex items-center justify-between pointer-events-none">
-              <span>{t('Click map or drag pin to adjust location', 'انقر على الخريطة أو اسحب الدبوس لتحديد الموقع')}</span>
-              <span className="text-[#1246DF] dark:text-[#05BCD1] font-semibold">{t('Kuwait WGS84', 'الكويت WGS84')}</span>
+          {/* Unobtrusive Kuwait boundary rejection alert banner */}
+          {geoWarning && (
+            <div 
+              role="alert"
+              className="flex items-center gap-2 p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800/80 text-xs text-amber-900 dark:text-amber-200 animate-in fade-in duration-200 shadow-xs"
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span className="flex-1 font-medium leading-tight">{geoWarning}</span>
             </div>
           )}
+
+          {/* Real Interactive Google Map */}
+          <div className="relative w-full h-52 sm:h-60 rounded-xl overflow-hidden border border-slate-200 dark:border-[#22304E]">
+            <Map
+              defaultCenter={currentCenter}
+              defaultZoom={KUWAIT_DEFAULT_ZOOM}
+              minZoom={KUWAIT_MIN_ZOOM}
+              restriction={{
+                latLngBounds: KUWAIT_CAMERA_BOUNDS,
+                strictBounds: true
+              }}
+              clickableIcons={false}
+              streetViewControl={false}
+              mapTypeControl={false}
+              fullscreenControl={false}
+              mapId="DEMO_MAP_ID"
+              disableDefaultUI={false}
+              gestureHandling={isLocked ? 'none' : 'greedy'}
+              style={{ width: '100%', height: '100%' }}
+            >
+              <MapController
+                center={currentCenter}
+                onClick={(lat, lng) => handleLocationUpdate(lat, lng)}
+                isLocked={isLocked}
+              />
+
+              <Marker
+                position={currentCenter}
+                draggable={!isLocked}
+                onDragEnd={(e) => {
+                  if (e.latLng && !isLocked) {
+                    handleLocationUpdate(e.latLng.lat(), e.latLng.lng());
+                  }
+                }}
+              />
+            </Map>
+
+            {!isLocked && (
+              <div className="absolute bottom-2 left-2 right-2 bg-white/95 dark:bg-[#131C31]/95 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#22304E] text-[10px] text-slate-700 dark:text-slate-300 flex items-center justify-between pointer-events-none">
+                <span>{t('Click map or drag pin to adjust location', 'انقر على الخريطة أو اسحب الدبوس لتحديد الموقع')}</span>
+                <span className="text-[#1246DF] dark:text-[#05BCD1] font-semibold">{t('Kuwait WGS84', 'الكويت WGS84')}</span>
+              </div>
+            )}
+          </div>
+        </GoogleMapsAPIProvider>
+      ) : (
+        <div
+          data-testid="maps-unavailable-fallback"
+          className="rounded-xl border border-dashed border-slate-300 dark:border-[#22304E] bg-white/70 dark:bg-[#0D1629]/70 p-4 text-center space-y-1.5"
+        >
+          <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+            {t('Interactive map is currently unavailable', 'الخريطة التفاعلية غير متاحة حالياً')}
+          </p>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            {t(
+              'You can still select the area and venue details manually above.',
+              'لا يزال بإمكانك اختيار المنطقة وتفاصيل الملعب يدوياً أعلاه.'
+            )}
+          </p>
         </div>
-      </GoogleMapsAPIProvider>
+      )}
 
       {/* Selected Location Address Summary */}
       {locationLabel && (

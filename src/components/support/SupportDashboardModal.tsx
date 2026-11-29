@@ -22,6 +22,7 @@ import {
   updateTicketStatus, 
   markTicketAsRead 
 } from '../../lib/supportService';
+import { isSafeRenderableAttachmentUrl } from '../../lib/supportSecurity';
 import { 
   getTicketCategoryLabel, 
   getTicketStatusLabel, 
@@ -44,14 +45,14 @@ export const SupportDashboardModal: React.FC<SupportDashboardModalProps> = ({
 }) => {
   const { currentUser, firebaseUser, authStatus, language, t } = useApp();
 
-  // Strict Staff Authorization Check:
-  // Must be authenticated via Firebase with email khalidalami5555@gmail.com or isAdmin == true
-  const userEmail = (firebaseUser?.email || '').toLowerCase().trim();
+  // Strict Staff Authorization Check (SEC-06):
+  // Must be authenticated via Firebase with verified email and active /admins/{uid} record
   const isAuthorizedStaff = Boolean(
     firebaseUser &&
+    firebaseUser.emailVerified &&
     authStatus === 'authenticated' &&
     !currentUser.isDemoUser &&
-    (userEmail === 'khalidalami5555@gmail.com' || currentUser.isAdmin)
+    currentUser.isAdmin
   );
 
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
@@ -230,7 +231,7 @@ export const SupportDashboardModal: React.FC<SupportDashboardModalProps> = ({
   const handleUpdateStatus = async (newStatus: SupportTicketStatus) => {
     if (!selectedTicket) return;
     try {
-      await updateTicketStatus(selectedTicket, newStatus);
+      await updateTicketStatus(selectedTicket, newStatus, true);
     } catch (err: any) {
       setActionNotice(err?.message || 'Failed to update status.');
     }
@@ -273,7 +274,7 @@ export const SupportDashboardModal: React.FC<SupportDashboardModalProps> = ({
                   {t('Support Staff Dashboard', 'لوحة تحكم فريق الدعم')}
                 </h2>
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-50 dark:bg-blue-950/40 text-[#3A60AA] dark:text-[#B9C9E0] border border-blue-200 dark:border-blue-900/60 truncate max-w-[150px] sm:max-w-xs font-mono">
-                  {userEmail}
+                  {(firebaseUser?.email || currentUser.email || '').trim()}
                 </span>
               </div>
               <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate hidden sm:block">
@@ -534,19 +535,21 @@ export const SupportDashboardModal: React.FC<SupportDashboardModalProps> = ({
                           </div>
                           <p className="text-slate-900 dark:text-white leading-relaxed whitespace-pre-wrap">{msg.content}</p>
 
-                          {msg.attachments && msg.attachments.length > 0 && (
+                          {msg.attachments && msg.attachments.filter(att => isSafeRenderableAttachmentUrl(att.url)).length > 0 && (
                             <div className="flex items-center gap-2 pt-1.5">
-                              {msg.attachments.map(att => (
-                                <a 
-                                  key={att.id} 
-                                  href={att.url} 
-                                  target="_blank" 
-                                  rel="noopener noreferrer" 
-                                  className="w-16 h-12 rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 block"
-                                >
-                                  <img src={att.url} alt={att.name} className="w-full h-full object-cover" />
-                                </a>
-                              ))}
+                              {msg.attachments
+                                .filter(att => isSafeRenderableAttachmentUrl(att.url))
+                                .map(att => (
+                                  <a 
+                                    key={att.id} 
+                                    href={att.url} 
+                                    target="_blank" 
+                                    rel="noopener noreferrer" 
+                                    className="w-16 h-12 rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 block"
+                                  >
+                                    <img src={att.url} alt={att.name} className="w-full h-full object-cover" />
+                                  </a>
+                                ))}
                             </div>
                           )}
                         </div>

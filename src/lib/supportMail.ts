@@ -1,5 +1,23 @@
+/**
+ * Zoho Mail SMTP Support Notification Module (SEC-10, SEC-20, SEC-24)
+ *
+ * STATUS: DORMANT / DISABLED BY DEFAULT (`SUPPORT_EMAIL_ENABLED !== 'true'`).
+ * Do NOT enable in production until Zoho SMTP credentials and DNS (SPF/DKIM/DMARC) are provisioned.
+ *
+ * Security Guarantees:
+ * - Strict TLS certificate verification enforced (`rejectUnauthorized: true`, `minVersion: 'TLSv1.2'`, `requireTLS: true`).
+ * - Official Zoho SMTP hostname allowlist enforced (`validateZohoSmtpHost`).
+ * - Email address validation & CR/LF header-injection stripping.
+ * - Fails safely when misconfigured (never simulates success or leaks credentials/PII).
+ * - Uses structured redacting logger (never logs credentials, raw ticket bodies, or unmasked emails).
+ */
+
 import nodemailer from 'nodemailer';
 import type { SupportTicket } from '../types';
+import { validateZohoSmtpHost } from './envSecurity';
+import { createSecureLogger } from './secureLogger';
+
+const logger = createSecureLogger('supportMail');
 
 export interface SupportEmailPayload {
   event: 'ticket_created' | 'support_reply' | 'user_reply' | 'ticket_resolved';
@@ -12,38 +30,98 @@ export interface SupportEmailPayload {
 export interface SupportEmailResult {
   success: boolean;
   emailSent: boolean;
+  code?: string;
   message?: string;
   userEmailSent?: boolean;
   supportInboxEmailSent?: boolean;
-  details?: any;
+}
+
+const VALID_EMAIL_RE = /^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}$/;
+const ALLOWED_TLS_PORTS = new Set([465, 587]);
+
+function sanitizeEmailHeaderValue(value: string, maxLen = 200): string {
+  return String(value || '')
+    .replace(/[\r\n\u0000]/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function validateSafeEmail(email: string | undefined): string | null {
+  if (!email || typeof email !== 'string') return null;
+  const cleaned = sanitizeEmailHeaderValue(email, 254);
+  if (!VALID_EMAIL_RE.test(cleaned)) return null;
+  return cleaned;
 }
 
 /**
- * Creates nodemailer transporter for Zoho Mail SMTP
+ * Builds strict TLS SMTP options for Zoho Mail.
+ * Exported for automated security verification (guarantees rejectUnauthorized is ALWAYS true).
  */
-function createZohoTransporter() {
-  const user = process.env.ZOHO_MAIL_USER;
-  const pass = process.env.ZOHO_MAIL_PASSWORD;
-  const host = process.env.ZOHO_MAIL_HOST || 'smtp.zoho.com';
-  const port = Number(process.env.ZOHO_MAIL_PORT || 465);
+export function buildZohoSmtpTransportConfig(env: Record<string, string | undefined> = process.env): {
+  ok: true;
+  config: {
+    host: string;
+    port: number;
+    secure: boolean;
+    requireTLS: true;
+    connectionTimeout: number;
+    greetingTimeout: number;
+    socketTimeout: number;
+    auth: { user: string; pass: string };
+    tls: { rejectUnauthorized: true; minVersion: 'TLSv1.2'; servername: string };
+  };
+} | { ok: false; code: string; reason: string } {
+  const user = env.ZOHO_MAIL_USER?.trim();
+  const pass = env.ZOHO_MAIL_PASSWORD;
 
   if (!user || !pass) {
-    return null;
+    return {
+      ok: false,
+      code: 'SMTP_CREDENTIALS_MISSING',
+      reason: 'Zoho Mail SMTP credentials are not configured on the server.'
+    };
   }
 
-  return nodemailer.createTransport({
-    host,
-    port,
-    secure: port === 465,
-    auth: { user, pass },
-    tls: {
-      rejectUnauthorized: false
+  const hostCheck = validateZohoSmtpHost(env.ZOHO_MAIL_HOST);
+  if (!hostCheck.valid || !hostCheck.normalizedHost) {
+    return {
+      ok: false,
+      code: 'INVALID_SMTP_HOST',
+      reason: hostCheck.reason || 'Invalid Zoho SMTP host.'
+    };
+  }
+
+  const rawPort = Number(env.ZOHO_MAIL_PORT || 465);
+  if (!Number.isInteger(rawPort) || !ALLOWED_TLS_PORTS.has(rawPort)) {
+    return {
+      ok: false,
+      code: 'INVALID_SMTP_PORT',
+      reason: 'ZOHO_MAIL_PORT must be 465 (SMTPS) or 587 (STARTTLS).'
+    };
+  }
+
+  return {
+    ok: true,
+    config: {
+      host: hostCheck.normalizedHost,
+      port: rawPort,
+      secure: rawPort === 465,
+      requireTLS: true,
+      connectionTimeout: 10_000,
+      greetingTimeout: 10_000,
+      socketTimeout: 15_000,
+      auth: { user, pass },
+      tls: {
+        rejectUnauthorized: true,
+        minVersion: 'TLSv1.2',
+        servername: hostCheck.normalizedHost
+      }
     }
-  });
+  };
 }
 
 function escapeHtml(str: string): string {
-  return str
+  return String(str || '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -61,10 +139,8 @@ function generateBilingualEmailHtml(options: {
   leadAr: string;
   ticket: SupportTicket;
   messageBody?: string;
-  actionTextEn?: string;
-  actionTextAr?: string;
 }): string {
-  const { headlineEn, headlineAr, leadEn, leadAr, ticket, messageBody, actionTextEn, actionTextAr } = options;
+  const { headlineEn, headlineAr, leadEn, leadAr, ticket, messageBody } = options;
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -111,7 +187,7 @@ function generateBilingualEmailHtml(options: {
         </div>
         <div class="meta-row">
           <span class="meta-label">Category / التصنيف:</span>
-          <span class="meta-value">${escapeHtml(ticket.category.replace(/_/g, ' '))}</span>
+          <span class="meta-value">${escapeHtml((ticket.category || 'general_question').replace(/_/g, ' '))}</span>
         </div>
         <div class="meta-row">
           <span class="meta-label">Status / الحالة:</span>
@@ -145,7 +221,8 @@ function generateBilingualEmailHtml(options: {
 }
 
 /**
- * Handles sending email notifications for support tickets via Zoho Mail
+ * Handles sending email notifications for support tickets via Zoho Mail.
+ * Dormant by default (`SUPPORT_EMAIL_ENABLED !== 'true'`).
  */
 export async function sendSupportEmail(payload: SupportEmailPayload): Promise<SupportEmailResult> {
   const { event, ticket, messageContent, senderName, isInternalNote } = payload;
@@ -154,6 +231,7 @@ export async function sendSupportEmail(payload: SupportEmailPayload): Promise<Su
     return {
       success: true,
       emailSent: false,
+      code: 'INTERNAL_NOTE_SKIPPED',
       message: 'Internal note skipped from email notification.'
     };
   }
@@ -163,35 +241,43 @@ export async function sendSupportEmail(payload: SupportEmailPayload): Promise<Su
     return {
       success: true,
       emailSent: false,
+      code: 'SUPPORT_EMAIL_DISABLED',
       message: 'Support email notifications are disabled for launch (SUPPORT_EMAIL_ENABLED=false).'
     };
   }
 
-  const transporter = createZohoTransporter();
-  const zohoUser = process.env.ZOHO_MAIL_USER;
-  const fromEmail = process.env.ZOHO_MAIL_FROM || zohoUser || 'info@la3ibkw.com';
-  const supportInbox = process.env.ZOHO_SUPPORT_INBOX || 'info@la3ibkw.com';
-
-  if (!transporter || !zohoUser) {
-    console.info('[Zoho Mail] SMTP credentials not set (ZOHO_MAIL_USER / ZOHO_MAIL_PASSWORD). Email notification logged safely:', {
+  const transportConfig = buildZohoSmtpTransportConfig(process.env);
+  if (!transportConfig.ok) {
+    logger.warn('zoho_smtp_not_ready', {
       event,
-      ticketNumber: ticket.ticketNumber,
-      recipientUser: ticket.userEmail,
-      supportInbox
+      code: transportConfig.code,
+      ticketNumber: ticket.ticketNumber
     });
-
     return {
-      success: true,
+      success: false,
       emailSent: false,
-      message: 'Zoho Mail credentials not configured on server. Email was logged and simulated safely.',
-      details: {
-        event,
-        ticketNumber: ticket.ticketNumber,
-        userEmail: ticket.userEmail,
-        supportInbox
-      }
+      code: transportConfig.code,
+      message: 'Support email provider is not safely configured.'
     };
   }
+
+  const fromEmail = validateSafeEmail(process.env.ZOHO_MAIL_FROM || process.env.ZOHO_MAIL_USER || 'info@la3ibkw.com');
+  const supportInbox = validateSafeEmail(process.env.ZOHO_SUPPORT_INBOX || 'info@la3ibkw.com');
+  const recipientUserEmail = validateSafeEmail(ticket.userEmail);
+
+  if (!fromEmail || !supportInbox) {
+    logger.error('zoho_smtp_invalid_sender_or_inbox', { event, ticketNumber: ticket.ticketNumber });
+    return {
+      success: false,
+      emailSent: false,
+      code: 'INVALID_SUPPORT_EMAIL_CONFIG',
+      message: 'Support email sender or inbox address configuration is invalid.'
+    };
+  }
+
+  const transporter = nodemailer.createTransport(transportConfig.config);
+  const safeSubject = sanitizeEmailHeaderValue(ticket.subject, 160);
+  const safeTicketNumber = sanitizeEmailHeaderValue(ticket.ticketNumber, 40);
 
   let userEmailSent = false;
   let supportInboxEmailSent = false;
@@ -199,30 +285,30 @@ export async function sendSupportEmail(payload: SupportEmailPayload): Promise<Su
   try {
     switch (event) {
       case 'ticket_created': {
-        // 1. User confirmation email
-        const userSubject = `[La3ib Support] Ticket Received: ${ticket.ticketNumber} - ${ticket.subject}`;
-        const userHtml = generateBilingualEmailHtml({
-          headlineEn: 'We have received your support request',
-          headlineAr: 'تم استلام طلب المساعدة الخاص بك بنجاح',
-          leadEn: `Hello ${ticket.userName || 'Athlete'}, thank you for contacting La3ib Support. Our team has received your ticket and is reviewing your request. Our support team will respond as soon as possible.`,
-          leadAr: `مرحباً ${ticket.userName || 'يا كابتن'}، شكراً لتواصلك مع دعم منصة لعّيب. لقد استلم فريقنا تذكرتك وجارٍ مراجعتها بعناية. سيقوم فريق الدعم بالرد في أقرب وقت ممكن.`,
-          ticket,
-          messageBody: ticket.description
-        });
+        if (recipientUserEmail) {
+          const userSubject = `[La3ib Support] Ticket Received: ${safeTicketNumber} - ${safeSubject}`;
+          const userHtml = generateBilingualEmailHtml({
+            headlineEn: 'We have received your support request',
+            headlineAr: 'تم استلام طلب المساعدة الخاص بك بنجاح',
+            leadEn: `Hello ${ticket.userName || 'Athlete'}, thank you for contacting La3ib Support. Our team has received your ticket and is reviewing your request. Our support team will respond as soon as possible.`,
+            leadAr: `مرحباً ${ticket.userName || 'يا كابتن'}، شكراً لتواصلك مع دعم منصة لعّيب. لقد استلم فريقنا تذكرتك وجارٍ مراجعتها بعناية. سيقوم فريق الدعم بالرد في أقرب وقت ممكن.`,
+            ticket,
+            messageBody: ticket.description
+          });
 
-        await transporter.sendMail({
-          from: `"La3ib Support | لاعب" <${fromEmail}>`,
-          to: ticket.userEmail,
-          subject: userSubject,
-          html: userHtml
-        });
-        userEmailSent = true;
+          await transporter.sendMail({
+            from: `"La3ib Support | لاعب" <${fromEmail}>`,
+            to: recipientUserEmail,
+            subject: userSubject,
+            html: userHtml
+          });
+          userEmailSent = true;
+        }
 
-        // 2. Alert to Support Inbox
-        const adminSubject = `[New Support Ticket] ${ticket.ticketNumber} - ${ticket.subject}`;
+        const adminSubject = `[New Support Ticket] ${safeTicketNumber} - ${safeSubject}`;
         const adminHtml = generateBilingualEmailHtml({
-          headlineEn: `New Ticket Submitted by ${ticket.userName} (${ticket.userEmail})`,
-          headlineAr: `تذكرة دعم جديدة من اللاعب ${ticket.userName}`,
+          headlineEn: `New Ticket Submitted by ${ticket.userName || 'Athlete'}`,
+          headlineAr: `تذكرة دعم جديدة من اللاعب ${ticket.userName || 'لاعب'}`,
           leadEn: `A new ticket has been filed via ${ticket.origin === 'community_guidelines' ? 'Community Guidelines Violation Report' : 'Help & Support'}.`,
           leadAr: `تم تقديم تذكرة جديدة عبر ${ticket.origin === 'community_guidelines' ? 'بلاغ مخالفات إرشادات المجتمع' : 'المساعدة والدعم'}.`,
           ticket,
@@ -232,7 +318,7 @@ export async function sendSupportEmail(payload: SupportEmailPayload): Promise<Su
         await transporter.sendMail({
           from: `"La3ib System" <${fromEmail}>`,
           to: supportInbox,
-          replyTo: ticket.userEmail,
+          ...(recipientUserEmail ? { replyTo: recipientUserEmail } : {}),
           subject: adminSubject,
           html: adminHtml
         });
@@ -241,20 +327,27 @@ export async function sendSupportEmail(payload: SupportEmailPayload): Promise<Su
       }
 
       case 'support_reply': {
-        // Staff replied -> notify user
-        const userSubject = `[La3ib Support] Reply on Ticket ${ticket.ticketNumber}: ${ticket.subject}`;
+        if (!recipientUserEmail) {
+          return {
+            success: false,
+            emailSent: false,
+            code: 'MISSING_AUTHORITATIVE_RECIPIENT',
+            message: 'No valid recipient email is stored on this ticket.'
+          };
+        }
+        const userSubject = `[La3ib Support] Reply on Ticket ${safeTicketNumber}: ${safeSubject}`;
         const userHtml = generateBilingualEmailHtml({
           headlineEn: 'Support Staff has replied to your ticket',
           headlineAr: 'قام فريق الدعم بالرد على تذكرتك',
-          leadEn: `Hello ${ticket.userName || 'Athlete'}, our support team has posted an update regarding ticket #${ticket.ticketNumber}.`,
-          leadAr: `مرحباً ${ticket.userName || 'يا كابتن'}، أرسل فريق الدعم رداً بخصوص التذكرة #${ticket.ticketNumber}.`,
+          leadEn: `Hello ${ticket.userName || 'Athlete'}, our support team has posted an update regarding ticket #${safeTicketNumber}.`,
+          leadAr: `مرحباً ${ticket.userName || 'يا كابتن'}، أرسل فريق الدعم رداً بخصوص التذكرة #${safeTicketNumber}.`,
           ticket,
           messageBody: messageContent || 'Please open La3ib to review the full reply.'
         });
 
         await transporter.sendMail({
           from: `"La3ib Support | لاعب" <${fromEmail}>`,
-          to: ticket.userEmail,
+          to: recipientUserEmail,
           subject: userSubject,
           html: userHtml
         });
@@ -263,13 +356,12 @@ export async function sendSupportEmail(payload: SupportEmailPayload): Promise<Su
       }
 
       case 'user_reply': {
-        // User replied -> notify support inbox
-        const adminSubject = `[User Reply] ${ticket.ticketNumber} - ${ticket.subject}`;
+        const adminSubject = `[User Reply] ${safeTicketNumber} - ${safeSubject}`;
         const adminHtml = generateBilingualEmailHtml({
-          headlineEn: `User Reply on Ticket ${ticket.ticketNumber}`,
-          headlineAr: `رد جديد من المستخدم على التذكرة #${ticket.ticketNumber}`,
-          leadEn: `${senderName || ticket.userName} (${ticket.userEmail}) has replied to their support ticket.`,
-          leadAr: `قام ${senderName || ticket.userName} بإضافة رد جديد على التذكرة.`,
+          headlineEn: `User Reply on Ticket ${safeTicketNumber}`,
+          headlineAr: `رد جديد من المستخدم على التذكرة #${safeTicketNumber}`,
+          leadEn: `${senderName || ticket.userName || 'Athlete'} has replied to their support ticket.`,
+          leadAr: `قام ${senderName || ticket.userName || 'اللاعب'} بإضافة رد جديد على التذكرة.`,
           ticket,
           messageBody: messageContent || 'New user reply in ticket.'
         });
@@ -277,7 +369,7 @@ export async function sendSupportEmail(payload: SupportEmailPayload): Promise<Su
         await transporter.sendMail({
           from: `"La3ib Support Notifications" <${fromEmail}>`,
           to: supportInbox,
-          replyTo: ticket.userEmail,
+          ...(recipientUserEmail ? { replyTo: recipientUserEmail } : {}),
           subject: adminSubject,
           html: adminHtml
         });
@@ -286,19 +378,26 @@ export async function sendSupportEmail(payload: SupportEmailPayload): Promise<Su
       }
 
       case 'ticket_resolved': {
-        // Resolved -> notify user
-        const userSubject = `[La3ib Support] Ticket Resolved: ${ticket.ticketNumber}`;
+        if (!recipientUserEmail) {
+          return {
+            success: false,
+            emailSent: false,
+            code: 'MISSING_AUTHORITATIVE_RECIPIENT',
+            message: 'No valid recipient email is stored on this ticket.'
+          };
+        }
+        const userSubject = `[La3ib Support] Ticket Resolved: ${safeTicketNumber}`;
         const userHtml = generateBilingualEmailHtml({
           headlineEn: 'Your support ticket has been resolved',
           headlineAr: 'تم تحديد تذكرتك كـ محلولة',
-          leadEn: `Hello ${ticket.userName || 'Athlete'}, ticket #${ticket.ticketNumber} has been marked as Resolved. If your issue is not fully addressed, you can reopen it directly in the app or reply to this email.`,
-          leadAr: `مرحباً ${ticket.userName || 'يا كابتن'}، تم حل تذكرتك #${ticket.ticketNumber}. إذا كنت لا تزال بحاجة للمساعدة، يمكنك إعادة فتح التذكرة من داخل التطبيق أو الرد مباشرة على هذه الرسالة.`,
+          leadEn: `Hello ${ticket.userName || 'Athlete'}, ticket #${safeTicketNumber} has been marked as Resolved. If your issue is not fully addressed, you can reopen it directly in the app or reply to this email.`,
+          leadAr: `مرحباً ${ticket.userName || 'يا كابتن'}، تم حل تذكرتك #${safeTicketNumber}. إذا كنت لا تزال بحاجة للمساعدة، يمكنك إعادة فتح التذكرة من داخل التطبيق أو الرد مباشرة على هذه الرسالة.`,
           ticket
         });
 
         await transporter.sendMail({
           from: `"La3ib Support | لاعب" <${fromEmail}>`,
-          to: ticket.userEmail,
+          to: recipientUserEmail,
           subject: userSubject,
           html: userHtml
         });
@@ -314,11 +413,16 @@ export async function sendSupportEmail(payload: SupportEmailPayload): Promise<Su
       supportInboxEmailSent
     };
   } catch (err: any) {
-    console.error('[Zoho Mail] Failed to dispatch email via SMTP:', err);
+    logger.error('zoho_smtp_dispatch_failed', {
+      event,
+      ticketNumber: safeTicketNumber,
+      error: err
+    });
     return {
       success: false,
       emailSent: false,
-      message: err?.message || 'SMTP dispatch failed'
+      code: 'SMTP_DISPATCH_FAILED',
+      message: 'Support email dispatch failed.'
     };
   }
 }

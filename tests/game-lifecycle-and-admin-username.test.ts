@@ -137,6 +137,7 @@ describe('Game Lifecycle Restrictions, Discovery Cleanup & Admin Username Editin
 
   describe('Requirement 1: Lock All Features for Cancelled or Completed Games', () => {
     it('rejects joining a Cancelled game in Firestore transaction', async () => {
+      _setTestAuthInstance({ currentUser: { uid: 'player-1', email: 'player1@example.com' } } as any);
       const mockGameDoc = {
         exists: () => true,
         data: () => ({
@@ -173,6 +174,7 @@ describe('Game Lifecycle Restrictions, Discovery Cleanup & Admin Username Editin
     });
 
     it('rejects joining a Completed game in Firestore transaction', async () => {
+      _setTestAuthInstance({ currentUser: { uid: 'player-1', email: 'player1@example.com' } } as any);
       const mockGameDoc = {
         exists: () => true,
         data: () => ({
@@ -209,6 +211,7 @@ describe('Game Lifecycle Restrictions, Discovery Cleanup & Admin Username Editin
     });
 
     it('rejects joining an expired game even if stored status was Open', async () => {
+      _setTestAuthInstance({ currentUser: { uid: 'player-1', email: 'player1@example.com' } } as any);
       const mockGameDoc = {
         exists: () => true,
         data: () => ({
@@ -248,6 +251,7 @@ describe('Game Lifecycle Restrictions, Discovery Cleanup & Admin Username Editin
     });
 
     it('rejects leaving a Cancelled or Completed game', async () => {
+      _setTestAuthInstance({ currentUser: { uid: 'player-1', email: 'player1@example.com' } } as any);
       const mockGameDoc = {
         exists: () => true,
         data: () => ({
@@ -323,9 +327,14 @@ describe('Game Lifecycle Restrictions, Discovery Cleanup & Admin Username Editin
           })
         })
         .mockResolvedValueOnce({
-          // admin doc check
+          // authoritative /admins/admin-123 doc check (SEC-06)
           exists: () => true,
-          data: () => ({ isAdmin: true })
+          data: () => ({
+            uid: 'admin-123',
+            role: 'admin',
+            active: true,
+            revokedAt: null
+          })
         })
         .mockResolvedValueOnce({
           // game doc check for notifications
@@ -337,7 +346,7 @@ describe('Game Lifecycle Restrictions, Discovery Cleanup & Admin Username Editin
         });
 
       _setTestAuthInstance({
-        currentUser: { uid: 'admin-123', email: 'khalidalami5555@gmail.com' }
+        currentUser: { uid: 'admin-123', email: 'admin@la3ibkw.com', emailVerified: true }
       } as any);
 
       const msgId = await sendGameChatMessage('game-cancelled', {
@@ -382,31 +391,39 @@ describe('Game Lifecycle Restrictions, Discovery Cleanup & Admin Username Editin
       expect(check.available).toBe(true);
     });
 
-    it('allows admin to atomically update a user username in Firestore batch', async () => {
-      // 1. Target user exists
-      mocks.getDoc
-        // target user profile doc
-        .mockResolvedValueOnce({
-          exists: () => true,
-          data: () => ({
-            uid: 'target-player-456',
-            username: 'old_handle',
-            name: 'Old Name'
-          })
+    it('allows admin to atomically update a user username in a Firestore transaction (SEC-17)', async () => {
+      const txSet = vi.fn();
+      const txDelete = vi.fn();
+      const txUpdate = vi.fn();
+
+      // Pre-check target user profile
+      mocks.getDoc.mockResolvedValueOnce({
+        exists: () => true,
+        data: () => ({
+          uid: 'target-player-456',
+          username: 'old_handle',
+          name: 'Old Name'
         })
-        // new username reservation check
-        .mockResolvedValueOnce({
-          exists: () => false
-        });
+      });
 
-      const batchSet = vi.fn();
-      const batchDelete = vi.fn();
-      const batchCommit = vi.fn().mockResolvedValue(undefined);
-
-      mocks.writeBatch.mockReturnValue({
-        set: batchSet,
-        delete: batchDelete,
-        commit: batchCommit
+      // Single atomic transaction reads new username (absent), target user, and old username (owned by target)
+      mocks.runTransaction.mockImplementationOnce(async (_db: any, fn: any) => {
+        const tx = {
+          get: vi.fn(async (ref: any) => {
+            if (ref.path === 'usernames/new_pro_handle') return { exists: () => false, data: () => undefined };
+            if (ref.path === 'usernames/old_handle') {
+              return { exists: () => true, data: () => ({ uid: 'target-player-456', username: 'old_handle' }) };
+            }
+            if (ref.path === 'users/target-player-456') {
+              return { exists: () => true, data: () => ({ uid: 'target-player-456', username: 'old_handle' }) };
+            }
+            return { exists: () => false, data: () => undefined };
+          }),
+          set: txSet,
+          delete: txDelete,
+          update: txUpdate
+        };
+        return await fn(tx);
       });
 
       await adminModeratePlayerProfileInFirestore(
@@ -419,13 +436,13 @@ describe('Game Lifecycle Restrictions, Discovery Cleanup & Admin Username Editin
         'Moderating username and display name'
       );
 
-      // Verify old username reservation deleted
-      expect(batchDelete).toHaveBeenCalledWith(
+      // Verify old username reservation deleted after ownership verification
+      expect(txDelete).toHaveBeenCalledWith(
         expect.objectContaining({ path: 'usernames/old_handle' })
       );
 
-      // Verify new username reservation claimed
-      expect(batchSet).toHaveBeenCalledWith(
+      // Verify new username reservation claimed atomically
+      expect(txSet).toHaveBeenCalledWith(
         expect.objectContaining({ path: 'usernames/new_pro_handle' }),
         expect.objectContaining({
           username: 'new_pro_handle',
@@ -433,34 +450,39 @@ describe('Game Lifecycle Restrictions, Discovery Cleanup & Admin Username Editin
         })
       );
 
-      // Verify user document updated with new username and display name
-      expect(mocks.updateDoc).toHaveBeenCalledWith(
+      // Verify user document updated atomically inside the same transaction
+      expect(txUpdate).toHaveBeenCalledWith(
         expect.objectContaining({ path: 'users/target-player-456' }),
         expect.objectContaining({
           username: 'new_pro_handle',
           name: 'Updated Display Name'
         })
       );
-
-      expect(batchCommit).toHaveBeenCalled();
     });
 
     it('rejects username update if new username is already taken by someone else', async () => {
-      mocks.getDoc
-        .mockResolvedValueOnce({
-          exists: () => true,
-          data: () => ({
-            uid: 'target-player-456',
-            username: 'old_handle'
-          })
+      mocks.getDoc.mockResolvedValueOnce({
+        exists: () => true,
+        data: () => ({
+          uid: 'target-player-456',
+          username: 'old_handle'
         })
-        .mockResolvedValueOnce({
-          exists: () => true,
-          data: () => ({
-            uid: 'other-user-777',
-            username: 'already_taken'
-          })
-        });
+      });
+
+      mocks.runTransaction.mockImplementationOnce(async (_db: any, fn: any) => {
+        const tx = {
+          get: vi.fn(async (ref: any) => {
+            if (ref.path === 'usernames/already_taken') {
+              return { exists: () => true, data: () => ({ uid: 'other-user-777', username: 'already_taken' }) };
+            }
+            return { exists: () => true, data: () => ({ uid: 'target-player-456', username: 'old_handle' }) };
+          }),
+          set: vi.fn(),
+          delete: vi.fn(),
+          update: vi.fn()
+        };
+        return await fn(tx);
+      });
 
       await expect(
         adminModeratePlayerProfileInFirestore(
@@ -494,6 +516,7 @@ describe('Game Lifecycle Restrictions, Discovery Cleanup & Admin Username Editin
 
   describe('Existing Active Games Function Normally', () => {
     it('allows joining an active Open game with available spots', async () => {
+      _setTestAuthInstance({ currentUser: { uid: 'player-valid', email: 'saad@example.com' } } as any);
       const mockGameDoc = {
         exists: () => true,
         data: () => ({

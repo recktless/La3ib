@@ -9,6 +9,7 @@ import {
   GenderPreference, 
   getSportLabel
 } from '../types';
+import { isGameExpiredKuwait } from '../lib/gameLifecycle';
 import { 
   Users, 
   Compass, 
@@ -32,6 +33,7 @@ export const CommunityTab: React.FC = () => {
     refetchGames,
     setCreateGameModalOpen,
     setCreateGamePrefill,
+    authoritativeNowMs,
     language,
     t 
   } = useApp();
@@ -70,8 +72,13 @@ export const CommunityTab: React.FC = () => {
   });
 
   const filteredGames = sortedGames.filter(g => {
-    // Exclude completed or cancelled games from discovery
-    if (g.status === 'Completed' || g.status === 'Cancelled' || g.moderated === true) {
+    // Exclude completed, cancelled, moderated, or expired games from discovery
+    if (
+      g.status === 'Completed' ||
+      g.status === 'Cancelled' ||
+      g.moderated === true ||
+      isGameExpiredKuwait(g, authoritativeNowMs)
+    ) {
       return false;
     }
     // Sport filter

@@ -219,7 +219,7 @@ describe('Support Ticket System Simplification & Production Readiness', () => {
         {
           id: 'att_1',
           name: 'screenshot1.png',
-          url: 'data:image/png;base64,iVBORw0KGgo...',
+          url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
           size: 1024,
           type: 'image/png'
         }

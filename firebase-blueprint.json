@@ -2,36 +2,39 @@
   "entities": {
     "User": {
       "title": "User",
-      "description": "Athlete/player profile in Kuwait sports network",
+      "description": "Public athlete discovery profile (strictly omits email, phone, hidden age, moderation metadata, and admin credentials per SEC-14)",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "maxLength": 128 },
-        "email": { "type": "string", "format": "email", "maxLength": 120 },
         "name": { "type": "string", "maxLength": 100 },
         "nameAr": { "type": "string", "maxLength": 100 },
         "username": { "type": "string", "maxLength": 50 },
-        "avatar": { "type": "string", "maxLength": 500 },
-        "phone": { "type": "string", "maxLength": 20 },
+        "avatar": { "type": "string", "maxLength": 2048 },
+        "bannerUrl": { "type": "string", "maxLength": 2048 },
         "area": { "type": "string", "maxLength": 80 },
         "bio": { "type": "string", "maxLength": 300 },
         "favoriteSports": { "type": "array" },
-        "skillLevels": { "type": "object" },
+        "skills": { "type": "object" },
+        "age": { "type": "integer", "description": "Present ONLY when privacy.showAge == true and privacy.isPrivateProfile != true" },
+        "privacy": { "type": "object", "description": "Publicly needed flags (showAge, allowDirectInvites, isPrivateProfile)" },
         "reliabilityRate": { "type": "number" },
         "reliabilityTier": { "type": "string", "enum": ["Super Reliable", "Reliable", "Good", "Needs Improvement"] },
         "gamesPlayed": { "type": "number" },
         "gamesHosted": { "type": "number" },
         "badges": { "type": "array" },
-        "role": { "type": "string", "enum": ["player", "organizer", "admin"] },
-        "showAge": { "type": "boolean" },
-        "showPhone": { "type": "boolean" },
-        "allowDirectInvites": { "type": "boolean" },
         "followerCount": { "type": "number" },
         "followingCount": { "type": "number" },
         "friendCount": { "type": "number" },
+        "rating": { "type": "number" },
+        "ratingAverage": { "type": "number" },
+        "ratingCount": { "type": "integer" },
+        "ratingSum": { "type": "number" },
+        "lastRatingId": { "type": "string", "maxLength": 128 },
+        "lastSocialTargetId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }
       },
-      "required": ["uid", "name", "username", "role", "createdAt"]
+      "required": ["uid", "name", "username", "createdAt"]
     },
     "UserFollowing": {
       "title": "UserFollowing",
@@ -77,16 +80,31 @@
     },
     "PrivateAccount": {
       "title": "PrivateAccount",
-      "description": "Sensitive private account details accessible only by owner or admin",
+      "description": "Sensitive private account details accessible strictly by the account owner ONLY (SEC-14)",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "maxLength": 128 },
-        "email": { "type": "string", "format": "email", "maxLength": 120 },
-        "phone": { "type": "string", "maxLength": 20 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "age": { "type": "integer" },
+        "privacy": { "type": "object" },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }
       },
-      "required": ["uid", "email"]
+      "required": ["uid"]
+    },
+    "UserProfileDetails": {
+      "title": "UserProfileDetails",
+      "description": "Extended athlete profile details gated by privacy.isPrivateProfile in Firestore rules (owner, accepted friends, or admin when private)",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "bio": { "type": "string", "maxLength": 300 },
+        "favoriteSports": { "type": "array" },
+        "skills": { "type": "object" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["uid"]
     },
     "Game": {
       "title": "Game",
@@ -96,9 +114,11 @@
         "id": { "type": "string", "maxLength": 128 },
         "title": { "type": "string", "maxLength": 150 },
         "sport": { "type": "string", "enum": ["Football", "Padel", "Basketball", "Volleyball", "Tennis", "Badminton"] },
-        "date": { "type": "string", "maxLength": 50 },
-        "startTime": { "type": "string", "maxLength": 20 },
-        "endTime": { "type": "string", "maxLength": 20 },
+        "date": { "type": "string", "maxLength": 10, "pattern": "^20[2-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$" },
+        "startTime": { "type": "string", "maxLength": 5, "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+        "endTime": { "type": "string", "maxLength": 5, "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+        "endAt": { "type": "string", "format": "date-time", "description": "Authoritative canonical Firestore Timestamp matching (date, startTime, endTime) in Kuwait time (UTC+3)" },
+        "status": { "type": "string", "enum": ["Open", "Almost Full", "Full", "Completed", "Cancelled"] },
         "courtName": { "type": "string", "maxLength": 120 },
         "area": { "type": "string", "maxLength": 80 },
         "isIndoor": { "type": "boolean" },
@@ -122,7 +142,7 @@
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }
       },
-      "required": ["id", "title", "sport", "date", "startTime", "endTime", "courtName", "area", "maxPlayers", "organizerId", "totalCourtPriceKWD", "pricePerPlayerKWD", "status", "createdAt"]
+      "required": ["id", "title", "sport", "date", "startTime", "endTime", "endAt", "courtName", "area", "maxPlayers", "organizerId", "totalCourtPriceKWD", "pricePerPlayerKWD", "status", "createdAt"]
     },
     "GameParticipant": {
       "title": "GameParticipant",
@@ -142,6 +162,26 @@
         "joinedAt": { "type": "string" }
       },
       "required": ["id", "gameId", "userId", "userName", "paymentStatus", "joinedAt"]
+    },
+    "GameParticipantSubdoc": {
+      "title": "GameParticipantSubdoc",
+      "description": "Authoritative UID-keyed participant subcollection record under /games/{gameId}/participants/{participantUid} (SEC-04)",
+      "type": "object",
+      "properties": {
+        "gameId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "enum": ["organizer", "player"] },
+        "name": { "type": "string", "maxLength": 100 },
+        "username": { "type": "string", "maxLength": 50 },
+        "avatar": { "type": "string", "maxLength": 500 },
+        "skill": { "type": "string", "maxLength": 40 },
+        "paymentStatus": { "type": "string", "enum": ["unpaid", "pending", "paid", "refunded", "failed", "cancelled", "Paid", "Pending", "Refunded", "Failed"] },
+        "paidAmountKWD": { "type": "number", "minimum": 0 },
+        "attendanceConfirmed": { "type": "boolean" },
+        "joinedAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["gameId", "userId", "role", "joinedAt"]
     },
     "GameInvite": {
       "title": "GameInvite",
@@ -298,6 +338,9 @@
         "updatedAt": { "type": "string" },
         "paidAt": { "type": "string" },
         "refundedAt": { "type": "string" },
+        "verificationSource": { "type": "string", "enum": ["none", "free_game", "admin_manual_adjustment"] },
+        "adjustedBy": { "type": "string", "maxLength": 128 },
+        "adjustmentReason": { "type": "string", "maxLength": 500 },
         "provider": { "type": "string" },
         "providerPaymentId": { "type": "string" },
         "providerTransactionId": { "type": "string" }
@@ -427,9 +470,83 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "dailyCount", "lastPublishedAt", "lastGameId", "updatedAt"]
+    },
+    "UserModeration": {
+      "title": "UserModeration",
+      "description": "Authoritative admin-controlled moderation state (bans, suspensions, hosting restrictions) decoupled from public profile lifecycle",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "isBanned": { "type": "boolean" },
+        "isSuspended": { "type": "boolean" },
+        "banReason": { "type": "string", "maxLength": 1000 },
+        "bannedAt": { "type": "string", "format": "date-time" },
+        "banExpiresAt": { "type": "string", "format": "date-time" },
+        "banExpiresAtTs": { "type": "string", "format": "date-time" },
+        "bannedBy": { "type": "string", "maxLength": 128 },
+        "unbannedAt": { "type": "string", "format": "date-time" },
+        "unbannedBy": { "type": "string", "maxLength": 128 },
+        "canOrganize": { "type": "boolean" },
+        "hostingRestrictionReason": { "type": "string", "maxLength": 1000 },
+        "hostingRestrictedAt": { "type": "string", "format": "date-time" },
+        "hostingRestrictionExpiresAt": { "type": "string", "format": "date-time" },
+        "hostingRestrictionExpiresAtTs": { "type": "string", "format": "date-time" },
+        "hostingRestrictedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "migratedFromLegacyUserDoc": { "type": "boolean" }
+      },
+      "required": ["userId", "isBanned", "canOrganize", "updatedAt", "updatedBy"]
+    },
+    "AdminRegistry": {
+      "title": "AdminRegistry",
+      "description": "Authoritative UID-keyed administrator privilege registry (SEC-06)",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "enum": ["admin"] },
+        "active": { "type": "boolean" },
+        "email": { "type": "string", "format": "email", "maxLength": 120 },
+        "grantedAt": { "type": "string", "format": "date-time" },
+        "grantedBy": { "type": "string", "maxLength": 128 },
+        "revokedAt": { "type": "string", "format": "date-time" },
+        "revokedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["uid", "role", "active", "grantedAt", "grantedBy"]
+    },
+    "AccountLifecycle": {
+      "title": "AccountLifecycle",
+      "description": "Protected account deletion and resurrection-prevention lifecycle state machine (SEC-11/SEC-19)",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "state": { "type": "string", "enum": ["active", "deletion_pending", "deleted_by_user", "deleted_by_admin"] },
+        "deletionType": { "type": "string", "enum": ["voluntary", "admin"] },
+        "authCleanupStatus": { "type": "string", "enum": ["pending", "deleted", "disabled", "manual_required", "failed"] },
+        "initiatedBy": { "type": "string", "maxLength": 128 },
+        "initiatedAt": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": "string", "format": "date-time" },
+        "reason": { "type": "string", "maxLength": 500 },
+        "cleanupSteps": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "version": { "type": "integer" }
+      },
+      "required": ["uid", "state", "deletionType", "initiatedBy", "initiatedAt", "updatedAt"]
     }
   },
   "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRegistry" },
+      "description": "Authoritative UID-keyed administrator registry; user may get own doc, only active verified admins may list or manage"
+    },
+    "/accountLifecycle/{userId}": {
+      "schema": { "$ref": "#/entities/AccountLifecycle" },
+      "description": "Protected account deletion tombstone & lifecycle record preventing resurrected profiles"
+    },
+    "/userModeration/{userId}": {
+      "schema": { "$ref": "#/entities/UserModeration" },
+      "description": "Authoritative protected moderation state per user; owner can read own doc, only admins can list or write"
+    },
     "/usernames/{normalizedUsername}": {
       "schema": { "$ref": "#/entities/UsernameReservation" },
       "description": "Case-insensitive unique username reservation collection"
@@ -460,11 +577,19 @@
     },
     "/users/{userId}/private/{docId}": {
       "schema": { "$ref": "#/entities/PrivateAccount" },
-      "description": "Private account data including sensitive email"
+      "description": "Owner-only private account data (email, phone, canonical age, full privacy settings)"
+    },
+    "/users/{userId}/profileDetails/{docId}": {
+      "schema": { "$ref": "#/entities/UserProfileDetails" },
+      "description": "Privacy-gated extended profile details (bio, favoriteSports, skills); restricted to owner, accepted friends, or admin when isPrivateProfile == true"
     },
     "/games/{gameId}": {
       "schema": { "$ref": "#/entities/Game" },
       "description": "Community pickup matches"
+    },
+    "/games/{gameId}/participants/{participantUid}": {
+      "schema": { "$ref": "#/entities/GameParticipantSubdoc" },
+      "description": "Authoritative UID-keyed participant roster subcollection (SEC-04)"
     },
     "/games/{gameId}/invites/{inviteeUserId}": {
       "schema": { "$ref": "#/entities/GameInvite" },

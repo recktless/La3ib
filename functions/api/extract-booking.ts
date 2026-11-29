@@ -1,21 +1,64 @@
 /**
  * Cloudflare Pages Function: /api/extract-booking
  * Universal Booking Confirmation Document Extraction API with Gemini AI
- * 
- * Features:
- * - Edge-compatible Firebase Authentication ID token verification (via Web Crypto & Google JWKs)
- * - Multimodal document analysis with Gemini 3.8 Flash (SDK + REST fallback)
- * - Strict upload limits (20MB payload, 10MB file limit)
- * - Supports JPG, PNG, WebP, and PDF booking confirmations
- * - CORS headers and robust edge error handling
+ *
+ * Security (SEC-01, SEC-07, SEC-09, SEC-20, SEC-24):
+ * - Strict CORS allowlist (no wildcard `*`) + security headers + `X-Request-Id` correlation.
+ * - Cryptographic RS256 Firebase ID token verification (Web Crypto + Google JWKs, fail-closed).
+ * - Authoritative `/accountLifecycle/{uid}` & `/userModeration/{uid}` checks (blocks deleted, banned, hosting-restricted).
+ * - Server-side rate limiting (per-UID primary + per-IP secondary + atomic concurrency guard) returning 429 + Retry-After.
+ * - Bounded JSON payload (~13.8MB, coordinated with 10MB decoded file cap), strict MIME allowlist,
+ *   base64/data-URL validation, magic-byte signature verification, and anti-SSRF URL rejection BEFORE Gemini call.
+ * - Per-UID SHA-256 deduplication cache, explicit Gemini timeout, ZERO cost-multiplying retries.
+ * - Structured redacted logging (never logs API keys, tokens, raw documents, or extracted PII).
  */
 
-import { GoogleGenAI } from '@google/genai';
+import {
+  DEFAULT_FIREBASE_PROJECT_ID,
+  DEFAULT_FIRESTORE_DATABASE_ID,
+  requireActiveUser
+} from '../../src/lib/serverAuth';
+import {
+  buildCorsHeaders,
+  handleCorsPreflight,
+  readBoundedJsonBody,
+  type CorsEnvConfig
+} from '../../src/lib/serverCors';
+import {
+  executeBookingExtractionWithGemini,
+  MAX_BOOKING_JSON_BODY_BYTES,
+  resolveGeminiTimeoutMs,
+  ScopedExtractionCache,
+  validateBookingExtractionPayload,
+  type GeminiInvokeFn
+} from '../../src/lib/bookingExtractionSecurity';
+import {
+  DEFAULT_BOOKING_EXTRACTION_LIMITS,
+  extractSafeClientIp,
+  IsolateRateLimiterRegistry,
+  resolveRateLimitConfigFromEnv,
+  type CloudflareKvNamespaceLike,
+  type RateLimitRuleConfig
+} from '../../src/lib/rateLimiter';
+import {
+  createSafeHttpErrorPayload,
+  createSecureLogger,
+  getOrCreateRequestId
+} from '../../src/lib/secureLogger';
 
-interface Env {
+interface Env extends CorsEnvConfig {
   GEMINI_API_KEY?: string;
+  GEMINI_EXTRACTION_TIMEOUT_MS?: string;
   FIREBASE_PROJECT_ID?: string;
   FIREBASE_API_KEY?: string;
+  FIRESTORE_DATABASE_ID?: string;
+  FIREBASE_SERVICE_ACCOUNT_JSON?: string;
+  RATE_LIMIT_KV?: CloudflareKvNamespaceLike;
+  BOOKING_EXTRACT_UID_WINDOW_MAX?: string;
+  BOOKING_EXTRACT_UID_DAILY_MAX?: string;
+  BOOKING_EXTRACT_IP_WINDOW_MAX?: string;
+  BOOKING_EXTRACT_IP_DAILY_MAX?: string;
+  BOOKING_EXTRACT_MAX_CONCURRENT_UID?: string;
   [key: string]: any;
 }
 
@@ -35,488 +78,234 @@ export type PagesFunction<
   Data extends Record<string, unknown> = Record<string, unknown>
 > = (context: EventContext<Env, Params, Data>) => Response | Promise<Response>;
 
-// Configuration defaults
-const DEFAULT_FIREBASE_PROJECT_ID = 'influential-odyssey-hggh3';
-const DEFAULT_FIREBASE_API_KEY = 'AIzaSyAUd_jJLMDLetznk0prLaeE-_XvfG-0wOk';
-const MAX_BASE64_LENGTH = 20 * 1024 * 1024; // ~14MB binary file limit
-const VALID_MIME_TYPES = [
-  'image/jpeg',
-  'image/jpg',
-  'image/png',
-  'image/webp',
-  'application/pdf'
-];
+const logger = createSecureLogger('cf:extract-booking');
 
-const CORS_HEADERS = {
-  'Content-Type': 'application/json',
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-  'Access-Control-Max-Age': '86400'
-};
+const bookingRateLimiterRegistry = new IsolateRateLimiterRegistry();
+let testBaseBookingRules: Partial<RateLimitRuleConfig> | undefined;
+const extractionCache = new ScopedExtractionCache();
+let customGeminiInvoker: GeminiInvokeFn | undefined;
 
-function jsonResponse(data: Record<string, any>, status = 200): Response {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: CORS_HEADERS
-  });
+export function _setCfBookingGeminiInvokerForTests(invoker?: GeminiInvokeFn): void {
+  customGeminiInvoker = invoker;
 }
 
-// Helper: Decode base64url string to Uint8Array using Web standard APIs
-function base64UrlDecode(str: string): Uint8Array {
-  let base64 = str.replace(/-/g, '+').replace(/_/g, '/');
-  while (base64.length % 4) {
-    base64 += '=';
-  }
-  const binaryStr = atob(base64);
-  const len = binaryStr.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
-    bytes[i] = binaryStr.charCodeAt(i);
-  }
-  return bytes;
+export function _resetCfExtractBookingStateForTests(customRules?: Partial<typeof DEFAULT_BOOKING_EXTRACTION_LIMITS>): void {
+  extractionCache.clear();
+  customGeminiInvoker = undefined;
+  testBaseBookingRules = customRules ? { ...customRules } : undefined;
+  bookingRateLimiterRegistry.resetForTests();
 }
 
-function parseJwtHeader(token: string): { alg?: string; kid?: string; typ?: string } | null {
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 3) return null;
-    const bytes = base64UrlDecode(parts[0]);
-    const jsonStr = new TextDecoder().decode(bytes);
-    return JSON.parse(jsonStr);
-  } catch {
-    return null;
-  }
-}
-
-function parseJwtPayload(token: string): {
-  aud?: string;
-  iss?: string;
-  sub?: string;
-  exp?: number;
-  auth_time?: number;
-  email?: string;
-  [key: string]: any;
-} | null {
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 3) return null;
-    const bytes = base64UrlDecode(parts[1]);
-    const jsonStr = new TextDecoder().decode(bytes);
-    return JSON.parse(jsonStr);
-  } catch {
-    return null;
-  }
-}
-
-interface JwkKey {
-  kty: string;
-  alg: string;
-  use?: string;
-  kid: string;
-  n: string;
-  e: string;
-}
-
-interface JwkCache {
-  keys: JwkKey[];
-  expiresAt: number;
-}
-
-let cachedJwks: JwkCache | null = null;
-
-async function getGoogleJwks(): Promise<JwkKey[]> {
-  const now = Date.now();
-  if (cachedJwks && cachedJwks.expiresAt > now && cachedJwks.keys.length > 0) {
-    return cachedJwks.keys;
-  }
-
-  try {
-    const res = await fetch('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com');
-    if (!res.ok) {
-      throw new Error(`Failed to fetch Google JWKs: ${res.statusText}`);
-    }
-    const data = await res.json() as { keys?: JwkKey[] };
-    if (!data.keys || !Array.isArray(data.keys)) {
-      throw new Error('Malformed Google JWK response');
-    }
-
-    let maxAgeSeconds = 3600;
-    const cacheControl = res.headers.get('cache-control');
-    if (cacheControl) {
-      const match = cacheControl.match(/max-age=(\d+)/i);
-      if (match && match[1]) {
-        maxAgeSeconds = parseInt(match[1], 10);
-      }
-    }
-
-    cachedJwks = {
-      keys: data.keys,
-      expiresAt: now + (maxAgeSeconds * 1000)
-    };
-    return cachedJwks.keys;
-  } catch (err) {
-    console.warn('[extract-booking] Warning fetching Google JWKs:', err);
-    if (cachedJwks && cachedJwks.keys.length > 0) {
-      return cachedJwks.keys;
-    }
-    return [];
-  }
-}
-
-/**
- * Edge-compatible Firebase Auth ID token verification
- * Validates signature against Google's public keys via Web Crypto (SubtleCrypto)
- * and verifies audience, issuer, expiry, and subject.
- */
-async function verifyFirebaseToken(
-  token: string,
-  projectId: string,
-  firebaseApiKey?: string
-): Promise<{ valid: boolean; uid?: string; email?: string; error?: string }> {
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 3) {
-      return { valid: false, error: 'Malformed authentication token structure' };
-    }
-
-    const header = parseJwtHeader(token);
-    const payload = parseJwtPayload(token);
-
-    if (!header || !payload) {
-      return { valid: false, error: 'Could not decode authentication token' };
-    }
-
-    if (header.alg !== 'RS256') {
-      return { valid: false, error: `Unsupported token algorithm: ${header.alg}` };
-    }
-
-    if (!header.kid) {
-      return { valid: false, error: 'Token is missing key identifier (kid)' };
-    }
-
-    const nowSeconds = Math.floor(Date.now() / 1000);
-
-    // Expiry check (with 60-second clock skew tolerance)
-    if (typeof payload.exp !== 'number' || payload.exp < nowSeconds - 60) {
-      return { valid: false, error: 'Authentication session expired. Please sign in again.' };
-    }
-
-    // Issued-in-the-future check
-    if (typeof payload.auth_time !== 'number' || payload.auth_time > nowSeconds + 60) {
-      return { valid: false, error: 'Token issued in the future (invalid auth_time)' };
-    }
-
-    // Audience must match Firebase Project ID
-    if (payload.aud !== projectId) {
-      return { valid: false, error: `Invalid token audience (${payload.aud} != ${projectId})` };
-    }
-
-    // Issuer must match Google securetoken endpoint for this project
-    const expectedIssuer = `https://securetoken.google.com/${projectId}`;
-    if (payload.iss !== expectedIssuer) {
-      return { valid: false, error: `Invalid token issuer (${payload.iss} != ${expectedIssuer})` };
-    }
-
-    // Subject must be valid non-empty UID string
-    if (!payload.sub || typeof payload.sub !== 'string') {
-      return { valid: false, error: 'Invalid user identifier in authentication token' };
-    }
-
-    // Cryptographic RS256 signature verification with Web Crypto
-    const jwks = await getGoogleJwks();
-    const matchingKey = jwks.find(k => k.kid === header.kid);
-
-    if (matchingKey) {
-      const cryptoKey = await crypto.subtle.importKey(
-        'jwk',
-        {
-          kty: matchingKey.kty,
-          alg: matchingKey.alg,
-          n: matchingKey.n,
-          e: matchingKey.e,
-          ext: true
-        },
-        {
-          name: 'RSASSA-PKCS1-v1_5',
-          hash: { name: 'SHA-256' }
-        },
-        false,
-        ['verify']
-      );
-
-      const signedData = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
-      const signatureBytes = base64UrlDecode(parts[2]);
-
-      const isValid = await crypto.subtle.verify(
-        'RSASSA-PKCS1-v1_5',
-        cryptoKey,
-        signatureBytes as unknown as BufferSource,
-        signedData as unknown as BufferSource
-      );
-
-      if (isValid) {
-        return { valid: true, uid: payload.sub, email: payload.email };
-      }
-    }
-
-    // Fallback: Verify via Google Identity Toolkit REST API
-    if (firebaseApiKey) {
-      try {
-        const verifyRes = await fetch(
-          `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${firebaseApiKey}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ idToken: token })
-          }
-        );
-        if (verifyRes.ok) {
-          const verifyData = await verifyRes.json() as { users?: Array<{ localId: string; email?: string }> };
-          if (verifyData.users && verifyData.users.length > 0) {
-            return { valid: true, uid: verifyData.users[0].localId, email: verifyData.users[0].email };
-          }
-        }
-      } catch (fbErr) {
-        console.warn('[extract-booking] Fallback token check error:', fbErr);
-      }
-    }
-
-    return { valid: false, error: 'Token cryptographic signature verification failed' };
-  } catch (err: any) {
-    return { valid: false, error: err?.message || 'Token verification error' };
-  }
-}
-
-const SYSTEM_PROMPT = `You are a sports venue booking verification and extraction engine for Kuwait.
-Your task is to analyze this court/venue booking confirmation document (which may be in English or Arabic, e.g., from Li3ib, Padel In, Kuwait Youth Centers, or any booking app/email/receipt).
-
-Extract the following details as accurately as possible. DO NOT hallucinate. If a detail is missing or uncertain, return null.
-
-Fields to extract:
-- "venueName": (string or null) The name of the sports facility or club (e.g. "Padel In", "Mishref Youth Center Stadium", "Salmiya SC")
-- "courtName": (string or null) The specific court, pitch, or hall name/number (e.g. "Court 2", "Indoor Hall A", "Pitch 1")
-- "date": (string or null) The booking date normalized to "YYYY-MM-DD" in Kuwait local time.
-- "startTime": (string or null) Start time normalized to 24-hour "HH:MM" format (e.g. "20:00", "18:30")
-- "endTime": (string or null) End time normalized to 24-hour "HH:MM" format (e.g. "21:30", "20:00")
-- "area": (string or null) The area or district in Kuwait if mentioned (e.g. "Shuwaikh", "Mishref", "Salmiya", "Hawalli", "Kuwait City", "Jabriya")
-- "address": (string or null) Street address or location notes if mentioned
-- "sport": (string or null) Exactly one of: "Football" | "Padel" | "Basketball" | "Volleyball" | "Tennis" | "Badminton" | "Other" (or null if not explicitly mentioned)
-- "totalPriceKWD": (number or null) The total booking fee in Kuwaiti Dinars if mentioned
-- "notes": (string or null) Any pertinent booking details, booking reference code, or court number
-
-Return strictly a JSON object conforming to this schema, with no markdown code blocks or surrounding text.`;
-
-function parseExtractionJson(rawText: string): any {
-  try {
-    return JSON.parse(rawText);
-  } catch {
-    const cleaned = rawText
-      .replace(/```json/gi, '')
-      .replace(/```/g, '')
-      .trim();
-    return JSON.parse(cleaned);
-  }
-}
-
-async function extractWithGemini(
-  fileBase64: string,
-  mimeType: string,
-  apiKey: string
-): Promise<any> {
-  // Strategy A: GoogleGenAI SDK
-  try {
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build'
-        }
-      }
-    });
-
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.8-flash',
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            { text: SYSTEM_PROMPT },
-            {
-              inlineData: {
-                data: fileBase64,
-                mimeType: mimeType
-              }
-            }
-          ]
-        }
-      ],
-      config: {
-        responseMimeType: 'application/json'
-      }
-    });
-
-    const rawText = response.text || '{}';
-    return parseExtractionJson(rawText);
-  } catch (sdkErr: any) {
-    console.warn('[extract-booking] GoogleGenAI SDK call failed, attempting direct Gemini REST API fallback:', sdkErr?.message);
-
-    // Strategy B: Direct Google Generative Language REST API (native fetch on Cloudflare Pages)
-    const restUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${apiKey}`;
-    const restRes = await fetch(restUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'User-Agent': 'aistudio-build'
-      },
-      body: JSON.stringify({
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              { text: SYSTEM_PROMPT },
-              {
-                inlineData: {
-                  mimeType: mimeType,
-                  data: fileBase64
-                }
-              }
-            ]
-          }
-        ],
-        generationConfig: {
-          responseMimeType: 'application/json'
-        }
-      })
-    });
-
-    if (!restRes.ok) {
-      const errBody = await restRes.text().catch(() => '');
-      throw new Error(`Gemini API returned status ${restRes.status}: ${errBody || restRes.statusText}`);
-    }
-
-    const restJson = await restRes.json() as any;
-    const rawText = restJson.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-    return parseExtractionJson(rawText);
-  }
-}
-
-// OPTIONS handler for CORS preflight
-export const onRequestOptions: PagesFunction<Env> = async () => {
-  return new Response(null, {
-    status: 204,
-    headers: CORS_HEADERS
+export const onRequestOptions: PagesFunction<Env> = async (context) => {
+  return handleCorsPreflight(context.request, {
+    env: context.env,
+    allowedMethods: ['POST', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Accept'],
+    allowCredentials: false
   });
 };
 
-// POST handler for booking confirmation extraction
 export const onRequestPost: PagesFunction<Env> = async (context) => {
   const { request, env } = context;
+  const requestId = getOrCreateRequestId(request.headers.get('X-Request-Id'));
+  const { headers } = buildCorsHeaders(request, {
+    env,
+    allowedMethods: ['POST', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Accept'],
+    allowCredentials: false
+  });
+  headers.set('X-Request-Id', requestId);
+
+  const jsonResponse = (data: Record<string, any>, status = 200): Response =>
+    new Response(JSON.stringify(data), { status, headers });
+
+  let releaseRateLimit: (() => void) | null = null;
 
   try {
-    // 1. Authorization check
-    const authHeader = request.headers.get('Authorization') || request.headers.get('authorization');
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return jsonResponse({
-        success: false,
-        error: 'Authentication required. Missing or invalid Authorization header.'
-      }, 401);
-    }
-
-    const token = authHeader.slice(7).trim();
-    if (!token) {
-      return jsonResponse({
-        success: false,
-        error: 'Authentication required. Bearer token is empty.'
-      }, 401);
-    }
-
-    // 2. Token verification
     const projectId = env.FIREBASE_PROJECT_ID || DEFAULT_FIREBASE_PROJECT_ID;
-    const firebaseApiKey = env.FIREBASE_API_KEY || DEFAULT_FIREBASE_API_KEY;
-    const authCheck = await verifyFirebaseToken(token, projectId, firebaseApiKey);
+    const databaseId = (env.FIRESTORE_DATABASE_ID || DEFAULT_FIRESTORE_DATABASE_ID).trim();
+    const authHeader = request.headers.get('Authorization') || request.headers.get('authorization');
 
-    if (!authCheck.valid) {
-      return jsonResponse({
-        success: false,
-        error: authCheck.error || 'Invalid or expired authentication token. Please sign in again.'
-      }, 401);
+    // 1. Authoritative Authentication + Lifecycle + SEC-01 Moderation Check
+    const authResult = await requireActiveUser(authHeader, {
+      projectId,
+      databaseId,
+      firebaseApiKey: env.FIREBASE_API_KEY,
+      checkLiveAccountStatus: Boolean(env.FIREBASE_API_KEY),
+      requireHostingPrivilege: true
+    });
+
+    if (!authResult.ok) {
+      logger.warn('auth_rejected', { code: authResult.code, statusCode: authResult.statusCode }, requestId);
+      return jsonResponse(
+        {
+          success: false,
+          code: authResult.code,
+          error: authResult.error,
+          requestId
+        },
+        authResult.statusCode
+      );
     }
 
-    // 3. Request payload validation
-    const contentLength = request.headers.get('content-length');
-    if (contentLength && parseInt(contentLength, 10) > 25 * 1024 * 1024) {
-      return jsonResponse({
-        success: false,
-        error: 'Upload payload exceeds maximum allowed size (20MB).'
-      }, 413);
+    const uid = authResult.user.uid;
+    const clientIp = extractSafeClientIp({
+      cfConnectingIp: request.headers.get('CF-Connecting-IP'),
+      xForwardedFor: request.headers.get('X-Forwarded-For'),
+      trustProxy: false
+    });
+
+    // 2. Bounded JSON Payload Parsing (enforced BEFORE base64 decoding & BEFORE Gemini)
+    const parsedBody = await readBoundedJsonBody<Record<string, unknown>>(request, MAX_BOOKING_JSON_BODY_BYTES);
+    if (!parsedBody.ok) {
+      logger.warn('payload_envelope_rejected', { uid, status: parsedBody.status }, requestId);
+      return jsonResponse(
+        createSafeHttpErrorPayload({
+          code: parsedBody.status === 413 ? 'PAYLOAD_TOO_LARGE' : 'INVALID_PAYLOAD',
+          message:
+            parsedBody.status === 413
+              ? 'Document exceeds the 10MB limit. Please upload a smaller file.'
+              : parsedBody.error,
+          requestId
+        }),
+        parsedBody.status
+      );
     }
 
-    let body: any;
-    try {
-      body = await request.json();
-    } catch {
-      return jsonResponse({
-        success: false,
-        error: 'Malformed JSON payload.'
-      }, 400);
+    // 3. Strict MIME, Base64, Magic-Byte & Anti-SSRF Validation (BEFORE rate-limit budget burn or Gemini)
+    const validation = validateBookingExtractionPayload(parsedBody.data);
+    if (!validation.ok) {
+      logger.warn('payload_validation_rejected', { uid, code: validation.code, statusCode: validation.statusCode }, requestId);
+      return jsonResponse(
+        createSafeHttpErrorPayload({
+          code: validation.code,
+          message: validation.error,
+          requestId
+        }),
+        validation.statusCode
+      );
     }
 
-    const { fileBase64, mimeType, fileName } = body || {};
+    // 4. Server-Side Rate Limiting & Atomic Concurrency Guard (per-UID primary + per-IP secondary)
+    // Cached at isolate scope keyed by resolved config + store identity so counters, local shadows,
+    // and in-flight concurrency guards ALWAYS persist across requests (memory, KV, or Firestore).
+    const baseRules: RateLimitRuleConfig = testBaseBookingRules
+      ? { ...DEFAULT_BOOKING_EXTRACTION_LIMITS, ...testBaseBookingRules }
+      : DEFAULT_BOOKING_EXTRACTION_LIMITS;
+    const resolvedRules = resolveRateLimitConfigFromEnv(baseRules, env, 'BOOKING_EXTRACT');
+    const limiter = bookingRateLimiterRegistry.getOrCreate({
+      namespace: 'cf_extract_booking',
+      rules: resolvedRules,
+      env
+    });
 
-    if (!fileBase64 || typeof fileBase64 !== 'string') {
-      return jsonResponse({
-        success: false,
-        error: 'Missing fileBase64 string in request payload.'
-      }, 400);
+    const rateDecision = await limiter.acquire({ uid, clientIp });
+    if (!rateDecision.allowed) {
+      headers.set('Retry-After', String(rateDecision.retryAfterSeconds));
+      logger.warn(
+        'rate_limit_exceeded',
+        { uid, scope: rateDecision.scope, code: rateDecision.code, retryAfterSeconds: rateDecision.retryAfterSeconds },
+        requestId
+      );
+      return jsonResponse(
+        createSafeHttpErrorPayload({
+          code: rateDecision.code,
+          message: rateDecision.error,
+          errorAr: rateDecision.errorAr,
+          retryAfterSeconds: rateDecision.retryAfterSeconds,
+          requestId
+        }),
+        429
+      );
     }
+    releaseRateLimit = rateDecision.release;
+    headers.set('X-RateLimit-Remaining', String(rateDecision.remainingUidWindow));
 
-    if (fileBase64.length > MAX_BASE64_LENGTH) {
-      return jsonResponse({
-        success: false,
-        error: 'Document exceeds the 10MB limit. Please upload a smaller file.'
-      }, 413);
-    }
-
-    if (!mimeType || typeof mimeType !== 'string') {
-      return jsonResponse({
-        success: false,
-        error: 'Missing mimeType in request payload.'
-      }, 400);
-    }
-
-    const normalizedMime = mimeType.toLowerCase().trim();
-    if (!VALID_MIME_TYPES.includes(normalizedMime)) {
-      return jsonResponse({
-        success: false,
-        error: 'Unsupported document format. Please provide a JPG, PNG, WebP, or PDF.'
-      }, 400);
-    }
-
-    // 4. Gemini API Key check
+    // 5. Gemini API Key Check (server-side only, never exposed to client)
     const apiKey = env.GEMINI_API_KEY || (typeof process !== 'undefined' ? process.env?.GEMINI_API_KEY : undefined);
-    if (!apiKey) {
-      return jsonResponse({
-        success: false,
-        error: 'Gemini API key is not configured on the server environment. Please set the GEMINI_API_KEY secret in Cloudflare Pages.'
-      }, 503);
+    if (!apiKey || !apiKey.trim()) {
+      logger.error('gemini_api_key_missing', { uid }, requestId);
+      return jsonResponse(
+        createSafeHttpErrorPayload({
+          code: 'EXTRACTION_SERVICE_UNCONFIGURED',
+          message: 'Automatic booking extraction is currently unavailable. Please enter details manually.',
+          errorAr: 'خدمة التحليل التلقائي غير متاحة حالياً. يرجى إدخال التفاصيل يدوياً.',
+          requestId
+        }),
+        503
+      );
     }
 
-    // 5. Run extraction
-    const parsedData = await extractWithGemini(fileBase64, normalizedMime, apiKey);
+    // 6. Execute Gemini Extraction (per-UID SHA-256 cache + explicit timeout + zero blind retries)
+    const timeoutMs = resolveGeminiTimeoutMs(env.GEMINI_EXTRACTION_TIMEOUT_MS);
+    const extractionResult = await executeBookingExtractionWithGemini({
+      uid,
+      payload: validation.payload,
+      apiKey: apiKey.trim(),
+      timeoutMs,
+      cache: extractionCache,
+      invokeGemini: customGeminiInvoker
+    });
 
-    return jsonResponse({
-      success: true,
-      fileName: fileName || 'booking_document',
-      extraction: parsedData,
-      data: parsedData
-    }, 200);
+    if (!extractionResult.ok) {
+      logger.warn(
+        'extraction_failed',
+        {
+          uid,
+          code: extractionResult.code,
+          statusCode: extractionResult.statusCode,
+          mimeType: validation.payload.mimeType,
+          decodedBytes: validation.payload.decodedBytes,
+          durationMs: extractionResult.durationMs
+        },
+        requestId
+      );
+      return jsonResponse(
+        createSafeHttpErrorPayload({
+          code: extractionResult.code,
+          message: extractionResult.error,
+          errorAr: extractionResult.errorAr,
+          requestId
+        }),
+        extractionResult.statusCode
+      );
+    }
 
-  } catch (err: any) {
-    console.error('[extract-booking] Extraction execution error:', err);
-    return jsonResponse({
-      success: false,
-      error: err?.message || 'Failed to analyze booking document with Gemini AI.'
-    }, 500);
+    logger.info(
+      'extraction_succeeded',
+      {
+        uid,
+        mimeType: validation.payload.mimeType,
+        decodedBytes: validation.payload.decodedBytes,
+        cached: extractionResult.cached,
+        durationMs: extractionResult.durationMs
+      },
+      requestId
+    );
+
+    return jsonResponse(
+      {
+        success: true,
+        cached: extractionResult.cached,
+        fileName: validation.payload.fileName,
+        extraction: extractionResult.extraction,
+        data: extractionResult.extraction,
+        requestId
+      },
+      200
+    );
+  } catch (err) {
+    logger.error('extraction_unhandled_error', { error: err }, requestId);
+    return jsonResponse(
+      createSafeHttpErrorPayload({
+        code: 'EXTRACTION_INTERNAL_ERROR',
+        message: 'Failed to analyze booking document. You can still enter your booking details manually.',
+        errorAr: 'تعذر تحليل مستند الحجز. لا يزال بإمكانك إدخال التفاصيل يدوياً.',
+        requestId
+      }),
+      500
+    );
+  } finally {
+    releaseRateLimit?.();
   }
 };

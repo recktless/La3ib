@@ -1,10 +1,35 @@
 /**
  * Cloudflare Pages Function: /api/admin/[[path]]
- * Edge-compatible catch-all for administrative action endpoints
+ * Authoritative edge handler for administrative action endpoints (SEC-06, SEC-07, SEC-11).
+ *
+ * Security:
+ * - Strictly requires a verified Firebase Auth Bearer ID token + active `/admins/{uid}` registry record.
+ * - NEVER accepts Coming Soon bypass cookies, bypass tokens, or hardcoded emails.
+ * - Enforces strict CORS allowlist and bounded JSON payload size (64KB).
  */
 
-interface Env {
-  ADMIN_BYPASS_SECRET?: string;
+import { executeAdminAction } from '../../../src/lib/adminOperations';
+import {
+  DEFAULT_FIREBASE_PROJECT_ID,
+  DEFAULT_FIRESTORE_DATABASE_ID
+} from '../../../src/lib/serverAuth';
+import {
+  buildCorsHeaders,
+  handleCorsPreflight,
+  readBoundedJsonBody,
+  type CorsEnvConfig
+} from '../../../src/lib/serverCors';
+import {
+  createSafeHttpErrorPayload,
+  createSecureLogger,
+  getOrCreateRequestId
+} from '../../../src/lib/secureLogger';
+
+interface Env extends CorsEnvConfig {
+  FIREBASE_PROJECT_ID?: string;
+  FIRESTORE_DATABASE_ID?: string;
+  FIREBASE_API_KEY?: string;
+  FIREBASE_SERVICE_ACCOUNT_JSON?: string;
   [key: string]: any;
 }
 
@@ -24,128 +49,99 @@ export type PagesFunction<
   Data extends Record<string, unknown> = Record<string, unknown>
 > = (context: EventContext<Env, Params, Data>) => Response | Promise<Response>;
 
-const DEFAULT_SECRET = 'la3ib_admin_bypass_secret_4709_kw_secure';
-const AUTHORIZED_ADMIN_EMAIL = 'khalidalami5555@gmail.com';
-
-function getCorsHeaders(request: Request): Headers {
-  const headers = new Headers();
-  headers.set('Content-Type', 'application/json; charset=utf-8');
-  const origin = request.headers.get('Origin');
-  if (origin) {
-    headers.set('Access-Control-Allow-Origin', origin);
-    headers.set('Access-Control-Allow-Credentials', 'true');
-  } else {
-    headers.set('Access-Control-Allow-Origin', '*');
-  }
-  headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept, X-Requested-With');
-  headers.set('Access-Control-Max-Age', '86400');
-  return headers;
-}
-
-function base64UrlEncode(bytes: Uint8Array): string {
-  let binary = '';
-  const len = bytes.byteLength;
-  for (let i = 0; i < len; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-function base64UrlDecode(str: string): Uint8Array {
-  let base64 = str.replace(/-/g, '+').replace(/_/g, '/');
-  while (base64.length % 4) base64 += '=';
-  const binaryStr = atob(base64);
-  const bytes = new Uint8Array(binaryStr.length);
-  for (let i = 0; i < binaryStr.length; i++) {
-    bytes[i] = binaryStr.charCodeAt(i);
-  }
-  return bytes;
-}
-
-async function verifyToken(secret: string, token: string): Promise<boolean> {
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 2) return false;
-    const [data, signature] = parts;
-    const enc = new TextEncoder();
-    const key = await crypto.subtle.importKey(
-      'raw',
-      enc.encode(secret),
-      { name: 'HMAC', hash: 'SHA-256' },
-      false,
-      ['sign', 'verify']
-    );
-    const sigBytes = base64UrlDecode(signature);
-    const dataBytes = enc.encode(data);
-    const isValid = await crypto.subtle.verify('HMAC', key, sigBytes as unknown as BufferSource, dataBytes as unknown as BufferSource);
-    if (!isValid) return false;
-
-    const payload = JSON.parse(new TextDecoder().decode(base64UrlDecode(data)));
-    return typeof payload.exp === 'number' && Date.now() <= payload.exp && payload.email?.toLowerCase().trim() === AUTHORIZED_ADMIN_EMAIL.toLowerCase();
-  } catch {
-    return false;
-  }
-}
+const MAX_ADMIN_PAYLOAD_BYTES = 64 * 1024; // 64KB strict cap for admin JSON actions
+const logger = createSecureLogger('cf:admin-router');
 
 export const onRequestOptions: PagesFunction<Env> = async (context) => {
-  return new Response(null, { status: 204, headers: getCorsHeaders(context.request) });
+  return handleCorsPreflight(context.request, {
+    env: context.env,
+    allowedMethods: ['POST', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Accept'],
+    allowCredentials: false
+  });
 };
 
 export const onRequestPost: PagesFunction<Env> = async (context) => {
   const { request, env, params } = context;
-  const secret = env.ADMIN_BYPASS_SECRET || DEFAULT_SECRET;
-  const headers = getCorsHeaders(request);
-  const actionPath = Array.isArray(params.path) ? params.path.join('/') : (params.path || '');
+  const requestId = getOrCreateRequestId(request.headers.get('X-Request-Id'));
+  const { headers } = buildCorsHeaders(request, {
+    env,
+    allowedMethods: ['POST', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Accept'],
+    allowCredentials: false
+  });
+  headers.set('X-Request-Id', requestId);
 
-  // Handle logout action
-  if (actionPath === 'logout') {
-    headers.append(
-      'Set-Cookie',
-      'la3ib_admin_session=; Path=/; Secure; SameSite=Lax; Max-Age=0; HttpOnly; Expires=Thu, 01 Jan 1970 00:00:00 GMT'
-    );
+  const actionPath = Array.isArray(params.path) ? params.path.join('/') : (params.path || '');
+  const databaseId = (env.FIRESTORE_DATABASE_ID || DEFAULT_FIRESTORE_DATABASE_ID).trim();
+
+  if (!databaseId || databaseId === '(default)') {
+    logger.error('invalid_firestore_database_config', { actionPath }, requestId);
     return new Response(
-      JSON.stringify({ success: true, message: 'Logged out successfully.' }),
-      { status: 200, headers }
+      JSON.stringify(
+        createSafeHttpErrorPayload({
+          code: 'SERVER_CONFIG_ERROR',
+          message: 'Administrator service database configuration is invalid.',
+          requestId
+        })
+      ),
+      { status: 503, headers }
+    );
+  }
+
+  const parsed = await readBoundedJsonBody<Record<string, any>>(request, MAX_ADMIN_PAYLOAD_BYTES);
+  if (!parsed.ok) {
+    return new Response(
+      JSON.stringify({ success: false, error: parsed.error, requestId }),
+      { status: parsed.status, headers }
     );
   }
 
   const authHeader = request.headers.get('Authorization') || request.headers.get('authorization');
-  let token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
 
-  if (!token) {
-    const cookieHeader = request.headers.get('cookie') || '';
-    const match = cookieHeader.match(/la3ib_admin_session=([^;]+)/);
-    if (match) token = match[1].trim();
-  }
-
-  if (!token) {
-    return new Response(
-      JSON.stringify({ success: false, error: 'Authentication required. Missing Bearer token or session.' }),
-      { status: 401, headers }
-    );
-  }
-
-  const isAuthorized = await verifyToken(secret, token);
-  if (!isAuthorized) {
-    return new Response(
-      JSON.stringify({ success: false, error: 'Unauthorized: Invalid or expired administrator session.' }),
-      { status: 403, headers }
-    );
-  }
-
-  let body: any = {};
   try {
-    body = await request.json();
-  } catch {}
-
-  return new Response(
-    JSON.stringify({
-      success: true,
+    const result = await executeAdminAction({
       action: actionPath,
-      message: `Administrator action /api/admin/${actionPath} executed successfully.`,
-      ...body
-    }),
-    { status: 200, headers }
+      authHeader,
+      body: parsed.data,
+      projectId: env.FIREBASE_PROJECT_ID || DEFAULT_FIREBASE_PROJECT_ID,
+      databaseId,
+      firebaseApiKey: env.FIREBASE_API_KEY,
+      serviceAccountJson: env.FIREBASE_SERVICE_ACCOUNT_JSON,
+      checkLiveAccountStatus: Boolean(env.FIREBASE_API_KEY)
+    });
+
+    return new Response(JSON.stringify({ ...result.body, requestId }), {
+      status: result.status,
+      headers
+    });
+  } catch (err) {
+    logger.error('admin_action_unhandled_error', { actionPath, error: err }, requestId);
+    return new Response(
+      JSON.stringify(
+        createSafeHttpErrorPayload({
+          code: 'ADMIN_ACTION_ERROR',
+          message: 'Administrator action could not be completed.',
+          requestId
+        })
+      ),
+      { status: 500, headers }
+    );
+  }
+};
+
+export const onRequest: PagesFunction<Env> = async (context) => {
+  const method = context.request.method.toUpperCase();
+  if (method === 'OPTIONS') return onRequestOptions(context);
+  if (method === 'POST') return onRequestPost(context);
+
+  const { headers } = buildCorsHeaders(context.request, {
+    env: context.env,
+    allowedMethods: ['POST', 'OPTIONS'],
+    allowCredentials: false
+  });
+  return new Response(
+    JSON.stringify({ success: false, error: `Method ${method} not allowed.` }),
+    { status: 405, headers }
   );
 };

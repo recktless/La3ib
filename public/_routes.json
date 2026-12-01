@@ -5,10 +5,7 @@
   ],
   "exclude": [
     "/assets/*",
-    "/favicon*.*",
-    "/*.png",
-    "/*.ico",
-    "/*.jpg",
-    "/*.svg"
+    "/favicon*",
+    "/apple-touch-icon.png"
   ]
 }

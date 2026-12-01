@@ -1311,6 +1311,141 @@ describe('Option A — Server-Brokered Cloudflare D1 Storage & Full Deny-All Sto
       expect(up3Limited.status).toBe(429);
       expect(kv.backingMap.size).toBeGreaterThan(0);
     });
+
+    it('routes ALL /api/* paths including .jpg and .png public image URLs to Cloudflare Pages Functions in public/_routes.json', async () => {
+      const routesRaw = fs.readFileSync(path.resolve(process.cwd(), 'public/_routes.json'), 'utf8');
+      const routes = JSON.parse(routesRaw) as {
+        version: number;
+        include: string[];
+        exclude: string[];
+      };
+
+      expect(routes.version).toBe(1);
+      expect(Array.isArray(routes.include)).toBe(true);
+      expect(Array.isArray(routes.exclude)).toBe(true);
+      expect(routes.include.length).toBeGreaterThan(0);
+      expect(routes.include.length + routes.exclude.length).toBeLessThanOrEqual(100);
+      for (const rule of [...routes.include, ...routes.exclude]) {
+        expect(rule.length).toBeLessThanOrEqual(100);
+        expect(rule.startsWith('/')).toBe(true);
+      }
+
+      // Cloudflare Pages `_routes.json` semantics:
+      // `*` matches zero or more characters INCLUDING `/`, and `exclude` always overrides `include`.
+      const ruleToRegExp = (rule: string): RegExp => {
+        const escaped = rule.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+        return new RegExp(`^${escaped}$`);
+      };
+      const invokesPagesFunction = (pathname: string): boolean => {
+        const isIncluded = routes.include.some((r) => ruleToRegExp(r).test(pathname));
+        const isExcluded = routes.exclude.some((r) => ruleToRegExp(r).test(pathname));
+        return isIncluded && !isExcluded;
+      };
+
+      // Every API route — especially .jpg, .jpeg, .png, .webp, .pdf under /api/storage/public/* — MUST hit Functions
+      const apiPathsThatMustHitFunctions = [
+        '/api/storage/public/users/testuser/nonexistent.jpg',
+        '/api/storage/public/users/alice-uid/avatar_1700000000000_abcdef123456.jpg',
+        '/api/storage/public/users/alice-uid/banner_1700000000000_abcdef123456.png',
+        '/api/storage/public/users/alice-uid/avatar_1700000000000_abcdef123456.webp',
+        '/api/storage/public/venues/venue-1/photo_1700000000000_abcdef123456.jpg',
+        '/api/storage/public/venues/venue-1/photo_1700000000000_abcdef123456.png',
+        '/api/storage/public/bookings/testuser/test.pdf',
+        '/api/storage/public/supportAttachments/testuser/proof.png',
+        '/api/storage/upload',
+        '/api/storage/download',
+        '/api/storage/delete',
+        '/api/extract-booking',
+        '/api/support/notify',
+        '/api/admin/verify-coming-soon-bypass',
+        '/api/time'
+      ];
+
+      for (const apiPath of apiPathsThatMustHitFunctions) {
+        expect(invokesPagesFunction(apiPath), `Expected ${apiPath} to reach Pages Functions`).toBe(true);
+      }
+
+      // Static assets & SPA routes MUST bypass Pages Functions
+      const staticPathsThatMustBypassFunctions = [
+        '/',
+        '/assets/index-abc123.js',
+        '/assets/logo.png',
+        '/favicon.ico',
+        '/favicon-32x32.png',
+        '/apple-touch-icon.png'
+      ];
+
+      for (const staticPath of staticPathsThatMustBypassFunctions) {
+        expect(invokesPagesFunction(staticPath), `Expected ${staticPath} to bypass Pages Functions`).toBe(false);
+      }
+
+      // Verify the Cloudflare Function itself handles missing .jpg with JSON 404 OBJECT_NOT_FOUND
+      // and serves stored .png venue images with 200 image/png
+      const env = {
+        FIREBASE_PROJECT_ID: DEFAULT_FIREBASE_PROJECT_ID,
+        FIRESTORE_DATABASE_ID: DEFAULT_FIRESTORE_DATABASE_ID,
+        STORAGE_D1: fakeD1
+      };
+
+      const missingJpgRes = await cfStorageGet({
+        request: new Request('https://la3ibkw.com/api/storage/public/users/testuser/nonexistent.jpg', {
+          method: 'GET',
+          headers: { 'CF-Connecting-IP': '198.51.100.25' }
+        }),
+        env,
+        params: { path: ['public', 'users', 'testuser', 'nonexistent.jpg'] },
+        functionPath: '/api/storage/[[path]]',
+        waitUntil: () => {},
+        next: async () => new Response('Not found', { status: 404 }),
+        data: {}
+      } as any);
+      expect(missingJpgRes.status).toBe(404);
+      const missingJson = (await missingJpgRes.json()) as { success: boolean; code: string };
+      expect(missingJson.success).toBe(false);
+      expect(missingJson.code).toBe('OBJECT_NOT_FOUND');
+
+      // Upload a PNG venue image and confirm GET /api/storage/public/venues/.../*.png returns 200 image/png
+      const upVenuePng = await cfStoragePost({
+        request: new Request('https://la3ibkw.com/api/storage/upload', {
+          method: 'POST',
+          headers: {
+            Origin: 'https://la3ibkw.com',
+            Authorization: `Bearer ${verifiedAdminToken}`,
+            'Content-Type': 'image/png',
+            'X-Storage-Category': 'venue',
+            'X-Storage-Target-Id': 'venue-png-1',
+            'X-Storage-File-Name': 'court.png',
+            'CF-Connecting-IP': '198.51.100.25'
+          },
+          body: VALID_PNG_BYTES
+        }),
+        env,
+        params: { path: ['upload'] },
+        functionPath: '/api/storage/[[path]]',
+        waitUntil: () => {},
+        next: async () => new Response('Not found', { status: 404 }),
+        data: {}
+      } as any);
+      expect(upVenuePng.status).toBe(200);
+      const venuePngJson = (await upVenuePng.json()) as { storagePath: string; downloadUrl: string };
+      expect(venuePngJson.downloadUrl.endsWith('.png')).toBe(true);
+      expect(invokesPagesFunction(venuePngJson.downloadUrl)).toBe(true);
+
+      const getVenuePng = await cfStorageGet({
+        request: new Request(`https://la3ibkw.com${venuePngJson.downloadUrl}`, {
+          method: 'GET',
+          headers: { 'CF-Connecting-IP': '198.51.100.25' }
+        }),
+        env,
+        params: { path: ['public', ...venuePngJson.storagePath.split('/')] },
+        functionPath: '/api/storage/[[path]]',
+        waitUntil: () => {},
+        next: async () => new Response('Not found', { status: 404 }),
+        data: {}
+      } as any);
+      expect(getVenuePng.status).toBe(200);
+      expect(getVenuePng.headers.get('Content-Type')).toBe('image/png');
+    });
   });
 
   // =========================================================================

@@ -508,9 +508,9 @@ describe('Task 7A — Four High-Severity (P0) Security Fixes', () => {
       // 2. isValidTargetSocialCounterUpdate blocks deleted accounts on follow/friend/block while preserving voluntary deletion cleanup
       const targetSocialFn = firestoreRules.match(/function isValidTargetSocialCounterUpdate\(userId\) \{[\s\S]*?\n    \}/);
       expect(targetSocialFn).toBeTruthy();
-      expect(targetSocialFn![0]).toContain('!isAuthAccountDeleted() && keys.hasOnly([\'followerCount\', \'updatedAt\']) && followerAdded');
-      expect(targetSocialFn![0]).toContain('!isAuthAccountDeleted() && keys.hasOnly([\'friendCount\', \'updatedAt\']) && friendAdded');
-      expect(targetSocialFn![0]).toContain('!isAuthAccountDeleted()\n            && isBlockingTarget');
+      expect(targetSocialFn![0]).toContain("keys.hasOnly(['followerCount', 'updatedAt']) && newFollowers == oldFollowers + 1 && !isAuthAccountDeleted() && isFollowerAddedEdge(userId, caller)");
+      expect(targetSocialFn![0]).toContain("keys.hasOnly(['friendCount', 'updatedAt']) && newFriends == oldFriends + 1 && !isAuthAccountDeleted() && isFriendAddedEdge(userId, caller, caller, userId)");
+      expect(targetSocialFn![0]).toContain('!isAuthAccountDeleted()\n            && isBlockingTargetEdge(caller, userId)');
       expect(targetSocialFn![0]).toContain('(!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(caller))');
 
       // 3. /games/{gameId} allow update enforces isActiveUser() on Branch 1 (organizer edit/cancel) as well as Branches 2-4

@@ -18,7 +18,7 @@ import {
   assertSucceeds,
   type RulesTestEnvironment
 } from '@firebase/rules-unit-testing';
-import { doc, getDoc, setDoc, updateDoc, deleteDoc, Timestamp } from 'firebase/firestore';
+import { doc, getDoc, setDoc, updateDoc, deleteDoc, writeBatch, serverTimestamp, Timestamp } from 'firebase/firestore';
 import { computeCanonicalGameEndAtDate } from '../../src/lib/gameLifecycle';
 
 const PROJECT_ID = 'influential-odyssey-hggh3';
@@ -92,6 +92,7 @@ describe('Task 5 (SEC-14 & SEC-21): Real Firestore Security Rules', () => {
       });
 
       await setDoc(doc(db, 'users', ALICE_UID, 'private', 'account'), {
+        uid: ALICE_UID,
         email: 'alice.private@example.com',
         phone: '+96599998888',
         age: 26,
@@ -165,7 +166,9 @@ describe('Task 5 (SEC-14 & SEC-21): Real Firestore Security Rules', () => {
     it('denies friends, strangers, and even admins from reading another user /private/account', async () => {
       const friendDb = testEnv.authenticatedContext(FRIEND_UID).firestore();
       const strangerDb = testEnv.authenticatedContext(STRANGER_UID).firestore();
-      const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+      const adminDb = testEnv
+        .authenticatedContext(ADMIN_UID, { email: 'admin-t5@la3ibkw.com', email_verified: true })
+        .firestore();
 
       await assertFails(getDoc(doc(friendDb, 'users', ALICE_UID, 'private', 'account')));
       await assertFails(getDoc(doc(strangerDb, 'users', ALICE_UID, 'private', 'account')));
@@ -183,7 +186,9 @@ describe('Task 5 (SEC-14 & SEC-21): Real Firestore Security Rules', () => {
     it('allows owner, accepted friend, and verified admin to read private profileDetails', async () => {
       const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
       const friendDb = testEnv.authenticatedContext(FRIEND_UID).firestore();
-      const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+      const adminDb = testEnv
+        .authenticatedContext(ADMIN_UID, { email: 'admin-t5@la3ibkw.com', email_verified: true })
+        .firestore();
 
       await assertSucceeds(getDoc(doc(aliceDb, 'users', ALICE_UID, 'profileDetails', 'details')));
       await assertSucceeds(getDoc(doc(friendDb, 'users', ALICE_UID, 'profileDetails', 'details')));
@@ -268,45 +273,64 @@ describe('Task 5 (SEC-14 & SEC-21): Real Firestore Security Rules', () => {
         courtName: 'Padel Court 1',
         area: 'Salmiya',
         maxPlayers: 4,
+        currentPlayers: 1,
         pricePerPlayerKWD: 3,
         totalCourtCostKWD: 12,
         skillLevel: 'Intermediate',
         gender: 'Everyone',
         visibility: 'Public',
         status: 'Open',
+        moderated: false,
         organizerId: FRIEND_UID,
         organizer: { id: FRIEND_UID, name: 'Friend' },
         participantIds: [FRIEND_UID],
         participants: [{ userId: FRIEND_UID, name: 'Friend', joinedAt: new Date().toISOString() }],
-        createdAt: new Date().toISOString()
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      };
+
+      const buildBatch = (gameId: string, overrides: Record<string, any>) => {
+        const batch = writeBatch(friendDb);
+        batch.set(doc(friendDb, 'games', gameId), { ...baseGame, id: gameId, ...overrides });
+        batch.set(doc(friendDb, 'hostingLimits', FRIEND_UID), {
+          userId: FRIEND_UID,
+          dailyCount: 1,
+          lastPublishedAt: serverTimestamp(),
+          lastGameId: gameId,
+          updatedAt: serverTimestamp()
+        });
+        batch.set(doc(friendDb, 'games', gameId, 'participants', FRIEND_UID), {
+          gameId,
+          userId: FRIEND_UID,
+          role: 'organizer',
+          name: 'Friend',
+          paidAmountKWD: 0,
+          attendanceConfirmed: false,
+          joinedAt: new Date().toISOString()
+        });
+        return batch;
       };
 
       // Rejects public bookingConfirmationUrl
       await assertFails(
-        setDoc(doc(friendDb, 'games', 'game-t5-url'), {
-          ...baseGame,
-          id: 'game-t5-url',
+        buildBatch('game-t5-url', {
           bookingConfirmationUrl:
             'https://firebasestorage.googleapis.com/v0/b/influential-odyssey-hggh3.firebasestorage.app/o/bookings%2Ffriend-t5%2Fbooking_1.jpg?alt=media&token=leaked'
-        })
+        }).commit()
       );
 
       // Rejects cross-user bookingStoragePath
       await assertFails(
-        setDoc(doc(friendDb, 'games', 'game-t5-cross'), {
-          ...baseGame,
-          id: 'game-t5-cross',
+        buildBatch('game-t5-cross', {
           bookingStoragePath: `bookings/${ALICE_UID}/booking_1.pdf`
-        })
+        }).commit()
       );
 
       // Allows valid owner-scoped bookingStoragePath without public URL
       await assertSucceeds(
-        setDoc(doc(friendDb, 'games', 'game-t5-ok'), {
-          ...baseGame,
-          id: 'game-t5-ok',
+        buildBatch('game-t5-ok', {
           bookingStoragePath: `bookings/${FRIEND_UID}/booking_123456_abcd.pdf`
-        })
+        }).commit()
       );
     });
   });

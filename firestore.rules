@@ -7,12 +7,19 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // Diagnostic / Healthcheck collection with restrictive schema validation
+    // Diagnostic / Healthcheck collection (Admin-only round-trip check via AdminPanelModal)
+    // Strictly restricted to active verified admins and single `health_check` doc with allowlisted keys
+    // so unauthenticated/ordinary users can never read, pollute, or exhaust Firestore quota.
     match /_connection_tests/{testId} {
-      allow read: if true;
-      allow create, update: if request.resource.data.testPing == 'OK'
+      allow read: if isAdmin();
+      allow create, update: if isAdmin()
+        && testId == 'health_check'
+        && request.resource.data.keys().hasAll(['testPing', 'clientApp', 'timestamp'])
+        && request.resource.data.keys().hasOnly(['testPing', 'clientApp', 'timestamp', 'projectId'])
+        && request.resource.data.testPing == 'OK'
         && request.resource.data.clientApp == 'La3ib Kuwait Web'
-        && request.resource.data.timestamp is int;
+        && request.resource.data.timestamp is int
+        && (!('projectId' in request.resource.data) || (request.resource.data.projectId is string && request.resource.data.projectId.size() <= 128));
       allow delete: if isAdmin();
     }
 
@@ -299,11 +306,8 @@ service cloud.firestore {
       return val > 0 ? val - 1 : 0;
     }
 
-    // SEC-03: Verifies that a rating aggregate update on /users/{userId} is atomically coupled
-    // to a brand-new /ratings/{lastRatingId} document created in the same transaction by the caller.
-    function isValidRatingAggregateUpdate(userId) {
-      let keys = request.resource.data.diff(resource.data).affectedKeys();
-      let ratingId = ('lastRatingId' in request.resource.data) ? request.resource.data.lastRatingId : '';
+    // SEC-03: Dedicated helper invoked ONLY after cheap key/caller checks pass in isValidRatingAggregateUpdate.
+    function isValidRatingAggregateDoc(userId, ratingId) {
       let rDoc = getAfter(/databases/$(database)/documents/ratings/$(ratingId)).data;
       let oldCount = getSafeIntCounter(resource.data, 'ratingCount');
       let oldSum = ('ratingSum' in resource.data && resource.data.ratingSum is number && resource.data.ratingSum >= 0)
@@ -320,12 +324,7 @@ service cloud.firestore {
       let newCount = oldCount + 1;
       let expectedSum = oldSum + rDoc.rating;
       let expectedAvg = expectedSum / newCount;
-      return isActiveUser()
-        && request.auth.uid != userId
-        && isValidId(userId)
-        && keys.hasOnly(['rating', 'ratingAverage', 'ratingCount', 'ratingSum', 'lastRatingId', 'updatedAt'])
-        && isValidId(ratingId)
-        && !exists(/databases/$(database)/documents/ratings/$(ratingId))
+      return !exists(/databases/$(database)/documents/ratings/$(ratingId))
         && existsAfter(/databases/$(database)/documents/ratings/$(ratingId))
         && rDoc.raterId == request.auth.uid
         && rDoc.targetUserId == userId
@@ -340,8 +339,65 @@ service cloud.firestore {
         && request.resource.data.ratingAverage == request.resource.data.rating;
     }
 
+    // SEC-03: Verifies that a rating aggregate update on /users/{userId} is atomically coupled
+    // to a brand-new /ratings/{lastRatingId} document created in the same transaction by the caller.
+    // Cheap caller & key-allowlist checks run BEFORE any DB lookup so non-rating updates cost 0 calls.
+    function isValidRatingAggregateUpdate(userId) {
+      let keys = request.resource.data.diff(resource.data).affectedKeys();
+      let ratingId = ('lastRatingId' in request.resource.data) ? request.resource.data.lastRatingId : '';
+      return isSignedIn()
+        && request.auth.uid != userId
+        && isValidId(userId)
+        && keys.hasOnly(['rating', 'ratingAverage', 'ratingCount', 'ratingSum', 'lastRatingId', 'updatedAt'])
+        && isValidId(ratingId)
+        && isActiveUser()
+        && isValidRatingAggregateDoc(userId, ratingId);
+    }
+
+    // Dedicated edge-verification helpers called ONLY after arithmetic counter-delta checks pass,
+    // guaranteeing zero wasted exists/existsAfter calls toward Firestore's 10/20 access-call limits.
+    function isFollowerAddedEdge(targetUid, callerUid) {
+      return !exists(/databases/$(database)/documents/users/$(targetUid)/followers/$(callerUid))
+        && existsAfter(/databases/$(database)/documents/users/$(targetUid)/followers/$(callerUid))
+        && existsAfter(/databases/$(database)/documents/users/$(callerUid)/following/$(targetUid));
+    }
+
+    function isFollowerRemovedEdge(targetUid, callerUid) {
+      return exists(/databases/$(database)/documents/users/$(targetUid)/followers/$(callerUid))
+        && !existsAfter(/databases/$(database)/documents/users/$(targetUid)/followers/$(callerUid));
+    }
+
+    function isFollowingAddedEdge(ownerUid, targetUid) {
+      return !exists(/databases/$(database)/documents/users/$(ownerUid)/following/$(targetUid))
+        && existsAfter(/databases/$(database)/documents/users/$(ownerUid)/following/$(targetUid))
+        && existsAfter(/databases/$(database)/documents/users/$(targetUid)/followers/$(ownerUid));
+    }
+
+    function isFollowingRemovedEdge(ownerUid, targetUid) {
+      return exists(/databases/$(database)/documents/users/$(ownerUid)/following/$(targetUid))
+        && !existsAfter(/databases/$(database)/documents/users/$(ownerUid)/following/$(targetUid));
+    }
+
+    function isFriendAddedEdge(profileUid, otherUid, requestOwnerUid, requestSenderUid) {
+      return !exists(/databases/$(database)/documents/users/$(profileUid)/friends/$(otherUid))
+        && existsAfter(/databases/$(database)/documents/users/$(profileUid)/friends/$(otherUid))
+        && exists(/databases/$(database)/documents/users/$(requestOwnerUid)/friendRequests/$(requestSenderUid))
+        && !existsAfter(/databases/$(database)/documents/users/$(requestOwnerUid)/friendRequests/$(requestSenderUid));
+    }
+
+    function isFriendRemovedEdge(profileUid, otherUid) {
+      return exists(/databases/$(database)/documents/users/$(profileUid)/friends/$(otherUid))
+        && !existsAfter(/databases/$(database)/documents/users/$(profileUid)/friends/$(otherUid));
+    }
+
+    function isBlockingTargetEdge(blockerUid, blockedUid) {
+      return existsAfter(/databases/$(database)/documents/users/$(blockerUid)/blocked/$(blockedUid));
+    }
+
     // SEC-03: Verifies that a target user's social counter update (followerCount/followingCount/friendCount)
     // is strictly coupled 1-for-1 to an actual atomic follow/unfollow/friend/unfriend/block edge mutation.
+    // Evaluates cheap key/arithmetic checks BEFORE invoking any edge lookup helper to stay well within
+    // Firestore's 10-call (single-doc) and 20-call (multi-doc batch/transaction) access limits.
     function isValidTargetSocialCounterUpdate(userId) {
       let keys = request.resource.data.diff(resource.data).affectedKeys();
       let caller = request.auth.uid;
@@ -351,52 +407,40 @@ service cloud.firestore {
       let newFollowers = getSafeIntCounter(request.resource.data, 'followerCount');
       let newFollowing = getSafeIntCounter(request.resource.data, 'followingCount');
       let newFriends = getSafeIntCounter(request.resource.data, 'friendCount');
-      let followerAdded = !exists(/databases/$(database)/documents/users/$(userId)/followers/$(caller))
-        && existsAfter(/databases/$(database)/documents/users/$(userId)/followers/$(caller))
-        && existsAfter(/databases/$(database)/documents/users/$(caller)/following/$(userId));
-      let followerRemoved = exists(/databases/$(database)/documents/users/$(userId)/followers/$(caller))
-        && !existsAfter(/databases/$(database)/documents/users/$(userId)/followers/$(caller));
-      let followingRemoved = exists(/databases/$(database)/documents/users/$(userId)/following/$(caller))
-        && !existsAfter(/databases/$(database)/documents/users/$(userId)/following/$(caller));
-      let friendAdded = !exists(/databases/$(database)/documents/users/$(userId)/friends/$(caller))
-        && existsAfter(/databases/$(database)/documents/users/$(userId)/friends/$(caller))
-        && exists(/databases/$(database)/documents/users/$(caller)/friendRequests/$(userId))
-        && !existsAfter(/databases/$(database)/documents/users/$(caller)/friendRequests/$(userId));
-      let friendRemoved = exists(/databases/$(database)/documents/users/$(userId)/friends/$(caller))
-        && !existsAfter(/databases/$(database)/documents/users/$(userId)/friends/$(caller));
-      let isBlockingTarget = existsAfter(/databases/$(database)/documents/users/$(caller)/blocked/$(userId));
       return isSignedIn()
-        && !isAuthUserBanned()
         && caller != userId
         && isValidId(userId)
         && keys.hasOnly(['followerCount', 'followingCount', 'friendCount', 'updatedAt'])
+        && (!('updatedAt' in keys) || request.resource.data.updatedAt is timestamp || (request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 64))
+        && !isAuthUserBanned()
         && (
           // Follow (strictly active, non-deleted caller)
-          (!isAuthAccountDeleted() && keys.hasOnly(['followerCount', 'updatedAt']) && followerAdded && newFollowers == oldFollowers + 1)
+          (keys.hasOnly(['followerCount', 'updatedAt']) && newFollowers == oldFollowers + 1 && !isAuthAccountDeleted() && isFollowerAddedEdge(userId, caller))
           ||
           // Unfollow or voluntary self-deletion cleanup
-          ((!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(caller)) && keys.hasOnly(['followerCount', 'updatedAt']) && followerRemoved && newFollowers == decCounter(oldFollowers))
+          (keys.hasOnly(['followerCount', 'updatedAt']) && newFollowers == decCounter(oldFollowers) && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(caller)) && isFollowerRemovedEdge(userId, caller))
           ||
           // Friend accept (strictly active, non-deleted caller)
-          (!isAuthAccountDeleted() && keys.hasOnly(['friendCount', 'updatedAt']) && friendAdded && newFriends == oldFriends + 1)
+          (keys.hasOnly(['friendCount', 'updatedAt']) && newFriends == oldFriends + 1 && !isAuthAccountDeleted() && isFriendAddedEdge(userId, caller, caller, userId))
           ||
           // Unfriend or voluntary self-deletion cleanup
-          ((!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(caller)) && keys.hasOnly(['friendCount', 'updatedAt']) && friendRemoved && newFriends == decCounter(oldFriends))
+          (keys.hasOnly(['friendCount', 'updatedAt']) && newFriends == decCounter(oldFriends) && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(caller)) && isFriendRemovedEdge(userId, caller))
           ||
           // Atomic block cleanup (strictly non-deleted caller; may simultaneously sever follower, following, and friend edges)
           (
-            !isAuthAccountDeleted()
-            && isBlockingTarget
-            && (newFollowers == oldFollowers || (followerRemoved && newFollowers == decCounter(oldFollowers)))
-            && (newFollowing == oldFollowing || (followingRemoved && newFollowing == decCounter(oldFollowing)))
-            && (newFriends == oldFriends || (friendRemoved && newFriends == decCounter(oldFriends)))
-            && (newFollowers != oldFollowers || newFollowing != oldFollowing || newFriends != oldFriends)
+            (newFollowers != oldFollowers || newFollowing != oldFollowing || newFriends != oldFriends)
+            && !isAuthAccountDeleted()
+            && isBlockingTargetEdge(caller, userId)
+            && (newFollowers == oldFollowers || (newFollowers == decCounter(oldFollowers) && isFollowerRemovedEdge(userId, caller)))
+            && (newFollowing == oldFollowing || (newFollowing == decCounter(oldFollowing) && isFollowingRemovedEdge(userId, caller)))
+            && (newFriends == oldFriends || (newFriends == decCounter(oldFriends) && isFriendRemovedEdge(userId, caller)))
           )
         );
     }
 
     // SEC-03: Verifies that an owner's own social counter update is strictly coupled 1-for-1
     // to an actual atomic edge mutation with `lastSocialTargetId`.
+    // Evaluates cheap arithmetic deltas BEFORE invoking any edge lookup helper to minimize DB reads.
     function isValidSelfSocialCounterUpdate(userId) {
       let keys = request.resource.data.diff(resource.data).affectedKeys();
       let target = ('lastSocialTargetId' in request.resource.data) ? request.resource.data.lastSocialTargetId : '';
@@ -406,41 +450,28 @@ service cloud.firestore {
       let newFollowers = getSafeIntCounter(request.resource.data, 'followerCount');
       let newFollowing = getSafeIntCounter(request.resource.data, 'followingCount');
       let newFriends = getSafeIntCounter(request.resource.data, 'friendCount');
-      let followingAdded = !exists(/databases/$(database)/documents/users/$(userId)/following/$(target))
-        && existsAfter(/databases/$(database)/documents/users/$(userId)/following/$(target))
-        && existsAfter(/databases/$(database)/documents/users/$(target)/followers/$(userId));
-      let followingRemoved = exists(/databases/$(database)/documents/users/$(userId)/following/$(target))
-        && !existsAfter(/databases/$(database)/documents/users/$(userId)/following/$(target));
-      let followerRemoved = exists(/databases/$(database)/documents/users/$(userId)/followers/$(target))
-        && !existsAfter(/databases/$(database)/documents/users/$(userId)/followers/$(target));
-      let friendAdded = !exists(/databases/$(database)/documents/users/$(userId)/friends/$(target))
-        && existsAfter(/databases/$(database)/documents/users/$(userId)/friends/$(target))
-        && exists(/databases/$(database)/documents/users/$(userId)/friendRequests/$(target))
-        && !existsAfter(/databases/$(database)/documents/users/$(userId)/friendRequests/$(target));
-      let friendRemoved = exists(/databases/$(database)/documents/users/$(userId)/friends/$(target))
-        && !existsAfter(/databases/$(database)/documents/users/$(userId)/friends/$(target));
-      let isBlockingTarget = existsAfter(/databases/$(database)/documents/users/$(userId)/blocked/$(target));
       return isOwner(userId)
-        && !isAuthUserBanned()
-        && !isAccountDeleted(userId)
         && isValidId(target)
         && target != userId
         && keys.hasOnly(['followerCount', 'followingCount', 'friendCount', 'lastSocialTargetId', 'updatedAt'])
+        && (!('updatedAt' in keys) || request.resource.data.updatedAt is timestamp || (request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 64))
+        && !isAuthUserBanned()
+        && !isAccountDeleted(userId)
         && (
-          (followingAdded && newFollowing == oldFollowing + 1 && newFollowers == oldFollowers && newFriends == oldFriends)
+          (newFollowing == oldFollowing + 1 && newFollowers == oldFollowers && newFriends == oldFriends && isFollowingAddedEdge(userId, target))
           ||
-          (followingRemoved && newFollowing == decCounter(oldFollowing) && newFollowers == oldFollowers && newFriends == oldFriends)
+          (newFollowing == decCounter(oldFollowing) && newFollowers == oldFollowers && newFriends == oldFriends && isFollowingRemovedEdge(userId, target))
           ||
-          (friendAdded && newFriends == oldFriends + 1 && newFollowers == oldFollowers && newFollowing == oldFollowing)
+          (newFriends == oldFriends + 1 && newFollowers == oldFollowers && newFollowing == oldFollowing && isFriendAddedEdge(userId, target, userId, target))
           ||
-          (friendRemoved && newFriends == decCounter(oldFriends) && newFollowers == oldFollowers && newFollowing == oldFollowing)
+          (newFriends == decCounter(oldFriends) && newFollowers == oldFollowers && newFollowing == oldFollowing && isFriendRemovedEdge(userId, target))
           ||
           (
-            isBlockingTarget
-            && (newFollowers == oldFollowers || (followerRemoved && newFollowers == decCounter(oldFollowers)))
-            && (newFollowing == oldFollowing || (followingRemoved && newFollowing == decCounter(oldFollowing)))
-            && (newFriends == oldFriends || (friendRemoved && newFriends == decCounter(oldFriends)))
-            && (newFollowers != oldFollowers || newFollowing != oldFollowing || newFriends != oldFriends)
+            (newFollowers != oldFollowers || newFollowing != oldFollowing || newFriends != oldFriends)
+            && isBlockingTargetEdge(userId, target)
+            && (newFollowers == oldFollowers || (newFollowers == decCounter(oldFollowers) && isFollowerRemovedEdge(userId, target)))
+            && (newFollowing == oldFollowing || (newFollowing == decCounter(oldFollowing) && isFollowingRemovedEdge(userId, target)))
+            && (newFriends == oldFriends || (newFriends == decCounter(oldFriends) && isFriendRemovedEdge(userId, target)))
           )
         );
     }
@@ -747,8 +778,10 @@ service cloud.firestore {
     // Strictly atomic: `create` fails if already reserved; `update` NEVER permits changing `uid`
     // (even by admins), preventing accidental or concurrent overwrite of another player's handle.
     match /usernames/{normalizedUsername} {
-      allow read: if isSignedIn();
+      allow read: if isSignedIn() && (isAdmin() || !isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid));
       allow create: if isSignedIn()
+        && request.resource.data.keys().hasAll(['uid', 'username', 'normalized', 'createdAt'])
+        && request.resource.data.keys().hasOnly(['uid', 'username', 'normalized', 'createdAt', 'updatedAt'])
         && isValidId(request.resource.data.uid)
         && (isAdmin() || (request.auth.uid == request.resource.data.uid && !isAuthUserBanned() && !isAuthAccountDeleted()))
         && normalizedUsername.size() >= 3
@@ -759,13 +792,21 @@ service cloud.firestore {
         && request.resource.data.username.size() >= 3
         && request.resource.data.username.size() <= 25
         && request.resource.data.username.lower() == normalizedUsername
-        && request.resource.data.createdAt is string;
+        && request.resource.data.createdAt is string
+        && request.resource.data.createdAt.size() <= 64
+        && (!('updatedAt' in request.resource.data) || (request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 64));
       allow update: if isSignedIn()
+        && request.resource.data.keys().hasAll(['uid', 'username', 'normalized'])
+        && request.resource.data.keys().hasOnly(['uid', 'username', 'normalized', 'createdAt', 'updatedAt'])
         && (isAdmin() || (resource.data.uid == request.auth.uid && !isAuthUserBanned() && !isAuthAccountDeleted()))
         && request.resource.data.uid == resource.data.uid
         && request.resource.data.normalized == normalizedUsername
         && request.resource.data.username is string
-        && request.resource.data.username.lower() == normalizedUsername;
+        && request.resource.data.username.size() >= 3
+        && request.resource.data.username.size() <= 25
+        && request.resource.data.username.lower() == normalizedUsername
+        && (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt)
+        && (!('updatedAt' in request.resource.data) || (request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 64));
       allow delete: if isSignedIn()
         && (isAdmin() || (
           resource.data.uid == request.auth.uid
@@ -780,7 +821,7 @@ service cloud.firestore {
     // and private-profile extended details from public discovery documents.
     match /users/{userId} {
       allow read: if isSignedIn() && (isAdmin() || !isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid));
-      allow create: if (
+      allow create: if isValidId(userId) && (
         isAdmin() || (
           isOwner(userId)
           && !isAuthUserBanned()
@@ -792,7 +833,7 @@ service cloud.firestore {
           && !request.resource.data.keys().hasAny([
             'lastRatingId', 'lastSocialTargetId'
           ])
-          // SEC-03: Prevent forging inflated rating or social counters on initial profile creation
+          // SEC-03: Prevent forging inflated rating, match stats, or social counters on initial profile creation
           && (!('rating' in request.resource.data) || request.resource.data.rating == null)
           && (!('ratingAverage' in request.resource.data) || request.resource.data.ratingAverage == null)
           && (!('ratingCount' in request.resource.data) || request.resource.data.ratingCount == 0)
@@ -800,6 +841,9 @@ service cloud.firestore {
           && (!('followerCount' in request.resource.data) || request.resource.data.followerCount == 0)
           && (!('followingCount' in request.resource.data) || request.resource.data.followingCount == 0)
           && (!('friendCount' in request.resource.data) || request.resource.data.friendCount == 0)
+          && (!('gamesPlayed' in request.resource.data) || request.resource.data.gamesPlayed == 0)
+          && (!('gamesHosted' in request.resource.data) || request.resource.data.gamesHosted == 0)
+          && (!('mvpCount' in request.resource.data) || request.resource.data.mvpCount == 0)
           && (
             !('canOrganize' in request.resource.data) ||
             request.resource.data.canOrganize == false ||
@@ -808,17 +852,13 @@ service cloud.firestore {
         )
       )
         && (request.resource.data.uid == userId || request.resource.data.id == userId)
-        && (!('role' in request.resource.data) || request.resource.data.role != 'admin' || isAdmin())
+        && (!('role' in request.resource.data) || request.resource.data.role in ['player', 'user'] || isAdmin())
         && (!('isAdmin' in request.resource.data) || request.resource.data.isAdmin == false || isAdmin());
       allow update: if (
         // Profile owner: can update their own public profile only if not banned and not deleted,
         // CANNOT write private PII (email/phone), hidden age, private-profile details, base64 avatars/banners,
-        // moderation/admin state, or directly overwrite rating/social counters (SEC-03, SEC-14, SEC-21)
+        // spoof uid/id, moderation/admin state, or directly overwrite rating/social counters (SEC-03, SEC-14, SEC-21)
         (isOwner(userId)
-          && !isAuthUserBanned()
-          && !isAccountDeleted(userId)
-          && !hasProhibitedPublicUserFields(request.resource.data)
-          && isValidPublicUserPrivacyAndMedia(request.resource.data)
           && (!request.resource.data.diff(resource.data).affectedKeys().hasAny([
             'email', 'phone',
             'isAdmin', 'role', 'canOrganize', 'isBanned', 'isSuspended',
@@ -829,6 +869,12 @@ service cloud.firestore {
             'followerCount', 'followingCount', 'friendCount', 'lastSocialTargetId',
             'gamesPlayed', 'gamesHosted', 'mvpCount'
           ]))
+          && (!('uid' in request.resource.data) || request.resource.data.uid == userId)
+          && (!('id' in request.resource.data) || request.resource.data.id == userId)
+          && !hasProhibitedPublicUserFields(request.resource.data)
+          && isValidPublicUserPrivacyAndMedia(request.resource.data)
+          && !isAuthUserBanned()
+          && !isAccountDeleted(userId)
         )
         ||
         // Admin moderation: can only edit public non-sensitive profile content, username, and scrub legacy moderation fields.
@@ -926,10 +972,12 @@ service cloud.firestore {
           && !isAuthAccountDeleted()
           && isValidId(blockedUserId)
           && blockedUserId != userId
+          && request.resource.data.keys().hasOnly(['id', 'userId', 'blockedUserId', 'createdAt', 'updatedAt'])
           && (!('userId' in request.resource.data) || request.resource.data.userId == userId)
           && (!('blockedUserId' in request.resource.data) || request.resource.data.blockedUserId == blockedUserId)
           && (!('id' in request.resource.data) || request.resource.data.id == blockedUserId)
-          && (!('createdAt' in request.resource.data) || request.resource.data.createdAt is string);
+          && (!('createdAt' in request.resource.data) || (request.resource.data.createdAt is string && request.resource.data.createdAt.size() <= 64))
+          && (!('updatedAt' in request.resource.data) || (request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 64));
         allow delete: if isAdmin() || (
           isOwner(userId)
           && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid))
@@ -937,7 +985,13 @@ service cloud.firestore {
         allow update: if isOwner(userId)
           && !isAuthAccountDeleted()
           && isValidId(blockedUserId)
-          && blockedUserId != userId;
+          && blockedUserId != userId
+          && request.resource.data.keys().hasOnly(['id', 'userId', 'blockedUserId', 'createdAt', 'updatedAt'])
+          && (!('userId' in request.resource.data) || request.resource.data.userId == userId)
+          && (!('blockedUserId' in request.resource.data) || request.resource.data.blockedUserId == blockedUserId)
+          && (!('id' in request.resource.data) || request.resource.data.id == blockedUserId)
+          && (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt)
+          && (!('updatedAt' in request.resource.data) || (request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 64));
       }
 
       // Friends Subcollection (/users/{userId}/friends/{friendUserId})
@@ -1073,8 +1127,8 @@ service cloud.firestore {
 
         // Create:
         // 1. Active (non-banned) owner can create notification for themselves
-        // 2. Active verified participant can notify game organizer during join/leave events
-        allow create: if isSignedIn() && (isAdmin() || isActiveUser()) && (
+        // 2. Active verified participant/organizer/social counterparty can dispatch notifications backed by real state
+        allow create: if isSignedIn() && isValidId(notificationId) && (isAdmin() || isActiveUser()) && (
           // Self-notification (validated shape)
           (
             request.auth.uid == userId
@@ -1093,6 +1147,7 @@ service cloud.firestore {
             && request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 100
             && request.resource.data.body is string && request.resource.data.body.size() > 0 && request.resource.data.body.size() <= 500
             && request.resource.data.gameId is string
+            && isValidId(request.resource.data.gameId)
             && exists(/databases/$(database)/documents/games/$(request.resource.data.gameId))
             && (isAdmin() || isGameActionable(get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data))
             && (
@@ -1104,6 +1159,11 @@ service cloud.firestore {
                     'organizer' in get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data &&
                     get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data.organizer.id == userId
                   )
+                )
+                && (
+                  isAdmin()
+                  || isUserInGameRoster(request.resource.data.gameId, get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data, request.auth.uid)
+                  || (request.auth.uid in getAfter(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data.participantIds)
                 )
               ) ||
               (
@@ -1127,7 +1187,7 @@ service cloud.firestore {
             && !exists(/databases/$(database)/documents/users/$(userId)/blocked/$(request.auth.uid))
             && !exists(/databases/$(database)/documents/users/$(request.auth.uid)/blocked/$(userId))
           ) ||
-          // Social friend request / friend accept notification
+          // Social friend request / friend accept notification (backed by real pending request or friendship doc)
           (
             request.resource.data.userId == userId
             && request.resource.data.actorId == request.auth.uid
@@ -1136,10 +1196,14 @@ service cloud.firestore {
             && request.resource.data.read == false
             && request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 100
             && request.resource.data.body is string && request.resource.data.body.size() > 0 && request.resource.data.body.size() <= 500
+            && (
+              (request.resource.data.type == 'friend_request' && exists(/databases/$(database)/documents/users/$(userId)/friendRequests/$(request.auth.uid))) ||
+              (request.resource.data.type == 'friend_request_accepted' && exists(/databases/$(database)/documents/users/$(userId)/friends/$(request.auth.uid)))
+            )
             && !exists(/databases/$(database)/documents/users/$(userId)/blocked/$(request.auth.uid))
             && !exists(/databases/$(database)/documents/users/$(request.auth.uid)/blocked/$(userId))
           ) ||
-          // Game invite notification from organizer to invitee
+          // Game invite notification from organizer to invitee (backed by real invite doc)
           (
             request.resource.data.userId == userId
             && request.resource.data.actorId == request.auth.uid
@@ -1151,7 +1215,9 @@ service cloud.firestore {
             && !exists(/databases/$(database)/documents/users/$(userId)/blocked/$(request.auth.uid))
             && !exists(/databases/$(database)/documents/users/$(request.auth.uid)/blocked/$(userId))
             && request.resource.data.gameId is string
+            && isValidId(request.resource.data.gameId)
             && exists(/databases/$(database)/documents/games/$(request.resource.data.gameId))
+            && exists(/databases/$(database)/documents/games/$(request.resource.data.gameId)/invites/$(userId))
             && isGameActionable(get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data)
             && (
               get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data.organizerId == request.auth.uid ||
@@ -1214,6 +1280,10 @@ service cloud.firestore {
         && hasValidCanonicalEndAt(request.resource.data)
         && request.resource.data.endAt > request.time
         && request.resource.data.maxPlayers is number && request.resource.data.maxPlayers >= 2 && request.resource.data.maxPlayers <= 50
+        && (!('pricePerPlayerKWD' in request.resource.data) || (request.resource.data.pricePerPlayerKWD is number && request.resource.data.pricePerPlayerKWD >= 0))
+        && (!('pricePerPlayer' in request.resource.data) || (request.resource.data.pricePerPlayer is number && request.resource.data.pricePerPlayer >= 0))
+        && (!('totalCourtCostKWD' in request.resource.data) || (request.resource.data.totalCourtCostKWD is number && request.resource.data.totalCourtCostKWD >= 0))
+        && (!('totalCost' in request.resource.data) || (request.resource.data.totalCost is number && request.resource.data.totalCost >= 0))
         && (!('currentPlayers' in request.resource.data) || request.resource.data.currentPlayers == 1)
         && request.resource.data.participants is list
         && request.resource.data.participants.size() == 1
@@ -1296,13 +1366,30 @@ service cloud.firestore {
             request.resource.data.maxPlayers >= resource.data.currentPlayers &&
             request.resource.data.maxPlayers <= 50
           )) &&
+          (!('title' in request.resource.data.diff(resource.data).affectedKeys()) || (
+            request.resource.data.title is string &&
+            request.resource.data.title.size() > 0 &&
+            request.resource.data.title.size() <= 150
+          )) &&
+          (!('description' in request.resource.data.diff(resource.data).affectedKeys()) || (
+            request.resource.data.description is string &&
+            request.resource.data.description.size() <= 2000
+          )) &&
           (!('pricePerPlayerKWD' in request.resource.data) || (
             request.resource.data.pricePerPlayerKWD is number &&
             request.resource.data.pricePerPlayerKWD >= 0
           )) &&
+          (!('pricePerPlayer' in request.resource.data) || (
+            request.resource.data.pricePerPlayer is number &&
+            request.resource.data.pricePerPlayer >= 0
+          )) &&
           (!('totalCourtCostKWD' in request.resource.data) || (
             request.resource.data.totalCourtCostKWD is number &&
             request.resource.data.totalCourtCostKWD >= 0
+          )) &&
+          (!('totalCost' in request.resource.data) || (
+            request.resource.data.totalCost is number &&
+            request.resource.data.totalCost >= 0
           ))
         ) ||
         // Branch 2 (SEC-04): Joining an active, non-expired game
@@ -1615,16 +1702,34 @@ service cloud.firestore {
           );
         }
 
+        function isGameOrganizer() {
+          let gameDoc = getGameData();
+          return isSignedIn() && (
+            (('organizerId' in gameDoc) && gameDoc.organizerId == request.auth.uid) ||
+            (('organizer' in gameDoc) && ('id' in gameDoc.organizer) && gameDoc.organizer.id == request.auth.uid)
+          );
+        }
+
         // Historical chat remains readable by non-deleted participants and admins after completion/expiration/cancellation
         allow read: if isParticipant() && (isAdmin() || !isAuthAccountDeleted());
         allow create: if isParticipant()
+          && isValidId(messageId)
           && (isAdmin() || (isActiveUser() && isGameActionable(getGameData())))
+          && request.resource.data.keys().hasAll(['senderId', 'gameId', 'text', 'senderName'])
+          && request.resource.data.keys().hasOnly([
+            'id', 'gameId', 'senderId', 'senderName', 'senderAvatar', 'senderPhotoURL',
+            'text', 'isAnnouncement', 'timestamp', 'createdAt', 'createdAtISO'
+          ])
+          && (!('id' in request.resource.data) || request.resource.data.id == messageId)
           && request.resource.data.senderId == request.auth.uid
           && request.resource.data.gameId == gameId
           && request.resource.data.text is string 
           && request.resource.data.text.size() > 0 
           && request.resource.data.text.size() <= 2000
-          && request.resource.data.senderName is string;
+          && request.resource.data.senderName is string
+          && request.resource.data.senderName.size() > 0
+          && request.resource.data.senderName.size() <= 100
+          && (!('isAnnouncement' in request.resource.data) || request.resource.data.isAnnouncement == false || isAdmin() || isGameOrganizer());
         allow update, delete: if isAdmin();
       }
 
@@ -1720,15 +1825,20 @@ service cloud.firestore {
             !(request.resource.data.status == 'paid' && (getGameData().status == 'Cancelled' || (('moderated' in getGameData()) && getGameData().moderated == true)))
           ) ||
           (
-            !isAuthAccountDeleted() &&
+            isActiveUser() &&
             isGameActionable(getGameData()) &&
             request.auth.uid == paymentUserId &&
             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+            (!('updatedAt' in request.resource.data.diff(resource.data).affectedKeys()) || request.resource.data.updatedAt is timestamp || (request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 64)) &&
             (
-              (isActiveUser() && resource.data.status == 'unpaid' && request.resource.data.status == 'pending') ||
-              (isActiveUser() && resource.data.status == 'pending' && request.resource.data.status == 'failed') ||
-              (isActiveUser() && resource.data.status in ['failed', 'cancelled'] && request.resource.data.status == 'pending') ||
-              (resource.data.status in ['unpaid', 'pending'] && request.resource.data.status == 'cancelled') ||
+              (resource.data.status == 'unpaid' && request.resource.data.status == 'pending') ||
+              (resource.data.status == 'pending' && request.resource.data.status == 'failed') ||
+              (resource.data.status in ['failed', 'cancelled'] && request.resource.data.status == 'pending') ||
+              (
+                resource.data.status in ['unpaid', 'pending'] &&
+                request.resource.data.status == 'cancelled' &&
+                !(request.auth.uid in getAfter(/databases/$(database)/documents/games/$(gameId)).data.participantIds)
+              ) ||
               (
                 resource.data.amountKWD == 0 &&
                 resource.data.status == 'paid' &&
@@ -1975,6 +2085,8 @@ service cloud.firestore {
       allow create: if isSignedIn()
         && !isAuthAccountDeleted()
         && isValidId(reportId)
+        && request.resource.data.keys().hasAll(['reporterId', 'reason', 'status', 'createdAt'])
+        && request.resource.data.keys().hasOnly(['id', 'reporterId', 'reportedUserId', 'reportedGameId', 'reason', 'details', 'status', 'createdAt', 'updatedAt'])
         && request.resource.data.reporterId == request.auth.uid
         && request.resource.data.status == 'open'
         && request.resource.data.reason in [
@@ -1992,7 +2104,9 @@ service cloud.firestore {
         )
         && (!('details' in request.resource.data) || (request.resource.data.details is string && request.resource.data.details.size() <= 1000))
         && (!('id' in request.resource.data) || request.resource.data.id == reportId)
-        && request.resource.data.createdAt is string;
+        && request.resource.data.createdAt is string
+        && request.resource.data.createdAt.size() <= 64
+        && (!('updatedAt' in request.resource.data) || (request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 64));
       
       // Update: strictly authorized admin/moderator only
       // Reporter identity and reported targets are strictly immutable
@@ -2196,10 +2310,21 @@ service cloud.firestore {
       allow create: if isSignedIn()
         && !isAuthAccountDeleted()
         && isValidId(dedupId)
+        && request.resource.data.keys().hasAll(['userId', 'ticketId', 'event', 'createdAt'])
+        && request.resource.data.keys().hasOnly(['id', 'userId', 'ticketId', 'event', 'createdAt'])
+        && (!('id' in request.resource.data) || request.resource.data.id == dedupId)
         && request.resource.data.userId == request.auth.uid
-        && request.resource.data.ticketId is string
-        && request.resource.data.event in ['ticket_created', 'user_reply', 'support_reply', 'ticket_resolved']
-        && request.resource.data.createdAt is string;
+        && isValidId(request.resource.data.ticketId)
+        && request.resource.data.createdAt is string
+        && request.resource.data.createdAt.size() <= 64
+        && (
+          (isAdmin() && request.resource.data.event in ['ticket_created', 'user_reply', 'support_reply', 'ticket_resolved']) ||
+          (
+            request.resource.data.event in ['ticket_created', 'user_reply', 'ticket_resolved']
+            && exists(/databases/$(database)/documents/supportTickets/$(request.resource.data.ticketId))
+            && get(/databases/$(database)/documents/supportTickets/$(request.resource.data.ticketId)).data.userId == request.auth.uid
+          )
+        );
       allow update, delete: if isAdmin();
     }
 

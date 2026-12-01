@@ -16,9 +16,10 @@
     "test:rules:sec03": "vitest run tests/security/firestore-rules-sec03.emulator.test.ts",
     "test:rules:sec04": "vitest run tests/security/firestore-rules-sec04-task4.emulator.test.ts",
     "test:rules:sec05": "vitest run tests/security/firestore-rules-sec05-task5.emulator.test.ts",
+    "test:rules:sec08a": "vitest run tests/security/firestore-rules-sec08a.emulator.test.ts",
     "test:storage-rules": "vitest run tests/security/storage-rules-sec05-task5.emulator.test.ts",
     "test:emulators:auth": "vitest run tests/security/auth-lifecycle.emulator.test.ts",
-    "test:rules": "vitest run tests/security/firestore-rules-sec01.emulator.test.ts tests/security/firestore-rules-sec02.emulator.test.ts tests/security/firestore-rules-sec03.emulator.test.ts tests/security/firestore-rules-sec04-task4.emulator.test.ts tests/security/firestore-rules-sec05-task5.emulator.test.ts"
+    "test:rules": "vitest run tests/security/firestore-rules-sec01.emulator.test.ts tests/security/firestore-rules-sec02.emulator.test.ts tests/security/firestore-rules-sec03.emulator.test.ts tests/security/firestore-rules-sec04-task4.emulator.test.ts tests/security/firestore-rules-sec05-task5.emulator.test.ts tests/security/firestore-rules-sec08a.emulator.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

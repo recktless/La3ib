@@ -189,6 +189,7 @@ import {
 import {
   uploadUserProfilePicture,
   uploadUserBanner,
+  removeUserBanner,
   uploadVenuePhoto,
   uploadBookingConfirmation,
   fetchPrivateBookingConfirmationBlob,
@@ -217,15 +218,114 @@ function makeMockFile(name: string, type: string, sizeBytes = 1024): File {
 }
 
 describe('Task 5 (SEC-05 & SEC-21): Storage Authorization, MIME Validation & Data-URL Removal', () => {
+  const originalFetch = globalThis.fetch;
+  let mockBrokerUploadShouldFail: string | null = null;
+  const mockBrokerDeleteCalls: string[] = [];
+  const mockBrokerDownloadCalls: string[] = [];
+
   beforeEach(() => {
     mockStore.clear();
     mockStorageObjects.clear();
+    mockBrokerUploadShouldFail = null;
+    mockBrokerDeleteCalls.length = 0;
+    mockBrokerDownloadCalls.length = 0;
     vi.clearAllMocks();
     mockAuthState.currentUser = {
       uid: 'user-alice',
       email: 'alice@la3ibkw.com',
-      emailVerified: true
+      emailVerified: true,
+      getIdToken: vi.fn(async () => 'mock-firebase-id-token')
     };
+
+    // Task 7C: Mock the Server-Brokered Storage API endpoints (`/api/storage/*`)
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input.toString();
+      const headers = new Headers(init?.headers || {});
+
+      if (urlStr.startsWith('/api/storage/upload')) {
+        if (mockBrokerUploadShouldFail) {
+          const errMsg = mockBrokerUploadShouldFail;
+          mockBrokerUploadShouldFail = null;
+          return new Response(JSON.stringify({ success: false, error: errMsg }), {
+            status: 403,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        const category = headers.get('X-Storage-Category') || 'avatar';
+        const targetId = headers.get('X-Storage-Target-Id') || 'user-alice';
+        const contentType = headers.get('Content-Type') || 'image/jpeg';
+        const ext =
+          contentType === 'image/png'
+            ? 'png'
+            : contentType === 'image/webp'
+            ? 'webp'
+            : contentType === 'application/pdf'
+            ? 'pdf'
+            : 'jpg';
+        const storagePath =
+          category === 'venue'
+            ? `venues/${targetId}/photo_${Date.now()}_abcd.${ext}`
+            : category === 'booking'
+            ? `bookings/${targetId}/booking_${Date.now()}_abcd.${ext}`
+            : category === 'banner'
+            ? `users/${targetId}/banner_${Date.now()}_abcd.${ext}`
+            : `users/${targetId}/avatar_${Date.now()}_abcd.${ext}`;
+
+        mockStorageObjects.set(storagePath, { data: init?.body, metadata: { contentType } });
+        const payload: Record<string, unknown> = {
+          success: true,
+          category,
+          storagePath,
+          mimeType: contentType,
+          fileName: headers.get('X-Storage-File-Name') || `upload.${ext}`
+        };
+        if (category === 'avatar' || category === 'banner' || category === 'venue') {
+          payload.downloadUrl = `/api/storage/public/${storagePath}`;
+        }
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+
+      if (urlStr.startsWith('/api/storage/delete')) {
+        const body = JSON.parse(String(init?.body || '{}')) as { storagePath?: string };
+        if (body.storagePath) {
+          mockBrokerDeleteCalls.push(body.storagePath);
+          mockStorageObjects.delete(body.storagePath);
+        }
+        return new Response(JSON.stringify({ success: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+
+      if (urlStr.startsWith('/api/storage/download')) {
+        const parsed = new URL(urlStr, 'http://localhost');
+        const storagePath = parsed.searchParams.get('path') || '';
+        mockBrokerDownloadCalls.push(storagePath);
+        const stored = mockStorageObjects.get(storagePath);
+        if (!stored) {
+          return new Response(JSON.stringify({ success: false, error: 'Not found' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        return new Response(new Blob(['private-booking-bytes'], { type: stored.metadata?.contentType || 'application/pdf' }), {
+          status: 200,
+          headers: {
+            'Content-Type': stored.metadata?.contentType || 'application/pdf',
+            'Cache-Control': 'private, no-store'
+          }
+        });
+      }
+
+      return originalFetch(input, init);
+    }) as typeof fetch;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
   });
 
   it('validates MIME strictly by File.type and rejects disguised SVG/HTML/JS and oversized/empty files', () => {
@@ -262,11 +362,11 @@ describe('Task 5 (SEC-05 & SEC-21): Storage Authorization, MIME Validation & Dat
       uploadUserProfilePicture(makeMockFile('avatar.jpg', 'image/jpeg', 1024), 'user-bob')
     ).rejects.toThrow(/Unauthorized/i);
 
-    // Storage upload failure must throw (no base64 data URL fallback, no Auth updateProfile with data:)
-    mockUploadBytes.mockRejectedValueOnce(new Error('storage/unauthorized'));
+    // Storage broker upload failure must throw (no base64 data URL fallback, no Auth updateProfile with data:)
+    mockBrokerUploadShouldFail = 'Storage upload denied';
     await expect(
       uploadUserProfilePicture(makeMockFile('avatar.jpg', 'image/jpeg', 1024), 'user-alice')
-    ).rejects.toThrow(/Could not upload|Failed to upload/i);
+    ).rejects.toThrow(/Could not upload|Failed to upload|Storage upload denied/i);
 
     expect(mockUpdateProfile).not.toHaveBeenCalled();
   });
@@ -278,19 +378,20 @@ describe('Task 5 (SEC-05 & SEC-21): Storage Authorization, MIME Validation & Dat
       bannerUrl: 'https://images.unsplash.com/photo-existing-banner'
     });
 
-    // Storage failure throws without mutating Firestore
-    mockUploadBytes.mockRejectedValueOnce(new Error('storage/quota-exceeded'));
+    // Storage broker failure throws without mutating Firestore
+    mockBrokerUploadShouldFail = 'Storage quota exceeded';
     await expect(
       uploadUserBanner(makeMockFile('banner.jpg', 'image/jpeg', 2048), 'user-alice')
-    ).rejects.toThrow(/Could not upload|Failed to upload/i);
+    ).rejects.toThrow(/Could not upload|Failed to upload|Storage quota exceeded/i);
     expect(mockStore.get('users/user-alice')?.bannerUrl).toBe('https://images.unsplash.com/photo-existing-banner');
 
-    // Firestore update failure after successful Storage upload must delete the newly uploaded orphan
+    // Firestore update failure after successful Storage broker upload must delete the newly uploaded orphan via /api/storage/delete
     mockUpdateDoc.mockRejectedValueOnce(new Error('permission-denied'));
     await expect(
       uploadUserBanner(makeMockFile('banner.jpg', 'image/jpeg', 2048), 'user-alice')
     ).rejects.toThrow();
-    expect(mockDeleteObject).toHaveBeenCalledTimes(1);
+    expect(mockBrokerDeleteCalls).toHaveLength(1);
+    expect(mockBrokerDeleteCalls[0]).toMatch(/^users\/user-alice\/banner_/);
     expect(mockStore.get('users/user-alice')?.bannerUrl).toBe('https://images.unsplash.com/photo-existing-banner');
   });
 
@@ -315,13 +416,30 @@ describe('Task 5 (SEC-05 & SEC-21): Storage Authorization, MIME Validation & Dat
 
     // Valid admin upload derives extension strictly from MIME (not malicious filename)
     const url = await uploadVenuePhoto(makeMockFile('shell.html.exe', 'image/png', 2048), 'venue_padel_1');
-    expect(url).toContain('venues%2Fvenue_padel_1%2Fphoto_');
-    expect(url).toContain('.png');
+    expect(url).toMatch(/^\/api\/storage\/public\/venues\/venue_padel_1\/photo_.*\.png$/);
     expect(url).not.toContain('.html');
     expect(buildVenuePhotoStoragePath('venue_1', 'image/webp', 123)).toMatch(/^venues\/venue_1\/photo_123_[a-z0-9]+\.webp$/);
   });
 
-  it('uploadBookingConfirmation never calls getDownloadURL and fetchPrivateBookingConfirmationBlob uses authenticated getBlob()', async () => {
+  it('uploadUserBanner and removeUserBanner automatically clean up replaced/removed banners from D1', async () => {
+    mockStore.set('users/user-alice', {
+      id: 'user-alice',
+      uid: 'user-alice',
+      bannerUrl: '/api/storage/public/users/user-alice/banner_old_111.jpg'
+    });
+
+    const newUrl = await uploadUserBanner(makeMockFile('new-banner.jpg', 'image/jpeg', 2048), 'user-alice');
+    expect(newUrl).toMatch(/^\/api\/storage\/public\/users\/user-alice\/banner_/);
+    expect(mockBrokerDeleteCalls).toContain('users/user-alice/banner_old_111.jpg');
+
+    mockBrokerDeleteCalls.length = 0;
+    await removeUserBanner('user-alice');
+    expect(mockStore.get('users/user-alice')?.bannerUrl).toBe('');
+    expect(mockBrokerDeleteCalls).toHaveLength(1);
+    expect(mockBrokerDeleteCalls[0]).toMatch(/^users\/user-alice\/banner_/);
+  });
+
+  it('uploadBookingConfirmation never returns downloadUrl and fetchPrivateBookingConfirmationBlob uses authenticated /api/storage/download', async () => {
     const file = makeMockFile('confirmation.pdf', 'application/pdf', 4096);
     const result = await uploadBookingConfirmation(file, 'user-alice');
 
@@ -332,7 +450,7 @@ describe('Task 5 (SEC-05 & SEC-21): Storage Authorization, MIME Validation & Dat
     expect(isValidBookingStoragePath(result.storagePath, 'user-bob')).toBe(false);
     expect(isValidBookingStoragePath('bookings/../users/alice/avatar.jpg')).toBe(false);
 
-    // Authenticated getBlob retrieval
+    // Authenticated server-brokered download retrieval
     const originalCreateObjectURL = URL.createObjectURL;
     const originalRevokeObjectURL = URL.revokeObjectURL;
     const revokeSpy = vi.fn();
@@ -341,7 +459,7 @@ describe('Task 5 (SEC-05 & SEC-21): Storage Authorization, MIME Validation & Dat
 
     try {
       const fetched = await fetchPrivateBookingConfirmationBlob(result.storagePath);
-      expect(mockGetBlob).toHaveBeenCalledTimes(1);
+      expect(mockBrokerDownloadCalls).toEqual([result.storagePath]);
       expect(fetched.objectUrl).toBe('blob:https://la3ibkw.com/ephemeral-123');
       expect(isSafeBookingPreviewUrl(fetched.objectUrl)).toBe(true);
       fetched.revoke();
@@ -351,7 +469,7 @@ describe('Task 5 (SEC-05 & SEC-21): Storage Authorization, MIME Validation & Dat
       URL.revokeObjectURL = originalRevokeObjectURL;
     }
 
-    // Invalid path rejected before calling Storage
+    // Invalid path rejected before calling server broker
     await expect(fetchPrivateBookingConfirmationBlob('users/user-alice/avatar.jpg')).rejects.toThrow(
       /Invalid.*storage path/i
     );
@@ -366,9 +484,13 @@ describe('Task 5 (SEC-05 & SEC-21): Storage Authorization, MIME Validation & Dat
       'https://firebasestorage.googleapis.com/v0/b/influential-odyssey-hggh3.firebasestorage.app/o/venues%2Fv1%2Fphoto_1.webp?alt=media&token=xyz';
 
     expect(isSafeProfileImageUrl(validUserStorageUrl)).toBe(true);
+    expect(isSafeProfileImageUrl('/api/storage/public/users/alice/avatar_1.jpg')).toBe(true);
+    expect(isSafeProfileImageUrl('https://la3ibkw.com/api/storage/public/users/alice/avatar_1.jpg')).toBe(true);
     expect(isSafeProfileImageUrl('https://lh3.googleusercontent.com/a/avatar')).toBe(true);
     expect(isSafeProfileImageUrl(DEFAULT_GUEST_AVATAR)).toBe(true);
 
+    expect(isSafeProfileImageUrl('/api/storage/public/bookings/alice/receipt.pdf')).toBe(false);
+    expect(isSafeProfileImageUrl('/api/storage/download?path=bookings%2Falice%2Freceipt.pdf')).toBe(false);
     expect(isSafeProfileImageUrl('javascript:alert(1)')).toBe(false);
     expect(isSafeProfileImageUrl('data:image/jpeg;base64,/9j/4AAQ')).toBe(false);
     expect(isSafeProfileImageUrl('data:image/svg+xml,<svg onload=alert(1)>')).toBe(false);
@@ -743,25 +865,27 @@ describe('Task 5 (SEC-13): HTTP Security Headers (Cloudflare Pages _headers, Fun
 });
 
 describe('Task 5 Static Invariants: storage.rules & firestore.rules', () => {
-  it('storage.rules targets named Firestore DB, removes hardcoded emails, enforces MIME/size/moderation, and preserves appeal uploads', () => {
+  it('storage.rules uses zero-lookup lockdown (no hardcoded emails, no cross-service Firestore calls) while storageBroker enforces named-DB authorization', () => {
     const rules = fs.readFileSync(path.resolve(process.cwd(), 'storage.rules'), 'utf8');
-    expect(rules).toContain('ai-studio-la3ib-c2efd6fd-7a67-4343-b3f5-86cd82af971d');
+    const broker = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/storageBroker.ts'), 'utf8');
+
     expect(rules).not.toMatch(/Khalidalami5555@gmail\.com/i);
     expect(rules).not.toMatch(/@gmail\.com/i);
-    expect(rules).toContain('isAllowedRasterImage()');
-    expect(rules).toContain('isAllowedBookingDocument()');
-    expect(rules).toContain('isStorageAdmin()');
-    expect(rules).toContain('isStorageAccountDeleted()');
-    expect(rules).toContain('isStorageUserBanned()');
-    expect(rules).toContain('isStorageUserEligibleForHostingDirect()');
-    expect(rules).toContain('canStorageUserUploadBooking()');
+    expect(rules).not.toContain('firestore.get(');
+    expect(rules).not.toContain('firestore.exists(');
     expect(rules).toContain('match /users/{userId}/{fileName}');
     expect(rules).toContain('match /venues/{venueId}/{fileName}');
     expect(rules).toContain('match /bookings/{userId}/{fileName}');
     expect(rules).toContain('match /supportAttachments/{userId}/{fileName}');
-    // Separate create, update vs delete so delete never inspects request.resource
-    expect(rules).toContain('allow create, update:');
-    expect(rules).toContain('allow delete:');
+    expect(rules).toContain('allow read, create, update, delete: if false;');
+    expect(rules).toContain('allow read, write: if false;');
+
+    // Server broker enforces real-time named-DB authorization, moderation, lifecycle, MIME, and magic bytes
+    expect(broker).toContain('DEFAULT_FIRESTORE_DATABASE_ID');
+    expect(broker).toContain('verifyBookingFileMagicBytes');
+    expect(broker).toContain('handleStorageUpload');
+    expect(broker).toContain('handleStorageDownload');
+    expect(broker).toContain('handleStorageDelete');
   });
 
   it('firestore.rules enforces SEC-14 private/account, profileDetails/details, hidden age, no base64 media, and no public booking URLs', () => {

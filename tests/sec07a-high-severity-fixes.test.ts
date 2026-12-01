@@ -436,11 +436,12 @@ describe('Task 7A — Four High-Severity (P0) Security Fixes', () => {
   });
 
   // =========================================================================
-  // FINDING 2: Firebase Storage Rules, Lookup Budget, firebase.json & Emulator Tests
+  // FINDING 2: Firebase Storage Rules Blocker Resolution (Task 7A -> Task 7C)
   // =========================================================================
-  describe('Finding 2: Storage Rules Optimization, Emulator Config & Named-DB Emulator Tests', () => {
+  describe('Finding 2: Storage Rules Zero-Lookup Lockdown, Server Broker & Emulator Config', () => {
     const firebaseJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'firebase.json'), 'utf8'));
     const storageRules = fs.readFileSync(path.resolve(process.cwd(), 'storage.rules'), 'utf8');
+    const storageBroker = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/storageBroker.ts'), 'utf8');
     const storageEmulatorTest = fs.readFileSync(
       path.resolve(process.cwd(), 'tests/security/storage-rules-sec05-task5.emulator.test.ts'),
       'utf8'
@@ -454,39 +455,29 @@ describe('Task 7A — Four High-Severity (P0) Security Fixes', () => {
       expect(firebaseJson.emulators?.auth).toBeDefined();
     });
 
-    it('optimizes isStorageAdmin() in storage.rules to at most 1 firestore.exists + 1 firestore.get (down from 6 calls)', () => {
-      const adminFnMatch = storageRules.match(/function isStorageAdmin\(\) \{[\s\S]*?\n    \}/);
-      expect(adminFnMatch).toBeTruthy();
-      const adminFn = adminFnMatch![0];
-      const existsCalls = (adminFn.match(/firestore\.exists\(/g) || []).length;
-      const getCalls = (adminFn.match(/firestore\.get\(/g) || []).length;
-      expect(existsCalls).toBe(1);
-      expect(getCalls).toBe(1);
-      expect(adminFn).toContain('request.auth.token.email_verified == true');
-      expect(adminFn).toContain('isStorageAdminDataValid');
+    it('eliminates ALL cross-service Firestore lookups from storage.rules (resolving named-DB & 2-doc blockers)', () => {
+      const existsCalls = (storageRules.match(/firestore\.exists\(/g) || []).length;
+      const getCalls = (storageRules.match(/firestore\.get\(/g) || []).length;
+      expect(existsCalls).toBe(0);
+      expect(getCalls).toBe(0);
+      expect(storageRules).toContain('allow read, create, update, delete: if false;');
+      expect(storageRules).toContain('allow read, write: if false;');
     });
 
-    it('uses combined helpers for booking uploads and targets the canonical named Firestore database & accountLifecycle tombstones', () => {
-      expect(storageRules).toContain(DEFAULT_FIRESTORE_DATABASE_ID);
-      expect(storageRules).toContain('function canStorageUserUploadBooking()');
-      expect(storageRules).toContain('function isStorageUserEligibleForHostingDirect()');
-      expect(storageRules).toContain('function isStorageAccountDeleted()');
-      expect(storageRules).toContain("['deleted_by_admin', 'deleted_by_user', 'deletion_pending']");
-
-      // Verify the bookings match block calls canStorageUserUploadBooking() instead of chaining 4 separate lookup helpers
-      const bookingsMatch = storageRules.match(/match \/bookings\/\{userId\}\/\{fileName\} \{[\s\S]*?\n    \}/);
-      expect(bookingsMatch).toBeTruthy();
-      expect(bookingsMatch![0]).toContain('canStorageUserUploadBooking()');
+    it('enforces named Firestore DB authorization, admin verification, moderation, and accountLifecycle tombstones in storageBroker.ts', () => {
+      expect(storageBroker).toContain('DEFAULT_FIRESTORE_DATABASE_ID');
+      expect(storageBroker).toContain('verifyAdminInFirestoreRest');
+      expect(storageBroker).toContain('checkAccountLifecycleViaFirestoreRest');
+      expect(storageBroker).toContain('checkUserModerationViaFirestoreRest');
+      expect(storageBroker).toContain('resolveVerifiedActiveAdmin');
+      expect(storageBroker).toContain('verifyBookingFileMagicBytes');
     });
 
-    it('targets the named Firestore database and canonical accountLifecycle collection in storage-rules-sec05-task5.emulator.test.ts', () => {
-      expect(storageEmulatorTest).toContain('ai-studio-la3ib-c2efd6fd-7a67-4343-b3f5-86cd82af971d');
-      expect(storageEmulatorTest).toContain("'accountLifecycle'");
-      expect(storageEmulatorTest).not.toMatch(/['"]deletedAccounts['"]/);
-      expect(storageEmulatorTest).toContain('email_verified: true');
-      expect(storageEmulatorTest).toContain('deleted_by_admin');
-      expect(storageEmulatorTest).toContain('deleted_by_user');
-      expect(storageEmulatorTest).toContain('deletion_pending');
+    it('validates the zero-lookup locked-down storage.rules in storage-rules-sec05-task5.emulator.test.ts', () => {
+      expect(storageEmulatorTest).toContain('FIREBASE_STORAGE_EMULATOR_HOST');
+      expect(storageEmulatorTest).toContain('Zero-Lookup Full Deny-All Lockdown');
+      expect(storageEmulatorTest).toContain('bookings/${ALICE_UID}/existing_receipt.pdf');
+      expect(storageEmulatorTest).toContain('supportAttachments/${ALICE_UID}/existing_ticket.png');
     });
   });
 

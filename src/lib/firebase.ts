@@ -46,11 +46,6 @@ import {
 } from 'firebase/firestore';
 import { 
   getStorage, 
-  ref, 
-  uploadBytes, 
-  getDownloadURL,
-  getBlob,
-  deleteObject,
   type FirebaseStorage 
 } from 'firebase/storage';
 import rawAppletConfig from '../../firebase-applet-config.json';
@@ -114,17 +109,16 @@ import {
 import {
   UPLOAD_LIMITS_BYTES,
   validateUploadFile,
-  buildAvatarStoragePath,
-  buildBannerStoragePath,
-  buildVenuePhotoStoragePath,
-  buildBookingConfirmationStoragePath,
   isValidBookingStoragePath,
+  isValidSupportAttachmentStoragePath,
   isValidStorageResourceId,
   sanitizeDisplayFileName,
   extractLa3ibStoragePathFromUrl,
   isSafeProfileImageUrl,
   isSafeBannerImageUrl,
-  sanitizeRenderableImageUrl
+  isSafeVenueImageUrl,
+  sanitizeRenderableImageUrl,
+  type UploadAssetCategory
 } from './storageSecurity';
 import {
   isAdminRegistryRecordActive,
@@ -2171,32 +2165,136 @@ export function compressImageClient(file: File, maxDim = 400, quality = 0.82): P
   });
 }
 
+async function getBrokerIdToken(user: { getIdToken?: () => Promise<string> } | null | undefined): Promise<string> {
+  if (!user || typeof user.getIdToken !== 'function') {
+    throw new Error('Authentication session required. Please sign in again.');
+  }
+  const token = await user.getIdToken();
+  if (!token || typeof token !== 'string') {
+    throw new Error('Authentication session required. Please sign in again.');
+  }
+  return token;
+}
+
+interface BrokerUploadResponse {
+  success: boolean;
+  category?: UploadAssetCategory;
+  storagePath?: string;
+  downloadUrl?: string;
+  attachmentUrl?: string;
+  fileName?: string;
+  mimeType?: string;
+  contentType?: string;
+  sizeBytes?: number;
+  error?: string;
+}
+
+async function brokerUploadBinary(params: {
+  category: UploadAssetCategory;
+  targetId: string;
+  fileName?: string;
+  contentType: string;
+  payload: Blob;
+  idToken: string;
+  deferReplace?: boolean;
+}): Promise<BrokerUploadResponse> {
+  const safeHeaderFileName = sanitizeDisplayFileName(params.fileName, 'upload');
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${params.idToken}`,
+    'Content-Type': params.contentType,
+    'X-Storage-Category': params.category,
+    'X-Storage-Target-Id': params.targetId,
+    'X-Storage-File-Name': safeHeaderFileName
+  };
+  if (params.deferReplace) {
+    headers['X-Storage-Defer-Replace'] = 'true';
+  }
+  const res = await fetch('/api/storage/upload', {
+    method: 'POST',
+    headers,
+    body: params.payload
+  });
+
+  const data = (await res.json().catch(() => null)) as BrokerUploadResponse | null;
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Storage upload failed (HTTP ${res.status}).`);
+  }
+  return data;
+}
+
+async function brokerDeleteStoragePath(storagePath: string, idToken: string): Promise<void> {
+  const res = await fetch('/api/storage/delete', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ storagePath })
+  });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(data?.error || `Storage delete failed (HTTP ${res.status}).`);
+  }
+}
+
+async function brokerDownloadPrivateBlob(
+  storagePath: string,
+  idToken: string
+): Promise<{ blob: Blob; objectUrl: string; revoke: () => void }> {
+  const res = await fetch(`/api/storage/download?path=${encodeURIComponent(storagePath)}`, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${idToken}`
+    }
+  });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(data?.error || `Unable to retrieve private file (HTTP ${res.status}).`);
+  }
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  return {
+    blob,
+    objectUrl,
+    revoke: () => {
+      try {
+        URL.revokeObjectURL(objectUrl);
+      } catch {}
+    }
+  };
+}
+
 /**
- * Best-effort cleanup for a user-owned Storage object (by Storage path or La3ib download URL).
- * Used to clean up orphaned files if a subsequent Firestore profile write fails.
+ * Best-effort cleanup for a user-owned Storage object (by Storage path, `/api/storage/public/...`,
+ * or legacy La3ib download URL). Routed strictly through Server-Brokered `/api/storage/delete`.
  */
 export async function deleteUserStorageObject(storagePathOrUrl: string): Promise<void> {
-  if (!storageInstance || !storagePathOrUrl) return;
+  if (!storagePathOrUrl) return;
   const currentAuthUser = authInstance?.currentUser;
   if (!currentAuthUser?.uid) return;
 
-  const objectPath = storagePathOrUrl.startsWith('https://')
-    ? extractLa3ibStoragePathFromUrl(storagePathOrUrl)
-    : storagePathOrUrl;
+  const trimmed = storagePathOrUrl.trim();
+  const objectPath =
+    trimmed.startsWith('https://') || trimmed.startsWith('/api/storage/')
+      ? extractLa3ibStoragePathFromUrl(trimmed)
+      : trimmed;
   if (!objectPath || !objectPath.startsWith(`users/${currentAuthUser.uid}/`)) {
     return;
   }
   try {
-    await deleteObject(ref(storageInstance, objectPath));
+    const idToken = await getBrokerIdToken(currentAuthUser);
+    await brokerDeleteStoragePath(objectPath, idToken);
   } catch (err) {
     console.warn('[Storage Cleanup] Notice deleting orphaned user image:', err);
   }
 }
 
 /**
- * SEC-05 & SEC-21: Securely uploads a user profile avatar to Firebase Storage.
+ * SEC-05, SEC-21 & Option A: Securely uploads a user profile avatar via Server-Brokered `/api/storage/upload`.
  * - Strictly validates real File.type MIME (JPEG, PNG, WebP only) and size.
- * - Strictly enforces authenticated ownership (`auth.currentUser.uid === userId`).
+ * - Compresses client-side to 400px JPEG (<= 512KB stored limit) for $0 Cloudflare D1 efficiency.
+ * - Strictly enforces authenticated ownership (`auth.currentUser.uid === userId`) client-side and server-side.
+ * - Server automatically cleans up prior avatar objects for the user after the new upload succeeds.
  * - NEVER falls back to storing base64 data URLs in Firestore or Firebase Auth `photoURL`.
  */
 export async function uploadUserProfilePicture(file: File, userId: string): Promise<string> {
@@ -2214,11 +2312,7 @@ export async function uploadUserProfilePicture(file: File, userId: string): Prom
     throw new Error(validation.error || 'Invalid file type. Only JPEG, PNG, and WebP images are supported.');
   }
 
-  if (!storageInstance) {
-    throw new Error('Image upload service is currently unavailable. Please try again later.');
-  }
-
-  // 1. Optimize image client-side for fast loading and Storage size compliance
+  // 1. Optimize image client-side for fast loading and D1 free-tier size compliance
   let uploadBlob: Blob = file;
   let uploadMime = validation.normalizedMime || 'image/jpeg';
   try {
@@ -2232,32 +2326,43 @@ export async function uploadUserProfilePicture(file: File, userId: string): Prom
   }
 
   if (uploadBlob.size <= 0 || uploadBlob.size > UPLOAD_LIMITS_BYTES.avatar.maxStoredBytes) {
-    throw new Error('Profile image exceeds the 5MB storage limit. Please choose a smaller image.');
+    throw new Error('Profile image exceeds the 512KB storage limit. Please choose a smaller image.');
   }
 
-  // 2. Upload strictly to controlled user-owned Storage path (no base64 fallback!)
-  const storagePath = buildAvatarStoragePath(effectiveUserId);
-  const storageRef = ref(storageInstance, storagePath);
-
-  let downloadUrl: string;
+  // 2. Upload strictly through Server-Brokered Storage API (no base64 fallback!)
+  const idToken = await getBrokerIdToken(currentAuthUser);
+  let uploadRes: BrokerUploadResponse;
   try {
-    const uploadResult = await uploadBytes(storageRef, uploadBlob, {
-      contentType: uploadMime
+    uploadRes = await brokerUploadBinary({
+      category: 'avatar',
+      targetId: effectiveUserId,
+      fileName: file.name,
+      contentType: uploadMime,
+      payload: uploadBlob,
+      idToken
     });
-    downloadUrl = await getDownloadURL(uploadResult.ref);
   } catch (storageErr) {
-    console.error('[Avatar Upload] Firebase Storage upload failed:', storageErr);
+    console.error('[Avatar Upload] Server-brokered Storage upload failed:', storageErr);
     throw new Error('Could not upload your profile picture. Your previous photo was kept—please try again.');
   }
 
+  const downloadUrl = uploadRes.downloadUrl || '';
   if (!isSafeProfileImageUrl(downloadUrl)) {
-    await deleteObject(storageRef).catch(() => {});
+    if (uploadRes.storagePath) {
+      await brokerDeleteStoragePath(uploadRes.storagePath, idToken).catch(() => {});
+    }
     throw new Error('Uploaded profile picture URL failed security verification.');
   }
 
-  // 3. Sync Auth profile photoURL strictly with the verified Storage HTTPS URL (never a data URL)
+  // 3. Sync Auth profile photoURL (convert relative same-origin path to absolute origin URL for Firebase Auth)
   try {
-    await updateProfile(currentAuthUser, { photoURL: downloadUrl });
+    const authPhotoUrl =
+      downloadUrl.startsWith('/') &&
+      typeof window !== 'undefined' &&
+      /^https?:\/\//i.test(window.location?.origin || '')
+        ? `${window.location.origin}${downloadUrl}`
+        : downloadUrl;
+    await updateProfile(currentAuthUser, { photoURL: authPhotoUrl });
   } catch (authProfileErr) {
     console.warn('[Avatar Upload] Notice updating auth profile photoURL:', authProfileErr);
   }
@@ -2266,15 +2371,12 @@ export async function uploadUserProfilePicture(file: File, userId: string): Prom
 }
 
 /**
- * SEC-05 & SEC-21: Securely uploads a venue photo to `/venues/{venueId}/{safeName}`.
- * - Strictly requires authenticated verified administrator.
- * - Validates `venueId` (prevents path traversal) and real `file.type` MIME (JPEG, PNG, WebP <= 10MB).
- * - Derives file extension strictly from validated MIME type (never trusts `file.name` extension).
+ * SEC-05, SEC-21 & Option A: Securely uploads a venue photo via Server-Brokered `/api/storage/upload`.
+ * - Strictly requires authenticated verified administrator (enforced both client-side and server-side against named DB).
+ * - Validates `venueId` (prevents path traversal) and real `file.type` MIME (JPEG, PNG, WebP).
+ * - Compresses client-side to 1400px JPEG when oversized so stored files stay compact (<= 1.5MB) in Cloudflare D1.
  */
 export async function uploadVenuePhoto(file: File, venueId: string): Promise<string> {
-  if (!storageInstance) {
-    throw new Error('Firebase Storage is not configured.');
-  }
   const currentAuthUser = authInstance?.currentUser;
   if (!currentAuthUser?.uid) {
     throw new Error('Unauthorized: Administrator sign-in is required to upload venue photos.');
@@ -2289,23 +2391,53 @@ export async function uploadVenuePhoto(file: File, venueId: string): Promise<str
 
   const validation = validateUploadFile(file, 'venue');
   if (!validation.valid || !validation.normalizedMime) {
-    throw new Error(validation.error || 'Invalid venue photo. Only JPEG, PNG, and WebP images under 10MB are allowed.');
+    throw new Error(validation.error || 'Invalid venue photo. Only JPEG, PNG, and WebP images are allowed.');
   }
 
-  const storagePath = buildVenuePhotoStoragePath(venueId, validation.normalizedMime);
-  const storageRef = ref(storageInstance, storagePath);
-  const uploadResult = await uploadBytes(storageRef, file, {
-    contentType: validation.normalizedMime
+  let uploadBlob: Blob = file;
+  let uploadMime = validation.normalizedMime;
+  if (file.size > 400 * 1024) {
+    try {
+      const optimizedData = await compressImageClient(file, 1400, 0.82);
+      if (optimizedData.blob && optimizedData.blob.size > 0 && optimizedData.blob.size < file.size) {
+        uploadBlob = optimizedData.blob;
+        uploadMime = optimizedData.blob.type === 'image/jpeg' ? 'image/jpeg' : uploadMime;
+      }
+    } catch (err) {
+      console.warn('[Venue Upload] Compression notice, validating original file:', err);
+    }
+  }
+
+  if (uploadBlob.size <= 0 || uploadBlob.size > UPLOAD_LIMITS_BYTES.venue.maxStoredBytes) {
+    throw new Error('Venue photo exceeds the 1.5MB storage limit. Please choose a smaller image.');
+  }
+
+  const idToken = await getBrokerIdToken(currentAuthUser);
+  const uploadRes = await brokerUploadBinary({
+    category: 'venue',
+    targetId: venueId,
+    fileName: file.name,
+    contentType: uploadMime,
+    payload: uploadBlob,
+    idToken
   });
-  return await getDownloadURL(uploadResult.ref);
+
+  const downloadUrl = uploadRes.downloadUrl || '';
+  if (!isSafeVenueImageUrl(downloadUrl)) {
+    if (uploadRes.storagePath) {
+      await brokerDeleteStoragePath(uploadRes.storagePath, idToken).catch(() => {});
+    }
+    throw new Error('Uploaded venue photo URL failed security verification.');
+  }
+  return downloadUrl;
 }
 
 /**
- * SEC-05 & SEC-21: Uploads a profile banner image (JPEG, PNG, WebP) to Firebase Storage
- * and atomically updates `/users/{uid}.bannerUrl`.
+ * SEC-05, SEC-21 & Option A: Uploads a profile banner image (JPEG, PNG, WebP) via Server-Brokered
+ * `/api/storage/upload` and atomically updates `/users/{uid}.bannerUrl`.
  * - NEVER falls back to storing base64 data URLs in Firestore.
- * - Cleans up the newly uploaded Storage file via `deleteObject` if the Firestore update fails,
- *   preserving the user's previous valid banner.
+ * - Uses deferred replacement cleanup: if Firestore update fails, rolls back the new upload and
+ *   preserves the previous banner; once Firestore succeeds, automatically deletes the old banner from D1.
  */
 export async function uploadUserBanner(file: File, userId: string): Promise<string> {
   const currentAuthUser = authInstance?.currentUser;
@@ -2322,11 +2454,21 @@ export async function uploadUserBanner(file: File, userId: string): Promise<stri
     throw new Error(validation.error || 'Invalid file type. Only JPEG, PNG, and WebP images are supported.');
   }
 
-  if (!storageInstance) {
-    throw new Error('Image upload service is currently unavailable. Please try again later.');
+  // Capture existing banner URL so we can delete it after Firestore commits the replacement
+  let previousBannerUrl = '';
+  if (dbInstance && effectiveUserId !== 'guest') {
+    try {
+      const existingSnap = await getDoc(doc(dbInstance, 'users', effectiveUserId));
+      const existingData = existingSnap.exists() ? existingSnap.data() : null;
+      if (existingData && typeof existingData.bannerUrl === 'string') {
+        previousBannerUrl = existingData.bannerUrl;
+      }
+    } catch {
+      // Non-fatal
+    }
   }
 
-  // Compress banner horizontally (1200px max width, 0.82 quality)
+  // Compress banner horizontally (1200px max width, 0.82 quality) for D1 free-tier compliance
   let uploadBlob: Blob = file;
   let uploadMime = validation.normalizedMime || 'image/jpeg';
   try {
@@ -2340,25 +2482,31 @@ export async function uploadUserBanner(file: File, userId: string): Promise<stri
   }
 
   if (uploadBlob.size <= 0 || uploadBlob.size > UPLOAD_LIMITS_BYTES.banner.maxStoredBytes) {
-    throw new Error('Banner image exceeds the 8MB storage limit. Please choose a smaller image.');
+    throw new Error('Banner image exceeds the 1MB storage limit. Please choose a smaller image.');
   }
 
-  const storagePath = buildBannerStoragePath(effectiveUserId);
-  const storageRef = ref(storageInstance, storagePath);
-
-  let finalBannerUrl: string;
+  const idToken = await getBrokerIdToken(currentAuthUser);
+  let uploadRes: BrokerUploadResponse;
   try {
-    const uploadResult = await uploadBytes(storageRef, uploadBlob, {
-      contentType: uploadMime
+    uploadRes = await brokerUploadBinary({
+      category: 'banner',
+      targetId: effectiveUserId,
+      fileName: file.name,
+      contentType: uploadMime,
+      payload: uploadBlob,
+      idToken,
+      deferReplace: true
     });
-    finalBannerUrl = await getDownloadURL(uploadResult.ref);
   } catch (storageErr) {
-    console.error('[Banner Upload] Firebase Storage upload failed:', storageErr);
+    console.error('[Banner Upload] Server-brokered Storage upload failed:', storageErr);
     throw new Error('Could not upload your profile banner. Your previous banner was kept—please try again.');
   }
 
+  const finalBannerUrl = uploadRes.downloadUrl || '';
   if (!isSafeBannerImageUrl(finalBannerUrl)) {
-    await deleteObject(storageRef).catch(() => {});
+    if (uploadRes.storagePath) {
+      await brokerDeleteStoragePath(uploadRes.storagePath, idToken).catch(() => {});
+    }
     throw new Error('Uploaded banner URL failed security verification.');
   }
 
@@ -2370,26 +2518,40 @@ export async function uploadUserBanner(file: File, userId: string): Promise<stri
         updatedAt: new Date().toISOString()
       });
     } catch (dbErr) {
-      // Roll back uploaded file so no orphaned Storage object remains if Firestore rejects the write
-      await deleteObject(storageRef).catch(() => {});
+      // Roll back uploaded file via /api/storage/delete so no orphaned Storage object remains
+      if (uploadRes.storagePath) {
+        await brokerDeleteStoragePath(uploadRes.storagePath, idToken).catch(() => {});
+      }
       console.error('[Banner Upload] Failed updating user doc bannerUrl; cleaned up uploaded file:', dbErr);
       throw new Error('Could not save your new banner right now. Your previous banner was kept—please try again.');
     }
+  }
+
+  // Best-effort cleanup of the replaced banner from D1 after Firestore commit succeeds
+  if (previousBannerUrl && previousBannerUrl !== finalBannerUrl) {
+    await deleteUserStorageObject(previousBannerUrl).catch(() => {});
   }
 
   return finalBannerUrl;
 }
 
 /**
- * Removes custom banner from user profile, returning them to the default brand banner.
+ * Removes custom banner from user profile, returning them to the default brand banner
+ * and automatically cleaning up the stored banner file from D1.
  */
 export async function removeUserBanner(userId: string): Promise<void> {
   const currentAuthUser = authInstance?.currentUser;
   const effectiveUserId = currentAuthUser?.uid || userId;
 
+  let previousBannerUrl = '';
   if (dbInstance && effectiveUserId && effectiveUserId !== 'guest') {
     try {
       const userDocRef = doc(dbInstance, 'users', effectiveUserId);
+      const existingSnap = await getDoc(userDocRef);
+      const existingData = existingSnap.exists() ? existingSnap.data() : null;
+      if (existingData && typeof existingData.bannerUrl === 'string') {
+        previousBannerUrl = existingData.bannerUrl;
+      }
       await updateDoc(userDocRef, {
         bannerUrl: '',
         updatedAt: new Date().toISOString()
@@ -2397,6 +2559,10 @@ export async function removeUserBanner(userId: string): Promise<void> {
     } catch (dbErr) {
       console.warn('[Banner Removal] Notice updating user doc bannerUrl:', dbErr);
     }
+  }
+
+  if (previousBannerUrl) {
+    await deleteUserStorageObject(previousBannerUrl).catch(() => {});
   }
 }
 
@@ -8654,11 +8820,12 @@ export async function fetchGameWamdDetailsFromFirestore(gameId: string): Promise
 }
 
 /**
- * SEC-05 & SEC-21: Uploads a private user booking confirmation document (JPEG, PNG, WebP, PDF <= 10MB)
- * to Firebase Storage under `/bookings/{userId}/{safeFileName}`.
- * - Strictly validates ownership (`auth.currentUser.uid === userId`), real MIME type, and size.
- * - NEVER calls `getDownloadURL()` and NEVER creates/returns a permanent public bearer-token URL!
- * - Callers store ONLY `storagePath` and retrieve the file via authenticated `fetchPrivateBookingConfirmationBlob`.
+ * SEC-05 & SEC-21 (Option A): Uploads a private user booking confirmation document (JPEG, PNG, WebP, PDF <= 5MB)
+ * through the Server-Brokered Cloudflare D1 Storage API (`POST /api/storage/upload`, category `booking`).
+ * - Server verifies Firebase ID token, real-time named-DB moderation/lifecycle state, MIME, size, quotas, and magic bytes.
+ * - Object is persisted privately (`is_private = 1`) under `bookings/{userId}/{safeFileName}`.
+ * - NEVER returns a public URL; callers store ONLY `storagePath` and retrieve via authenticated
+ *   `fetchPrivateBookingConfirmationBlob` (`/api/storage/download`).
  */
 export async function uploadBookingConfirmation(
   file: File,
@@ -8676,80 +8843,96 @@ export async function uploadBookingConfirmation(
   const validation = validateUploadFile(file, 'booking');
   if (!validation.valid || !validation.normalizedMime) {
     throw new Error(
-      validation.error || 'Unsupported booking format. Only JPEG, PNG, WebP, and PDF files up to 10MB are allowed.'
+      validation.error || 'Unsupported booking format. Only JPEG, PNG, WebP, and PDF files up to 5MB are allowed.'
     );
   }
 
-  if (!storageInstance) {
-    throw new Error('Booking document storage service is currently unavailable. Please try again later.');
+  // Compress large raster booking images to conserve D1 free-tier quota (leave PDFs untouched)
+  let uploadBlob: Blob = file;
+  let uploadMime = validation.normalizedMime;
+  if (uploadMime !== 'application/pdf' && file.size > 1024 * 1024) {
+    try {
+      const optimized = await compressImageClient(file, 1600, 0.85);
+      if (optimized.blob && optimized.blob.size > 0 && optimized.blob.size < file.size) {
+        uploadBlob = optimized.blob;
+        uploadMime = optimized.blob.type === 'image/jpeg' ? 'image/jpeg' : uploadMime;
+      }
+    } catch {
+      // Fall back to original image if canvas compression is unavailable
+    }
   }
 
-  const storagePath = buildBookingConfirmationStoragePath(effectiveUid, validation.normalizedMime);
-  const storageRef = ref(storageInstance, storagePath);
-  await uploadBytes(storageRef, file, { contentType: validation.normalizedMime });
+  if (uploadBlob.size <= 0 || uploadBlob.size > UPLOAD_LIMITS_BYTES.booking.maxStoredBytes) {
+    throw new Error('Booking document exceeds the 5MB storage limit. Please choose a smaller file.');
+  }
+
+  const idToken = await getBrokerIdToken(currentAuthUser);
+  const uploaded = await brokerUploadBinary({
+    category: 'booking',
+    targetId: effectiveUid,
+    fileName: file.name,
+    contentType: uploadMime,
+    payload: uploadBlob,
+    idToken
+  });
+
+  if (!uploaded.storagePath || !isValidBookingStoragePath(uploaded.storagePath, effectiveUid)) {
+    throw new Error('Server returned an unexpected private booking document path.');
+  }
 
   return {
-    storagePath,
-    fileName: sanitizeDisplayFileName(file.name, 'booking_confirmation'),
-    mimeType: validation.normalizedMime
+    storagePath: uploaded.storagePath,
+    fileName: uploaded.fileName || sanitizeDisplayFileName(file.name, 'booking_confirmation'),
+    mimeType: uploaded.mimeType || uploadMime
   };
 }
 
 /**
- * SEC-05: Retrieves a private booking confirmation document through the authenticated Firebase Storage SDK
- * (`getBlob`), respecting `storage.rules` owner/admin authorization without ever exposing permanent token URLs.
+ * SEC-05 (Option A): Retrieves a private booking confirmation document through the authenticated
+ * Server-Brokered Storage API (`GET /api/storage/download`), enforcing real-time owner/admin
+ * authorization against the named Firestore database without ever exposing public URLs.
  * Callers MUST invoke `revoke()` when done rendering to free the temporary browser object URL.
  */
 export async function fetchPrivateBookingConfirmationBlob(
   storagePath: string
 ): Promise<{ blob: Blob; objectUrl: string; revoke: () => void }> {
-  if (!storageInstance) {
-    throw new Error('Firebase Storage is not configured.');
-  }
-  if (!authInstance?.currentUser?.uid) {
+  const currentAuthUser = authInstance?.currentUser;
+  if (!currentAuthUser?.uid) {
     throw new Error('Authentication required to view private booking documents.');
   }
   if (!isValidBookingStoragePath(storagePath)) {
     throw new Error('Invalid private booking document storage path.');
   }
 
-  const storageRef = ref(storageInstance, storagePath);
-  const blob = await getBlob(storageRef);
-  const objectUrl = URL.createObjectURL(blob);
-  return {
-    blob,
-    objectUrl,
-    revoke: () => {
-      try {
-        URL.revokeObjectURL(objectUrl);
-      } catch {}
-    }
-  };
+  const idToken = await getBrokerIdToken(currentAuthUser);
+  return brokerDownloadPrivateBlob(storagePath, idToken);
 }
 
 /**
- * Deletes a private booking confirmation document from Firebase Storage if present.
- * Strictly validates the booking path to prevent arbitrary path deletion.
+ * Deletes a private booking confirmation document through the Server-Brokered Storage API
+ * (`POST /api/storage/delete`). Strictly validates the booking path before calling the server.
  */
 export async function deleteBookingConfirmation(storagePath: string): Promise<void> {
-  if (!storageInstance || !storagePath) return;
+  const currentAuthUser = authInstance?.currentUser;
+  if (!currentAuthUser?.uid || !storagePath) return;
   if (!isValidBookingStoragePath(storagePath)) {
     console.warn('[Storage] Rejected unsafe booking deletion path:', storagePath);
     return;
   }
   try {
-    const storageRef = ref(storageInstance, storagePath);
-    await deleteObject(storageRef);
+    const idToken = await getBrokerIdToken(currentAuthUser);
+    await brokerDeleteStoragePath(storagePath, idToken);
   } catch (err) {
     console.warn('[Storage] Notice deleting booking confirmation:', err);
   }
 }
 
 /**
- * SEC-15: Securely uploads a support ticket image attachment (JPEG, PNG, or WebP only, <= 5MB)
- * to Firebase Storage under `/supportAttachments/{userId}/{fileName}` with strict validation,
- * falling back cleanly to a compressed raster data URI when Storage is unavailable.
- * Never accepts SVG, HTML, or untrusted external URLs.
+ * SEC-15 (Option A): Securely uploads a private support ticket image attachment (JPEG, PNG, or WebP <= 5MB input,
+ * compressed to <= 1MB stored) through the Server-Brokered Cloudflare D1 Storage API (`POST /api/storage/upload`,
+ * category `support`), falling back cleanly to a bounded compressed raster data URI when offline.
+ * Private support objects are retrieved strictly via authenticated `fetchPrivateSupportAttachmentBlob`
+ * (`/api/storage/download`). Never accepts SVG, HTML, or untrusted external URLs.
  */
 export async function uploadSupportAttachment(
   userId: string,
@@ -8764,7 +8947,8 @@ export async function uploadSupportAttachment(
     throw new Error('Each support image attachment must be under 5MB.');
   }
 
-  const effectiveUid = authInstance?.currentUser?.uid || userId;
+  const currentAuthUser = authInstance?.currentUser;
+  const effectiveUid = currentAuthUser?.uid || userId;
   const cleanName = (file.name || 'screenshot.jpg').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
   const attId = `att_${Date.now()}_${index}_${Math.random().toString(36).substring(2, 6)}`;
 
@@ -8772,21 +8956,45 @@ export async function uploadSupportAttachment(
   let resolvedType = mimeType;
   let resolvedSize = file.size;
 
-  if (storageInstance && effectiveUid && effectiveUid !== 'guest_user') {
+  if (currentAuthUser?.uid && effectiveUid && effectiveUid !== 'guest_user') {
     try {
-      const storagePath = `supportAttachments/${effectiveUid}/${attId}_${cleanName}`;
-      const storageRef = ref(storageInstance, storagePath);
-      await uploadBytes(storageRef, file, { contentType: mimeType });
-      const downloadUrl = await getDownloadURL(storageRef);
-      const check = validateSupportAttachment(
-        { id: attId, name: cleanName, url: downloadUrl, size: file.size, type: mimeType },
-        effectiveUid
-      );
-      if (check.valid) {
-        resolvedUrl = downloadUrl;
+      let uploadBlob: Blob = file;
+      let uploadMime = mimeType;
+      if (file.size > 400 * 1024) {
+        try {
+          const optimized = await compressImageClient(file, 1200, 0.82);
+          if (optimized.blob && optimized.blob.size > 0 && optimized.blob.size < file.size) {
+            uploadBlob = optimized.blob;
+            uploadMime = optimized.blob.type === 'image/jpeg' ? 'image/jpeg' : uploadMime;
+          }
+        } catch {
+          // Proceed with original if canvas compression is unavailable
+        }
+      }
+
+      if (uploadBlob.size > 0 && uploadBlob.size <= UPLOAD_LIMITS_BYTES.support.maxStoredBytes) {
+        const idToken = await getBrokerIdToken(currentAuthUser);
+        const uploaded = await brokerUploadBinary({
+          category: 'support',
+          targetId: effectiveUid,
+          fileName: cleanName,
+          contentType: uploadMime,
+          payload: uploadBlob,
+          idToken
+        });
+        const candidateUrl = uploaded.attachmentUrl || '';
+        const check = validateSupportAttachment(
+          { id: attId, name: cleanName, url: candidateUrl, size: uploadBlob.size, type: uploadMime },
+          effectiveUid
+        );
+        if (check.valid && candidateUrl) {
+          resolvedUrl = candidateUrl;
+          resolvedType = uploadMime;
+          resolvedSize = uploadBlob.size;
+        }
       }
     } catch (storageErr) {
-      console.warn('[Storage] Support attachment upload fell back to compressed raster image:', storageErr);
+      console.warn('[Storage] Support attachment broker upload fell back to compressed raster image:', storageErr);
     }
   }
 
@@ -8815,3 +9023,29 @@ export async function uploadSupportAttachment(
 
   return attachment;
 }
+
+/**
+ * SEC-15 (Task 7C): Retrieves a private support ticket attachment image through the authenticated
+ * Server-Brokered Storage API (`GET /api/storage/download`), enforcing real-time owner/admin
+ * authorization against the named Firestore database without ever exposing public token URLs.
+ * Callers MUST invoke `revoke()` when done rendering to free the temporary browser object URL.
+ */
+export async function fetchPrivateSupportAttachmentBlob(
+  storagePathOrUrl: string
+): Promise<{ blob: Blob; objectUrl: string; revoke: () => void }> {
+  const currentAuthUser = authInstance?.currentUser;
+  if (!currentAuthUser?.uid) {
+    throw new Error('Authentication required to view private support attachments.');
+  }
+  const normalizedPath = isValidSupportAttachmentStoragePath(storagePathOrUrl)
+    ? storagePathOrUrl
+    : extractLa3ibStoragePathFromUrl(storagePathOrUrl);
+
+  if (!normalizedPath || !isValidSupportAttachmentStoragePath(normalizedPath)) {
+    throw new Error('Invalid private support attachment storage reference.');
+  }
+
+  const idToken = await getBrokerIdToken(currentAuthUser);
+  return brokerDownloadPrivateBlob(normalizedPath, idToken);
+}
+

@@ -1651,7 +1651,7 @@ export const CreateGameModal: React.FC = () => {
                       {t('Click or drag booking confirmation here', 'انقر أو اسحب تأكيد الحجز هنا')}
                     </p>
                     <p className="text-[10px] text-slate-500 dark:text-[#B9C9E0]/70">
-                      {t('JPG, PNG, WebP or PDF (Max 10MB)', 'JPG, PNG, WebP أو PDF (الحد الأقصى 10 ميجابايت)')}
+                      {t('JPG, PNG, WebP or PDF (Max 5MB)', 'JPG, PNG, WebP أو PDF (الحد الأقصى 5 ميجابايت)')}
                     </p>
                   </div>
                 )}

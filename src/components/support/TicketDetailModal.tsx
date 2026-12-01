@@ -37,6 +37,7 @@ import {
   type SupportTicketStatus
 } from '../../types';
 import { SupportModalPortal } from './SupportModalPortal';
+import { SecureAttachmentImage } from './SecureAttachmentImage';
 
 interface TicketDetailModalProps {
   isOpen: boolean;
@@ -343,7 +344,7 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
                                 onClick={() => setPreviewImageUrl(att.url)}
                                 className="group relative rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 aspect-video bg-slate-100 dark:bg-slate-800 cursor-pointer"
                               >
-                                <img src={att.url} alt={att.name} className="w-full h-full object-cover group-hover:scale-105 transition-transform" />
+                                <SecureAttachmentImage url={att.url} alt={att.name} className="w-full h-full object-cover group-hover:scale-105 transition-transform" />
                                 <div className="absolute inset-0 bg-black/20 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
                                   <ExternalLink className="w-4 h-4 text-white" />
                                 </div>
@@ -391,7 +392,7 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
             <div className="flex items-center gap-2 mb-2">
               {attachments.map(att => (
                 <div key={att.id} className="relative group w-14 h-14 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700">
-                  <img src={att.url} alt={att.name} className="w-full h-full object-cover" />
+                  <SecureAttachmentImage url={att.url} alt={att.name} className="w-full h-full object-cover" />
                   <button
                     type="button"
                     onClick={() => setAttachments(prev => prev.filter(a => a.id !== att.id))}
@@ -494,7 +495,7 @@ export const TicketDetailModal: React.FC<TicketDetailModalProps> = ({
           onClick={() => setPreviewImageUrl(null)}
         >
           <div className="relative max-w-3xl max-h-[90vh]">
-            <img src={previewImageUrl} alt="Attachment Preview" className="max-w-full max-h-[85vh] rounded-2xl object-contain shadow-2xl" />
+            <SecureAttachmentImage url={previewImageUrl} alt="Attachment Preview" className="max-w-full max-h-[85vh] rounded-2xl object-contain shadow-2xl" />
             <button
               type="button"
               onClick={() => setPreviewImageUrl(null)}

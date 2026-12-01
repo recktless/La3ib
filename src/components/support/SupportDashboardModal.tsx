@@ -33,6 +33,7 @@ import {
   type SupportTicketCategory
 } from '../../types';
 import { SupportModalPortal } from './SupportModalPortal';
+import { SecureAttachmentImage } from './SecureAttachmentImage';
 
 interface SupportDashboardModalProps {
   isOpen: boolean;
@@ -70,6 +71,7 @@ export const SupportDashboardModal: React.FC<SupportDashboardModalProps> = ({
   const [isLoadingMessages, setIsLoadingMessages] = useState(false);
   const [replyContent, setReplyContent] = useState('');
   const [isSendingReply, setIsSendingReply] = useState(false);
+  const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
   const [replyTargetStatus, setReplyTargetStatus] = useState<SupportTicketStatus>('waiting_for_user');
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
@@ -540,15 +542,14 @@ export const SupportDashboardModal: React.FC<SupportDashboardModalProps> = ({
                               {msg.attachments
                                 .filter(att => isSafeRenderableAttachmentUrl(att.url))
                                 .map(att => (
-                                  <a 
-                                    key={att.id} 
-                                    href={att.url} 
-                                    target="_blank" 
-                                    rel="noopener noreferrer" 
-                                    className="w-16 h-12 rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 block"
+                                  <button
+                                    key={att.id}
+                                    type="button"
+                                    onClick={() => setPreviewImageUrl(att.url)}
+                                    className="w-16 h-12 rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 block cursor-pointer"
                                   >
-                                    <img src={att.url} alt={att.name} className="w-full h-full object-cover" />
-                                  </a>
+                                    <SecureAttachmentImage url={att.url} alt={att.name} className="w-full h-full object-cover" />
+                                  </button>
                                 ))}
                             </div>
                           )}
@@ -617,6 +618,27 @@ export const SupportDashboardModal: React.FC<SupportDashboardModalProps> = ({
           </div>
         </div>
       </div>
+      {previewImageUrl && isSafeRenderableAttachmentUrl(previewImageUrl) && (
+        <div
+          className="fixed inset-0 z-[80] bg-black/85 flex items-center justify-center p-4 cursor-pointer"
+          onClick={() => setPreviewImageUrl(null)}
+        >
+          <div className="relative max-w-3xl max-h-[90vh]">
+            <SecureAttachmentImage
+              url={previewImageUrl}
+              alt="Attachment Preview"
+              className="max-w-full max-h-[85vh] rounded-2xl object-contain shadow-2xl"
+            />
+            <button
+              type="button"
+              onClick={() => setPreviewImageUrl(null)}
+              className="absolute top-2 right-2 p-2 rounded-xl bg-slate-900/80 text-white hover:bg-black transition-colors"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+      )}
     </SupportModalPortal>
   );
 };

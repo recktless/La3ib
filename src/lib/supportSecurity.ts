@@ -65,14 +65,51 @@ export interface SupportValidationResult<T> {
 }
 
 /**
- * Validates that a URL is a trusted Firebase Storage download URL strictly scoped to
- * `supportAttachments/{uid}/{safeFileName}` inside the La3ib Firebase project bucket.
+ * Validates that a URL is a trusted private support attachment reference strictly scoped to
+ * `supportAttachments/{uid}/{safeFileName}`:
+ * 1. Canonical Option A Server-Brokered D1 reference:
+ *    `/api/storage/download?path=supportAttachments%2F{uid}%2F{safeFileName}`
+ *    (or `https://(www.)?la3ibkw.com/api/storage/download?path=...`)
+ * 2. Legacy Firebase Storage URL scoped to La3ib's project bucket.
  *
- * When `expectedUploaderUid` is provided, rejects URLs pointing to another user's Storage folder.
+ * When `expectedUploaderUid` is provided, rejects URLs pointing to another user's folder.
  */
 export function isTrustedSupportStorageUrl(url: string, expectedUploaderUid?: string): boolean {
   if (typeof url !== 'string' || url.length === 0 || url.length > 2048) return false;
   if (/[\s\u0000-\u001f]/.test(url)) return false;
+
+  const validateSupportObjectPath = (decodedObjectPath: string): boolean => {
+    if (!decodedObjectPath || decodedObjectPath.includes('..') || decodedObjectPath.includes('\\') || decodedObjectPath.includes('%')) {
+      return false;
+    }
+    const segments = decodedObjectPath.split('/');
+    if (segments.length !== 3 || segments[0] !== 'supportAttachments') {
+      return false;
+    }
+    const [, pathUid, fileName] = segments;
+    if (!VALID_UID_RE.test(pathUid) || !SAFE_STORAGE_FILE_RE.test(fileName)) {
+      return false;
+    }
+    if (expectedUploaderUid && pathUid !== expectedUploaderUid) {
+      return false;
+    }
+    return true;
+  };
+
+  // 1. Canonical same-origin private broker download reference
+  if (url.startsWith('/api/storage/download?')) {
+    if (/%2e/i.test(url) || url.includes('..') || /%25/i.test(url)) return false;
+    let parsed: URL;
+    try {
+      parsed = new URL(url, 'https://la3ibkw.com');
+    } catch {
+      return false;
+    }
+    if (parsed.pathname !== '/api/storage/download' || parsed.hash) return false;
+    const rawPath = parsed.searchParams.get('path');
+    if (!rawPath) return false;
+    return validateSupportObjectPath(rawPath);
+  }
 
   let parsed: URL;
   try {
@@ -81,7 +118,19 @@ export function isTrustedSupportStorageUrl(url: string, expectedUploaderUid?: st
     return false;
   }
 
-  if (parsed.protocol !== 'https:' || parsed.hostname !== 'firebasestorage.googleapis.com') {
+  if (parsed.protocol !== 'https:') return false;
+  const host = parsed.hostname.toLowerCase();
+
+  // 2. Absolute La3ib production origin private broker reference
+  if ((host === 'la3ibkw.com' || host === 'www.la3ibkw.com') && parsed.pathname === '/api/storage/download') {
+    if (/%2e/i.test(parsed.search) || parsed.search.includes('..') || /%25/i.test(parsed.search)) return false;
+    const rawPath = parsed.searchParams.get('path');
+    if (!rawPath) return false;
+    return validateSupportObjectPath(rawPath);
+  }
+
+  // 3. Legacy Firebase Storage URL scoped to La3ib's project bucket
+  if (host !== 'firebasestorage.googleapis.com') {
     return false;
   }
 
@@ -106,25 +155,7 @@ export function isTrustedSupportStorageUrl(url: string, expectedUploaderUid?: st
     return false;
   }
 
-  if (decodedObjectPath.includes('..') || decodedObjectPath.includes('\\')) {
-    return false;
-  }
-
-  const segments = decodedObjectPath.split('/');
-  if (segments.length !== 3 || segments[0] !== 'supportAttachments') {
-    return false;
-  }
-
-  const [, pathUid, fileName] = segments;
-  if (!VALID_UID_RE.test(pathUid) || !SAFE_STORAGE_FILE_RE.test(fileName)) {
-    return false;
-  }
-
-  if (expectedUploaderUid && pathUid !== expectedUploaderUid) {
-    return false;
-  }
-
-  return true;
+  return validateSupportObjectPath(decodedObjectPath);
 }
 
 /**

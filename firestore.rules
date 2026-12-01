@@ -486,12 +486,20 @@ service cloud.firestore {
     }
 
     // SEC-15: Support attachment URL & schema validation
-    // Permits ONLY La3ib Firebase Storage URLs strictly under supportAttachments/{uploaderUid}/
+    // Permits ONLY La3ib Server-Brokered private support attachment refs (`/api/storage/download?path=supportAttachments%2F{uploaderUid}%2F...`),
+    // legacy La3ib Firebase Storage URLs strictly under `supportAttachments/{uploaderUid}/`,
     // OR strictly bounded base64 raster images (JPEG/PNG/WebP). Blocks javascript:, SVG, HTML, external URLs.
     function isValidSupportAttachmentUrl(url, uploaderUid) {
       return url is string && (
         (
+          url.size() <= 512
+          && !url.matches('.*\\.\\..*')
+          && !url.matches('.*(%2e|%2E|%25).*')
+          && url.matches('^/api/storage/download\\?path=supportAttachments%2F' + uploaderUid + '%2F[A-Za-z0-9._\\-]+$')
+        ) || (
           url.size() <= 2048
+          && !url.matches('.*\\.\\..*')
+          && !url.matches('.*(%2e|%2E).*')
           && url.matches('^https://firebasestorage\\.googleapis\\.com/v0/b/influential-odyssey-hggh3\\.(firebasestorage\\.app|appspot\\.com)/o/supportAttachments%2F' + uploaderUid + '%2F[A-Za-z0-9._\\-]+(\\?.*)?$')
         ) || (
           url.size() <= 350000
@@ -536,8 +544,9 @@ service cloud.firestore {
     function isSafePublicAvatarValue(val) {
       return val is string && (
         val == '' ||
-        (val.size() <= 2048 && val.matches('^https://.*') && !val.matches('.*/o/bookings%2F.*')) ||
-        (val.size() <= 256 && val.matches('^/assets/[A-Za-z0-9/._\\-]+$')) ||
+        (val.size() <= 512 && !val.matches('.*\\.\\..*') && val.matches('^/api/storage/public/users/[A-Za-z0-9_\\-]+/[A-Za-z0-9._\\-]+$')) ||
+        (val.size() <= 2048 && val.matches('^https://.*') && !val.matches('.*/o/bookings%2F.*') && !val.matches('.*/api/storage/download.*')) ||
+        (val.size() <= 256 && !val.matches('.*\\.\\..*') && val.matches('^/assets/[A-Za-z0-9/._\\-]+$')) ||
         // Permits ONLY the tiny built-in neutral default silhouette SVG (< 512 chars), NEVER uploaded base64 raster images
         (val.size() <= 512 && val.matches('^data:image/svg\\+xml,%3Csvg.*'))
       );
@@ -546,8 +555,9 @@ service cloud.firestore {
     function isSafePublicBannerValue(val) {
       return val is string && (
         val == '' ||
-        (val.size() <= 2048 && val.matches('^https://.*') && !val.matches('.*/o/bookings%2F.*')) ||
-        (val.size() <= 256 && val.matches('^/assets/[A-Za-z0-9/._\\-]+$'))
+        (val.size() <= 512 && !val.matches('.*\\.\\..*') && val.matches('^/api/storage/public/users/[A-Za-z0-9_\\-]+/[A-Za-z0-9._\\-]+$')) ||
+        (val.size() <= 2048 && val.matches('^https://.*') && !val.matches('.*/o/bookings%2F.*') && !val.matches('.*/api/storage/download.*')) ||
+        (val.size() <= 256 && !val.matches('.*\\.\\..*') && val.matches('^/assets/[A-Za-z0-9/._\\-]+$'))
       );
     }
 

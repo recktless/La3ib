@@ -1008,12 +1008,19 @@ describe('Task 4 — Security Rules Structural & Anti-Regression Invariants', ()
   const firestoreRules = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
   const storageRules = fs.readFileSync(path.resolve(process.cwd(), 'storage.rules'), 'utf8');
 
-  it('storage.rules has ZERO hardcoded admin emails and protects /supportAttachments/{userId}/{fileName}', () => {
+  it('storage.rules has ZERO hardcoded admin emails, zero cross-service lookups, and locks down /supportAttachments/{userId}/{fileName} for the server broker', () => {
+    const storageBroker = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/storageBroker.ts'), 'utf8');
     expect(storageRules).not.toContain('khalidalami5555@gmail.com');
+    expect(storageRules).not.toContain('firestore.get(');
+    expect(storageRules).not.toContain('firestore.exists(');
     expect(storageRules).toContain('match /supportAttachments/{userId}/{fileName}');
-    expect(storageRules).toContain('isStorageAccountDeleted()');
-    expect(storageRules).toContain("['image/jpeg', 'image/png', 'image/webp']");
-    expect(storageRules).toContain('email_verified == true');
+    expect(storageRules).toContain('allow read, create, update, delete: if false;');
+
+    // Server broker enforces account deletion checks, raster image allowlist, and email-verified admin auth
+    expect(storageBroker).toContain('checkAccountLifecycleViaFirestoreRest');
+    expect(storageBroker).toContain('resolveVerifiedActiveAdmin');
+    expect(storageBroker).toContain('emailVerified');
+    expect(storageBroker).toContain('verifyBookingFileMagicBytes');
   });
 
   it('firestore.rules locks down all legacy top-level collections (SEC-08) and has ZERO hardcoded admin emails', () => {

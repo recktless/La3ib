@@ -28,6 +28,7 @@ import type {
   SupportTicket
 } from '../../types';
 import { SupportModalPortal } from './SupportModalPortal';
+import { SecureAttachmentImage } from './SecureAttachmentImage';
 
 interface CreateTicketModalProps {
   isOpen: boolean;
@@ -446,7 +447,7 @@ export const CreateTicketModal: React.FC<CreateTicketModalProps> = ({
                   <div className="grid grid-cols-3 gap-2 mb-2">
                     {attachments.map(att => (
                       <div key={att.id} className="relative group rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 aspect-video">
-                        <img src={att.url} alt={att.name} className="w-full h-full object-cover" />
+                        <SecureAttachmentImage url={att.url} alt={att.name} className="w-full h-full object-cover" />
                         <button
                           type="button"
                           onClick={() => handleRemoveAttachment(att.id)}

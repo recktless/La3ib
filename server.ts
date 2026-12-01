@@ -39,6 +39,22 @@ import {
   getOrCreateRequestId
 } from './src/lib/secureLogger.ts';
 import { validateServerEnvironment } from './src/lib/envSecurity.ts';
+import {
+  DEFAULT_STORAGE_DELETE_LIMITS,
+  DEFAULT_STORAGE_DOWNLOAD_LIMITS,
+  DEFAULT_STORAGE_PUBLIC_READ_LIMITS,
+  DEFAULT_STORAGE_UPLOAD_LIMITS,
+  MAX_SERVER_STORAGE_UPLOAD_BYTES,
+  handleStorageDelete,
+  handleStorageDownload,
+  handleStoragePublicRead,
+  handleStorageUpload
+} from './src/lib/storageBroker.ts';
+import {
+  createInMemoryStorageAdapter,
+  type StorageBackendAdapter
+} from './src/lib/d1StorageAdapter.ts';
+import { extractBearerToken, verifyFirebaseIdToken } from './src/lib/serverAuth.ts';
 
 dotenv.config();
 
@@ -63,9 +79,43 @@ let supportNotifyRateLimiter = new EndpointRateLimiter({
   rules: DEFAULT_SUPPORT_NOTIFY_LIMITS
 });
 
+let storageUploadRateLimiter = new EndpointRateLimiter({
+  namespace: 'express_storage_upload',
+  rules: resolveRateLimitConfigFromEnv(DEFAULT_STORAGE_UPLOAD_LIMITS, process.env, 'STORAGE_UPLOAD')
+});
+
+let storageDownloadRateLimiter = new EndpointRateLimiter({
+  namespace: 'express_storage_download',
+  rules: resolveRateLimitConfigFromEnv(DEFAULT_STORAGE_DOWNLOAD_LIMITS, process.env, 'STORAGE_DOWNLOAD')
+});
+
+let storagePublicReadRateLimiter = new EndpointRateLimiter({
+  namespace: 'express_storage_public',
+  rules: resolveRateLimitConfigFromEnv(DEFAULT_STORAGE_PUBLIC_READ_LIMITS, process.env, 'STORAGE_PUBLIC')
+});
+
+let storageDeleteRateLimiter = new EndpointRateLimiter({
+  namespace: 'express_storage_delete',
+  rules: resolveRateLimitConfigFromEnv(DEFAULT_STORAGE_DELETE_LIMITS, process.env, 'STORAGE_DELETE')
+});
+
 const expressExtractionCache = new ScopedExtractionCache();
+const expressDevMemoryStorageAdapter = createInMemoryStorageAdapter();
 let expressGeminiInvokerOverride: GeminiInvokeFn | undefined;
 let expressActiveUserGuardOverride: typeof requireActiveUser | undefined;
+let expressStorageFetchOverride: typeof fetch | undefined;
+let expressStorageAdapterOverride: StorageBackendAdapter | null | undefined;
+
+function resolveExpressStorageAdapter(): StorageBackendAdapter | null {
+  if (expressStorageAdapterOverride !== undefined) {
+    return expressStorageAdapterOverride;
+  }
+  if (process.env.NODE_ENV === 'production') {
+    // Production Express must never silently store files in ephemeral RAM
+    return null;
+  }
+  return expressDevMemoryStorageAdapter;
+}
 
 export function _setExpressBookingTestHooks(hooks: {
   invokeGemini?: GeminiInvokeFn;
@@ -81,9 +131,20 @@ export function _setExpressBookingTestHooks(hooks: {
   });
 }
 
+export function _setExpressStorageTestHooks(hooks: {
+  fetchImpl?: typeof fetch;
+  storageAdapter?: StorageBackendAdapter | null;
+}): void {
+  expressStorageFetchOverride = hooks.fetchImpl;
+  expressStorageAdapterOverride = hooks.storageAdapter;
+}
+
 export function _resetExpressSecurityStateForTests(): void {
   expressGeminiInvokerOverride = undefined;
   expressActiveUserGuardOverride = undefined;
+  expressStorageFetchOverride = undefined;
+  expressStorageAdapterOverride = undefined;
+  expressDevMemoryStorageAdapter.clear();
   expressExtractionCache.clear();
   bookingRateLimiter = new EndpointRateLimiter({
     namespace: 'express_extract_booking',
@@ -92,6 +153,22 @@ export function _resetExpressSecurityStateForTests(): void {
   supportNotifyRateLimiter = new EndpointRateLimiter({
     namespace: 'express_support_notify',
     rules: DEFAULT_SUPPORT_NOTIFY_LIMITS
+  });
+  storageUploadRateLimiter = new EndpointRateLimiter({
+    namespace: 'express_storage_upload',
+    rules: resolveRateLimitConfigFromEnv(DEFAULT_STORAGE_UPLOAD_LIMITS, process.env, 'STORAGE_UPLOAD')
+  });
+  storageDownloadRateLimiter = new EndpointRateLimiter({
+    namespace: 'express_storage_download',
+    rules: resolveRateLimitConfigFromEnv(DEFAULT_STORAGE_DOWNLOAD_LIMITS, process.env, 'STORAGE_DOWNLOAD')
+  });
+  storagePublicReadRateLimiter = new EndpointRateLimiter({
+    namespace: 'express_storage_public',
+    rules: resolveRateLimitConfigFromEnv(DEFAULT_STORAGE_PUBLIC_READ_LIMITS, process.env, 'STORAGE_PUBLIC')
+  });
+  storageDeleteRateLimiter = new EndpointRateLimiter({
+    namespace: 'express_storage_delete',
+    rules: resolveRateLimitConfigFromEnv(DEFAULT_STORAGE_DELETE_LIMITS, process.env, 'STORAGE_DELETE')
   });
 }
 
@@ -140,7 +217,10 @@ app.use((req, res, next) => {
   if (originEval.hasOrigin && originEval.allowed && originEval.normalizedOrigin) {
     res.setHeader('Access-Control-Allow-Origin', originEval.normalizedOrigin);
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, Accept, X-Storage-Category, X-Storage-Target-Id, X-Storage-File-Name, X-Storage-Defer-Replace'
+    );
     res.setHeader('Access-Control-Max-Age', '86400');
     if (isComingSoonCookieRoute) {
       res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -160,13 +240,21 @@ app.use((req, res, next) => {
   next();
 });
 
-// Route-scoped JSON body size limits (SEC-09):
-// - 14MB allowed ONLY for booking document extraction upload (supports <= 10MB decoded file; down from 20MB)
-// - 64KB strict default for all other API endpoints (admin, support, moderation)
+// Route-scoped body size limits (SEC-09 & Task 7C):
+// - 10MB raw binary parser strictly for /api/storage/upload (proxied binary transfers)
+// - 14MB JSON allowed ONLY for booking document extraction upload (supports <= 10MB decoded file)
+// - 64KB strict default for all other API endpoints (admin, support, storage delete, moderation)
+const rawStorageUploadParser = express.raw({
+  type: '*/*',
+  limit: MAX_SERVER_STORAGE_UPLOAD_BYTES
+});
 const largeUploadJsonParser = express.json({ limit: '14mb' });
 const strictDefaultJsonParser = express.json({ limit: '64kb' });
 
 app.use((req, res, next) => {
+  if (req.path === '/api/storage/upload') {
+    return rawStorageUploadParser(req, res, next);
+  }
   if (req.path === '/api/extract-booking') {
     return largeUploadJsonParser(req, res, next);
   }
@@ -760,6 +848,244 @@ app.post('/api/support/notify', async (req, res) => {
       createSafeHttpErrorPayload({
         code: 'SUPPORT_NOTIFY_ERROR',
         message: 'Email notification processing failed.',
+        requestId
+      })
+    );
+  } finally {
+    releaseRateLimit?.();
+  }
+});
+
+// =============================================================================
+// Option A — Server-Brokered Storage API (Express Parity with Cloudflare D1)
+// Routes: POST /api/storage/upload, GET /api/storage/public/:prefix/:ownerId/:fileName,
+//         GET /api/storage/download, POST /api/storage/delete
+// =============================================================================
+async function resolveExpressStorageRateUid(authHeader: string | undefined, projectId: string): Promise<string> {
+  const token = extractBearerToken(authHeader);
+  if (!token) return 'anonymous';
+  const preAuth = await verifyFirebaseIdToken(token, {
+    projectId,
+    fetchImpl: expressStorageFetchOverride
+  });
+  return preAuth.valid && preAuth.user ? preAuth.user.uid : 'anonymous';
+}
+
+app.get('/api/storage/public/:prefix/:ownerId/:fileName', async (req, res) => {
+  const requestId = res.locals.requestId as string;
+  let releaseRateLimit: (() => void) | null = null;
+  try {
+    const clientIp = extractSafeClientIp({
+      cfConnectingIp: req.headers['cf-connecting-ip'] as string | undefined,
+      xForwardedFor: req.headers['x-forwarded-for'] as string | undefined,
+      remoteAddress: req.socket?.remoteAddress
+    });
+    const rateDecision = await storagePublicReadRateLimiter.acquire({ uid: `public:${clientIp}`, clientIp });
+    if (!rateDecision.allowed) {
+      res.setHeader('Retry-After', String(rateDecision.retryAfterSeconds));
+      return res.status(429).json({
+        success: false,
+        code: rateDecision.code,
+        error: rateDecision.error,
+        retryAfterSeconds: rateDecision.retryAfterSeconds,
+        requestId
+      });
+    }
+    releaseRateLimit = rateDecision.release;
+
+    const storagePath = `${req.params.prefix}/${req.params.ownerId}/${req.params.fileName}`;
+    const result = await handleStoragePublicRead({
+      storagePath,
+      storageAdapter: resolveExpressStorageAdapter()
+    });
+
+    if (!result.ok) {
+      return res.status(result.status).json({ ...result.body, requestId });
+    }
+
+    for (const [k, v] of Object.entries(result.headers)) {
+      res.setHeader(k, v);
+    }
+    return res.status(200).send(Buffer.from(result.bytes));
+  } catch (err) {
+    serverLogger.error('storage_public_read_unhandled_error', { error: err }, requestId);
+    return res.status(500).json(
+      createSafeHttpErrorPayload({
+        code: 'STORAGE_READ_ERROR',
+        message: 'Unable to retrieve the requested image right now.',
+        requestId
+      })
+    );
+  } finally {
+    releaseRateLimit?.();
+  }
+});
+
+app.post('/api/storage/upload', async (req, res) => {
+  const requestId = res.locals.requestId as string;
+  let releaseRateLimit: (() => void) | null = null;
+  try {
+    const projectId = (process.env.FIREBASE_PROJECT_ID || DEFAULT_FIREBASE_PROJECT_ID).trim();
+    const databaseId = (process.env.FIRESTORE_DATABASE_ID || DEFAULT_FIRESTORE_DATABASE_ID).trim();
+    const rateUid = await resolveExpressStorageRateUid(req.headers.authorization, projectId);
+    const clientIp = extractSafeClientIp({
+      cfConnectingIp: req.headers['cf-connecting-ip'] as string | undefined,
+      xForwardedFor: req.headers['x-forwarded-for'] as string | undefined,
+      remoteAddress: req.socket?.remoteAddress
+    });
+
+    const rateDecision = await storageUploadRateLimiter.acquire({ uid: rateUid, clientIp });
+    if (!rateDecision.allowed) {
+      res.setHeader('Retry-After', String(rateDecision.retryAfterSeconds));
+      return res.status(429).json({
+        success: false,
+        code: rateDecision.code,
+        error: rateDecision.error,
+        retryAfterSeconds: rateDecision.retryAfterSeconds,
+        requestId
+      });
+    }
+    releaseRateLimit = rateDecision.release;
+
+    const bytes = Buffer.isBuffer(req.body)
+      ? new Uint8Array(req.body.buffer, req.body.byteOffset, req.body.byteLength)
+      : new Uint8Array(0);
+
+    const result = await handleStorageUpload({
+      authHeader: req.headers.authorization,
+      category: req.headers['x-storage-category'] as string | undefined,
+      targetId: req.headers['x-storage-target-id'] as string | undefined,
+      fileName: req.headers['x-storage-file-name'] as string | undefined,
+      contentType: req.headers['content-type'],
+      bytes,
+      deferReplace: req.headers['x-storage-defer-replace'] === 'true',
+      projectId,
+      databaseId,
+      firebaseApiKey: process.env.FIREBASE_API_KEY,
+      storageAdapter: resolveExpressStorageAdapter(),
+      fetchImpl: expressStorageFetchOverride,
+      checkLiveAccountStatus: Boolean(process.env.FIREBASE_API_KEY)
+    });
+
+    return res.status(result.status).json({ ...result.body, requestId });
+  } catch (err) {
+    serverLogger.error('storage_upload_unhandled_error', { error: err }, requestId);
+    return res.status(500).json(
+      createSafeHttpErrorPayload({
+        code: 'STORAGE_UPLOAD_ERROR',
+        message: 'Storage upload could not be completed.',
+        requestId
+      })
+    );
+  } finally {
+    releaseRateLimit?.();
+  }
+});
+
+app.get('/api/storage/download', async (req, res) => {
+  const requestId = res.locals.requestId as string;
+  let releaseRateLimit: (() => void) | null = null;
+  try {
+    const projectId = (process.env.FIREBASE_PROJECT_ID || DEFAULT_FIREBASE_PROJECT_ID).trim();
+    const databaseId = (process.env.FIRESTORE_DATABASE_ID || DEFAULT_FIRESTORE_DATABASE_ID).trim();
+    const rateUid = await resolveExpressStorageRateUid(req.headers.authorization, projectId);
+    const clientIp = extractSafeClientIp({
+      cfConnectingIp: req.headers['cf-connecting-ip'] as string | undefined,
+      xForwardedFor: req.headers['x-forwarded-for'] as string | undefined,
+      remoteAddress: req.socket?.remoteAddress
+    });
+
+    const rateDecision = await storageDownloadRateLimiter.acquire({ uid: rateUid, clientIp });
+    if (!rateDecision.allowed) {
+      res.setHeader('Retry-After', String(rateDecision.retryAfterSeconds));
+      return res.status(429).json({
+        success: false,
+        code: rateDecision.code,
+        error: rateDecision.error,
+        retryAfterSeconds: rateDecision.retryAfterSeconds,
+        requestId
+      });
+    }
+    releaseRateLimit = rateDecision.release;
+
+    const storagePath = typeof req.query.path === 'string' ? req.query.path : '';
+    const result = await handleStorageDownload({
+      authHeader: req.headers.authorization,
+      storagePath,
+      projectId,
+      databaseId,
+      firebaseApiKey: process.env.FIREBASE_API_KEY,
+      storageAdapter: resolveExpressStorageAdapter(),
+      fetchImpl: expressStorageFetchOverride,
+      checkLiveAccountStatus: Boolean(process.env.FIREBASE_API_KEY)
+    });
+
+    if (!result.ok) {
+      return res.status(result.status).json({ ...result.body, requestId });
+    }
+
+    for (const [k, v] of Object.entries(result.headers)) {
+      res.setHeader(k, v);
+    }
+    return res.status(200).send(Buffer.from(result.bytes));
+  } catch (err) {
+    serverLogger.error('storage_download_unhandled_error', { error: err }, requestId);
+    return res.status(500).json(
+      createSafeHttpErrorPayload({
+        code: 'STORAGE_DOWNLOAD_ERROR',
+        message: 'Unable to retrieve the requested file right now.',
+        requestId
+      })
+    );
+  } finally {
+    releaseRateLimit?.();
+  }
+});
+
+app.post('/api/storage/delete', async (req, res) => {
+  const requestId = res.locals.requestId as string;
+  let releaseRateLimit: (() => void) | null = null;
+  try {
+    const projectId = (process.env.FIREBASE_PROJECT_ID || DEFAULT_FIREBASE_PROJECT_ID).trim();
+    const databaseId = (process.env.FIRESTORE_DATABASE_ID || DEFAULT_FIRESTORE_DATABASE_ID).trim();
+    const rateUid = await resolveExpressStorageRateUid(req.headers.authorization, projectId);
+    const clientIp = extractSafeClientIp({
+      cfConnectingIp: req.headers['cf-connecting-ip'] as string | undefined,
+      xForwardedFor: req.headers['x-forwarded-for'] as string | undefined,
+      remoteAddress: req.socket?.remoteAddress
+    });
+
+    const rateDecision = await storageDeleteRateLimiter.acquire({ uid: rateUid, clientIp });
+    if (!rateDecision.allowed) {
+      res.setHeader('Retry-After', String(rateDecision.retryAfterSeconds));
+      return res.status(429).json({
+        success: false,
+        code: rateDecision.code,
+        error: rateDecision.error,
+        retryAfterSeconds: rateDecision.retryAfterSeconds,
+        requestId
+      });
+    }
+    releaseRateLimit = rateDecision.release;
+
+    const result = await handleStorageDelete({
+      authHeader: req.headers.authorization,
+      storagePath: req.body?.storagePath,
+      projectId,
+      databaseId,
+      firebaseApiKey: process.env.FIREBASE_API_KEY,
+      storageAdapter: resolveExpressStorageAdapter(),
+      fetchImpl: expressStorageFetchOverride,
+      checkLiveAccountStatus: Boolean(process.env.FIREBASE_API_KEY)
+    });
+
+    return res.status(result.status).json({ ...result.body, requestId });
+  } catch (err) {
+    serverLogger.error('storage_delete_unhandled_error', { error: err }, requestId);
+    return res.status(500).json(
+      createSafeHttpErrorPayload({
+        code: 'STORAGE_DELETE_ERROR',
+        message: 'Unable to delete the requested file right now.',
         requestId
       })
     );

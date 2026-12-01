@@ -95,15 +95,18 @@ describe('Stage 4: Universal Booking Upload, Map Carousel Fix & Date/Time Improv
       expect(html).toContain('image/jpeg,image/png,image/webp,application/pdf');
     });
 
-    it('verifies storage.rules enforces secure isolation for bookings', () => {
+    it('verifies storage.rules locks down /bookings/* and server broker enforces secure isolation, 5MB cap, and PDF support', () => {
       const storageRulesPath = path.resolve(process.cwd(), 'storage.rules');
       const content = fs.readFileSync(storageRulesPath, 'utf-8');
+      const brokerContent = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/storageBroker.ts'), 'utf-8');
+      const securityContent = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/storageSecurity.ts'), 'utf-8');
 
-      // Must protect /bookings/{userId}/{fileName}
+      // Must lock down /bookings/{userId}/{fileName} against all direct client access
       expect(content).toContain('/bookings/{userId}/{fileName}');
-      expect(content).toContain('request.auth.uid == userId');
-      expect(content).toContain('10 * 1024 * 1024'); // 10MB limit
-      expect(content).toContain('application/pdf');
+      expect(content).toContain('allow read, create, update, delete: if false;');
+      expect(brokerContent).toContain('auth.user.uid !== parsed.ownerId');
+      expect(securityContent).toContain('5 * 1024 * 1024'); // 5MB free-tier booking limit
+      expect(securityContent).toContain('application/pdf');
     });
 
     it('verifies server.ts exposes /api/extract-booking endpoint with gemini-3.8-flash', () => {

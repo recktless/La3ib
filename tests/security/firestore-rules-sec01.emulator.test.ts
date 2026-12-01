@@ -34,7 +34,7 @@ import {
 } from 'firebase/firestore';
 import { computeCanonicalGameEndAtDate } from '../../src/lib/gameLifecycle';
 
-const PROJECT_ID = 'influential-odyssey-hggh3';
+const PROJECT_ID = 'demo-la3ib-sec01';
 const ADMIN_UID = 'admin-khalid';
 const ADMIN_EMAIL = 'Khalidalami5555@gmail.com';
 const BANNED_UID = 'user-banned-1';

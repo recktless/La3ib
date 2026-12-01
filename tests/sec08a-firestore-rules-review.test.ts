@@ -156,4 +156,47 @@ describe('Task 8A: Final Firestore Security Rules Review Verification', () => {
     expect(gamesBlock).toContain('request.resource.data.pricePerPlayerKWD >= 0');
     expect(gamesBlock).toContain('request.resource.data.totalCourtCostKWD >= 0');
   });
+
+  it('Task 8B: guards token claims safely, fails closed on missing parent profileDetails, bounds rule expressions, and isolates emulator suites', () => {
+    const isAdminBlock = extractBlock(RULES, 'function isAdmin()');
+    expect(isAdminBlock).toContain("('email_verified' in request.auth.token)");
+    expect(isAdminBlock).toContain('request.auth.token.email_verified == true');
+
+    const recentAuthBlock = extractBlock(RULES, 'function hasRecentAuth()');
+    expect(recentAuthBlock).toContain("('auth_time' in request.auth.token)");
+    expect(recentAuthBlock).toContain('request.auth.token.auth_time is int');
+
+    // Fail-closed profileDetails visibility when parent /users/{userId} is absent
+    expect(RULES).not.toContain('!isTargetProfilePrivate(');
+    const profilePublicBlock = extractBlock(RULES, 'function isTargetProfilePublic(userId)');
+    expect(profilePublicBlock).toContain('u != null');
+    const profileDetailsBlock = extractBlock(RULES, 'match /profileDetails/{docId}');
+    expect(profileDetailsBlock).toContain('isTargetProfilePublic(userId)');
+
+    // Single-diff expression-bounded dispatchers on /users and /games update paths
+    const canUpdateUserBlock = extractBlock(RULES, 'function canUpdateUser()');
+    expect((canUpdateUserBlock.match(/\.diff\(resource\.data\)/g) || []).length).toBe(1);
+    const canUpdateGameBlock = extractBlock(RULES, 'function canUpdateActiveUserGame()');
+    expect((canUpdateGameBlock.match(/\.diff\(resource\.data\)/g) || []).length).toBe(1);
+
+    // Every Firestore emulator suite uses an isolated emulator project ID and sequential runner flag
+    const pkgJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
+    expect(pkgJson.scripts['test:rules']).toContain('--no-file-parallelism');
+    const suiteFiles = [
+      'tests/security/firestore-rules-sec01.emulator.test.ts',
+      'tests/security/firestore-rules-sec02.emulator.test.ts',
+      'tests/security/firestore-rules-sec03.emulator.test.ts',
+      'tests/security/firestore-rules-sec04-task4.emulator.test.ts',
+      'tests/security/firestore-rules-sec05-task5.emulator.test.ts',
+      'tests/security/firestore-rules-sec08a.emulator.test.ts'
+    ];
+    const projectIds = new Set<string>();
+    for (const rel of suiteFiles) {
+      const content = fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8');
+      const match = content.match(/const PROJECT_ID = '([^']+)';/);
+      expect(match, `Missing PROJECT_ID in ${rel}`).toBeTruthy();
+      projectIds.add(match![1]);
+    }
+    expect(projectIds.size).toBe(suiteFiles.length);
+  });
 });

@@ -451,8 +451,10 @@ describe('Daily Hosting Limit & Posting Cooldown', () => {
     it('atomically couples /games/{gameId} creation with /hostingLimits/{uid} to block direct Firestore bypasses', () => {
       expect(rulesContent).toContain("request.resource.data.createdAt == request.time");
       expect(rulesContent).toContain("existsAfter(/databases/$(database)/documents/hostingLimits/$(request.auth.uid))");
-      expect(rulesContent).toContain("getAfter(/databases/$(database)/documents/hostingLimits/$(request.auth.uid)).data.lastGameId == gameId");
-      expect(rulesContent).toContain("getAfter(/databases/$(database)/documents/hostingLimits/$(request.auth.uid)).data.lastPublishedAt == request.time");
+      expect(rulesContent).toContain("getAfter(/databases/$(database)/documents/hostingLimits/$(request.auth.uid)).data");
+      expect(rulesContent).toContain("hl.lastGameId == gameId");
+      expect(rulesContent).toContain("hl.lastPublishedAt == request.time");
+      expect(rulesContent).toContain("hasValidAtomicHostingLimit()");
       expect(rulesContent).toContain("canUserOrganize()");
     });
   });

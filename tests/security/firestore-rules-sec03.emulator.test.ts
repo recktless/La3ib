@@ -22,7 +22,7 @@ import {
 import { doc, getDoc, setDoc, updateDoc, deleteDoc, writeBatch, Timestamp } from 'firebase/firestore';
 import { buildBootstrapAdminAuditLog } from '../../scripts/bootstrap-admin';
 
-const PROJECT_ID = 'influential-odyssey-hggh3';
+const PROJECT_ID = 'demo-la3ib-sec03';
 const ADMIN_UID = 'admin-verified-1';
 const ADMIN_2_UID = 'admin-verified-2';
 const REVOKED_ADMIN_UID = 'admin-revoked-1';

@@ -40,7 +40,7 @@ import {
 } from 'firebase/firestore';
 import { computeCanonicalGameEndAtDate } from '../../src/lib/gameLifecycle';
 
-const PROJECT_ID = 'influential-odyssey-hggh3';
+const PROJECT_ID = 'demo-la3ib-sec08a';
 const ADMIN_UID = 'admin-t8a-verified';
 const ADMIN_EMAIL = 'admin-t8a@la3ibkw.com';
 const HOST_UID = 'host-t8a-1';
@@ -506,5 +506,41 @@ describe('Task 8A: Final Firestore Security Rules Verification', () => {
       updatedAt: nowIso
     });
     await assertSucceeds(batch.commit());
+  });
+
+  it('9. Auth tokens without email_verified claim do not crash rules (regular user allowed, admin denied)', async () => {
+    const noEmailClaimUserDb = testEnv.authenticatedContext(PLAYER_A, {}).firestore();
+    const noEmailClaimAdminDb = testEnv.authenticatedContext(ADMIN_UID, {}).firestore();
+
+    // Regular user without email_verified claim can still read users and update own public bio
+    await assertSucceeds(getDoc(doc(noEmailClaimUserDb, 'users', HOST_UID)));
+    await assertSucceeds(updateDoc(doc(noEmailClaimUserDb, 'users', PLAYER_A), { bio: 'Phone-auth player' }));
+
+    // Admin UID without email_verified claim is cleanly denied (not crashed) on admin-only paths
+    await assertFails(getDoc(doc(noEmailClaimAdminDb, '_connection_tests', 'health_check')));
+  });
+
+  it('10. /users/{uid}/profileDetails fails closed when parent /users/{uid} document is missing', async () => {
+    const orphanUid = 'orphan-user-8b';
+    const nowIso = new Date().toISOString();
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), 'users', orphanUid, 'profileDetails', 'details'), {
+        uid: orphanUid,
+        bio: 'Orphaned private details',
+        favoriteSports: ['Padel'],
+        skills: { Padel: 'Advanced' },
+        updatedAt: nowIso
+      });
+    });
+
+    const strangerDb = testEnv.authenticatedContext(OUTSIDER_UID).firestore();
+    const ownerDb = testEnv.authenticatedContext(orphanUid).firestore();
+    const adminDb = testEnv.authenticatedContext(ADMIN_UID, { email: ADMIN_EMAIL, email_verified: true }).firestore();
+
+    // Stranger MUST be denied when parent /users/{orphanUid} is missing (fail-closed)
+    await assertFails(getDoc(doc(strangerDb, 'users', orphanUid, 'profileDetails', 'details')));
+    // Owner and verified admin still retain legitimate access
+    await assertSucceeds(getDoc(doc(ownerDb, 'users', orphanUid, 'profileDetails', 'details')));
+    await assertSucceeds(getDoc(doc(adminDb, 'users', orphanUid, 'profileDetails', 'details')));
   });
 });

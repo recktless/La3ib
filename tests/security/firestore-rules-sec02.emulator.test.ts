@@ -33,7 +33,7 @@ import {
 } from 'firebase/firestore';
 import { computeCanonicalGameEndAtDate } from '../../src/lib/gameLifecycle';
 
-const PROJECT_ID = 'influential-odyssey-hggh3';
+const PROJECT_ID = 'demo-la3ib-sec02';
 const ADMIN_UID = 'admin-khalid';
 const ADMIN_EMAIL = 'Khalidalami5555@gmail.com';
 const ORGANIZER_UID = 'user-organizer-1';

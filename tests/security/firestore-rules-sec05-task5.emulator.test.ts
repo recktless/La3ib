@@ -21,7 +21,7 @@ import {
 import { doc, getDoc, setDoc, updateDoc, deleteDoc, writeBatch, serverTimestamp, Timestamp } from 'firebase/firestore';
 import { computeCanonicalGameEndAtDate } from '../../src/lib/gameLifecycle';
 
-const PROJECT_ID = 'influential-odyssey-hggh3';
+const PROJECT_ID = 'demo-la3ib-sec05';
 const ADMIN_UID = 'admin-t5-verified';
 const ALICE_UID = 'alice-t5';
 const FRIEND_UID = 'friend-t5';

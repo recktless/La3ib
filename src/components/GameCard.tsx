@@ -5,7 +5,9 @@ import {
   getSportLabel,
   getSkillLabel,
   getKuwaitAreaLabel,
-  formatTimeRange12Hour
+  formatTimeRange12Hour,
+  resolveLivePlayerAvatar,
+  handleAvatarImageError
 } from '../types';
 import { useApp } from '../context/AppContext';
 import { 
@@ -27,6 +29,7 @@ interface GameCardProps {
 export const GameCard: React.FC<GameCardProps> = ({ game }) => {
   const { 
     currentUser, 
+    players,
     setSelectedGameForDetail, 
     joinGame,
     authStatus,
@@ -160,6 +163,21 @@ export const GameCard: React.FC<GameCardProps> = ({ game }) => {
             <span className="text-slate-400 dark:text-slate-500 shrink-0">•</span>
             <span className="text-[#3A60AA] dark:text-[#B9C9E0] font-semibold shrink-0">
               {getKuwaitAreaLabel(game.area, language)}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5 pt-0.5 min-w-0">
+            <img
+              src={resolveLivePlayerAvatar(game.organizer, players, currentUser)}
+              alt={t('Game host', 'منظم المباراة')}
+              onError={handleAvatarImageError}
+              data-testid="game-card-organizer-avatar"
+              className="w-5 h-5 rounded-full object-cover ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
+            />
+            <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300 truncate">
+              {authStatus !== 'unauthenticated' && game.organizer?.name
+                ? game.organizer.name
+                : t('Match Host', 'منظم المباراة')}
             </span>
           </div>
         </div>

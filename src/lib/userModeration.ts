@@ -225,7 +225,7 @@ export function mergeModerationIntoProfile(
     bannedAt: modRecord.bannedAt ?? profile.bannedAt,
     banExpiresAt: status.banExpiresAt,
     bannedBy: modRecord.bannedBy ?? profile.bannedBy,
-    hostingRestrictionReason: status.hostingRestrictionReason,
+    hostingRestrictionReason: status.hostingRestrictionReason ?? undefined,
     hostingRestrictedAt: modRecord.hostingRestrictedAt ?? profile.hostingRestrictedAt,
     hostingRestrictionExpiresAt: status.hostingRestrictionExpiresAt
   };

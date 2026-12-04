@@ -955,9 +955,9 @@ describe('Default Game Date & Neutral Guest Profile Picture (La3ib Updates)', ()
         id: 'u-custom-2',
         name: 'Bader Al-Mutawa',
         username: 'bader17',
-        avatar: 'https://firebasestorage.googleapis.com/v0/b/project/o/users%2Fu-custom-2%2Favatar.jpg'
+        avatar: 'https://firebasestorage.googleapis.com/v0/b/influential-odyssey-hggh3.firebasestorage.app/o/users%2Fu-custom-2%2Favatar.jpg'
       };
-      expect(resolvePlayerAvatar(customUser)).toBe('https://firebasestorage.googleapis.com/v0/b/project/o/users%2Fu-custom-2%2Favatar.jpg');
+      expect(resolvePlayerAvatar(customUser)).toBe('https://firebasestorage.googleapis.com/v0/b/influential-odyssey-hggh3.firebasestorage.app/o/users%2Fu-custom-2%2Favatar.jpg');
 
       // Real user with preexisting saved photo is preserved untouched
       const demoAhmed: Partial<UserProfile> = {

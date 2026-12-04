@@ -2,28 +2,14 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Default deny catch-all
+    // Default deny catch-all (SEC-08)
     match /{document=**} {
       allow read, write: if false;
     }
 
-    // Diagnostic / Healthcheck collection (Admin-only round-trip check via AdminPanelModal)
-    // Strictly restricted to active verified admins and single `health_check` doc with allowlisted keys
-    // so unauthenticated/ordinary users can never read, pollute, or exhaust Firestore quota.
-    match /_connection_tests/{testId} {
-      allow read: if isAdmin();
-      allow create, update: if isAdmin()
-        && testId == 'health_check'
-        && request.resource.data.keys().hasAll(['testPing', 'clientApp', 'timestamp'])
-        && request.resource.data.keys().hasOnly(['testPing', 'clientApp', 'timestamp', 'projectId'])
-        && request.resource.data.testPing == 'OK'
-        && request.resource.data.clientApp == 'La3ib Kuwait Web'
-        && request.resource.data.timestamp is int
-        && (!('projectId' in request.resource.data) || (request.resource.data.projectId is string && request.resource.data.projectId.size() <= 128));
-      allow delete: if isAdmin();
-    }
-
-    // Helper functions
+    // -------------------------------------------------------------------------
+    // Core Auth, Verification, Moderation & Lifecycle Helpers
+    // -------------------------------------------------------------------------
     function isSignedIn() {
       return request.auth != null;
     }
@@ -32,149 +18,165 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
-    function isAdminRecordActive(data, uid) {
-      return ('uid' in data) && data.uid == uid
-        && ('role' in data) && data.role == 'admin'
-        && ('active' in data) && data.active == true
-        && (!('revokedAt' in data) || data.revokedAt == null);
-    }
-
-    // Authoritative Administrator Verification (SEC-06)
-    // Strictly bound to verified Firebase Auth UID + active /admins/{uid} registry document
-    // and verified email claim. Zero hardcoded email bypasses or client profile trust.
-    function isAdmin() {
-      return isSignedIn()
-        && ('email_verified' in request.auth.token)
-        && request.auth.token.email_verified == true
-        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-        && isAdminRecordActive(get(/databases/$(database)/documents/admins/$(request.auth.uid)).data, request.auth.uid);
-    }
-
     function isValidId(id) {
       return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
-    }
-
-    // Authoritative Moderation Helpers (SEC-01)
-    // Dual-source evaluation ensures zero enforcement gap before legacy user docs migrate:
-    // 1. If /userModeration/{uid} exists, it is strictly authoritative.
-    // 2. Otherwise, falls back to legacy moderation fields on /users/{uid}.
-    // Temporary restriction expirations are evaluated strictly against server request.time.
-    function hasModerationDoc(uid) {
-      return exists(/databases/$(database)/documents/userModeration/$(uid));
-    }
-
-    function getModerationDoc(uid) {
-      return get(/databases/$(database)/documents/userModeration/$(uid)).data;
-    }
-
-    function isModerationBanActive(mod) {
-      return (
-        (('isBanned' in mod) && mod.isBanned == true) ||
-        (('isSuspended' in mod) && mod.isSuspended == true)
-      ) && (
-        !('banExpiresAtTs' in mod) ||
-        mod.banExpiresAtTs == null ||
-        !(mod.banExpiresAtTs is timestamp) ||
-        request.time < mod.banExpiresAtTs
-      );
-    }
-
-    function isModerationHostingRestricted(mod) {
-      return (
-        ('canOrganize' in mod) && mod.canOrganize == false
-      ) && (
-        !('hostingRestrictionExpiresAtTs' in mod) ||
-        mod.hostingRestrictionExpiresAtTs == null ||
-        !(mod.hostingRestrictionExpiresAtTs is timestamp) ||
-        request.time < mod.hostingRestrictionExpiresAtTs
-      );
-    }
-
-    function isLegacyUserBanned(uid) {
-      return exists(/databases/$(database)/documents/users/$(uid))
-        && isModerationBanActive(get(/databases/$(database)/documents/users/$(uid)).data);
-    }
-
-    function isLegacyUserHostingRestricted(uid) {
-      return exists(/databases/$(database)/documents/users/$(uid))
-        && isModerationHostingRestricted(get(/databases/$(database)/documents/users/$(uid)).data);
-    }
-
-    function isUidBanned(uid) {
-      return hasModerationDoc(uid)
-        ? isModerationBanActive(getModerationDoc(uid))
-        : isLegacyUserBanned(uid);
-    }
-
-    function isUidHostingRestricted(uid) {
-      return hasModerationDoc(uid)
-        ? isModerationHostingRestricted(getModerationDoc(uid))
-        : isLegacyUserHostingRestricted(uid);
-    }
-
-    function isAuthUserBanned() {
-      return isSignedIn() && !isAdmin() && isUidBanned(request.auth.uid);
-    }
-
-    function isAuthUserHostingRestricted() {
-      return isSignedIn() && !isAdmin() && isUidHostingRestricted(request.auth.uid);
-    }
-
-    // Account Lifecycle Tombstone Helpers (SEC-11 / SEC-19)
-    // Prevents administratively or voluntarily deleted accounts from resurrecting profiles
-    // or continuing to interact with Firestore using stale Firebase Auth sessions.
-    function hasAccountLifecycleDoc(uid) {
-      return exists(/databases/$(database)/documents/accountLifecycle/$(uid));
-    }
-
-    function getAccountLifecycleDoc(uid) {
-      return get(/databases/$(database)/documents/accountLifecycle/$(uid)).data;
-    }
-
-    function isAccountDeleted(uid) {
-      let d = hasAccountLifecycleDoc(uid) ? getAccountLifecycleDoc(uid) : {};
-      return ('state' in d)
-        && d.state in ['deleted_by_admin', 'deleted_by_user', 'deletion_pending'];
-    }
-
-    function isAuthAccountDeleted() {
-      return isSignedIn() && !isAdmin() && isAccountDeleted(request.auth.uid);
-    }
-
-    // Allows strictly scoped reciprocal cleanup ONLY while the owner is actively executing
-    // voluntary self-deletion (state == 'deletion_pending' && deletionType == 'voluntary').
-    // Permanently deleted accounts (deleted_by_admin / deleted_by_user) and admin deletion_pending
-    // are ALWAYS blocked.
-    function isVoluntaryDeletionInProgress(uid) {
-      let d = hasAccountLifecycleDoc(uid) ? getAccountLifecycleDoc(uid) : {};
-      return ('state' in d)
-        && d.state == 'deletion_pending'
-        && ('deletionType' in d)
-        && d.deletionType == 'voluntary';
     }
 
     function hasRecentAuth() {
       return isSignedIn()
         && ('auth_time' in request.auth.token)
         && request.auth.token.auth_time is int
-        && (request.time.toMillis() - (request.auth.token.auth_time * 1000)) <= 300000;
+        && (request.time.toMillis() / 1000 - request.auth.token.auth_time) <= 300;
     }
 
-    function isActiveUser() {
-      return isSignedIn() && (isAdmin() || (!isUidBanned(request.auth.uid) && !isAccountDeleted(request.auth.uid)));
+    function isAdmin() {
+      let adminData = isSignedIn()
+        && ('email_verified' in request.auth.token)
+        && request.auth.token.email_verified == true
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        ? get(/databases/$(database)/documents/admins/$(request.auth.uid)).data
+        : null;
+      return adminData != null
+        && adminData.role == 'admin'
+        && adminData.active == true
+        && (!('revokedAt' in adminData) || adminData.revokedAt == null);
+    }
+
+    function isAuthAccountDeleted() {
+      let lifecycle = isSignedIn()
+        && exists(/databases/$(database)/documents/accountLifecycle/$(request.auth.uid))
+        ? get(/databases/$(database)/documents/accountLifecycle/$(request.auth.uid)).data
+        : null;
+      return lifecycle != null && (!('state' in lifecycle) || lifecycle.state != 'active');
+    }
+
+    function isVoluntaryDeletionInProgress(uid) {
+      let lifecycle = isSignedIn()
+        && exists(/databases/$(database)/documents/accountLifecycle/$(uid))
+        ? get(/databases/$(database)/documents/accountLifecycle/$(uid)).data
+        : null;
+      return lifecycle != null
+        && ('state' in lifecycle)
+        && lifecycle.state == 'deletion_pending'
+        && ('deletionType' in lifecycle)
+        && lifecycle.deletionType == 'voluntary';
+    }
+
+    function isModerationBanActive(mod) {
+      let flagged = (('isBanned' in mod) && mod.isBanned == true)
+        || (('isSuspended' in mod) && mod.isSuspended == true);
+      let hasTs = ('banExpiresAtTs' in mod) && mod.banExpiresAtTs != null;
+      let hasStr = ('banExpiresAt' in mod) && mod.banExpiresAt != null && mod.banExpiresAt != '';
+      return flagged
+        && (hasTs ? (!(mod.banExpiresAtTs is timestamp) || request.time < mod.banExpiresAtTs) : true)
+        && (!hasStr || hasTs);
+    }
+
+    function isModerationHostingRestricted(mod) {
+      let flagged = ('canOrganize' in mod) && mod.canOrganize == false;
+      let hasTs = ('hostingRestrictionExpiresAtTs' in mod) && mod.hostingRestrictionExpiresAtTs != null;
+      return flagged
+        && (hasTs ? (!(mod.hostingRestrictionExpiresAtTs is timestamp) || request.time < mod.hostingRestrictionExpiresAtTs) : true);
+    }
+
+    function isAuthUserBanned() {
+      let hasMod = isSignedIn() && exists(/databases/$(database)/documents/userModeration/$(request.auth.uid));
+      let mod = hasMod ? get(/databases/$(database)/documents/userModeration/$(request.auth.uid)).data : null;
+      let hasUsr = !hasMod && isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+      let usr = hasUsr ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data : null;
+      let src = mod != null ? mod : usr;
+      return src != null && isModerationBanActive(src);
     }
 
     function canUserOrganize() {
-      return isSignedIn() && (isAdmin() || (!isUidBanned(request.auth.uid) && !isUidHostingRestricted(request.auth.uid) && !isAccountDeleted(request.auth.uid)));
+      let hasMod = isSignedIn() && exists(/databases/$(database)/documents/userModeration/$(request.auth.uid));
+      let mod = hasMod ? get(/databases/$(database)/documents/userModeration/$(request.auth.uid)).data : null;
+      let hasUsr = !hasMod && isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+      let usr = hasUsr ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data : null;
+      let src = mod != null ? mod : usr;
+      return isSignedIn()
+        && !isAuthAccountDeleted()
+        && (src == null || (!isModerationBanActive(src) && !isModerationHostingRestricted(src)));
     }
 
-    // Kuwait Standard Time (UTC+3, no DST) calendar day integer YYYYMMDD
+    function isActiveUser() {
+      return isSignedIn() && !isAuthAccountDeleted() && !isAuthUserBanned();
+    }
+
+    // -------------------------------------------------------------------------
+    // Kuwait Timezone (UTC+3, no DST) & Game Lifecycle Helpers (SEC-02)
+    // -------------------------------------------------------------------------
     function kuwaitDayNumber(ts) {
       let kt = ts + duration.value(3, 'h');
       return kt.year() * 10000 + kt.month() * 100 + kt.day();
     }
 
-    // Strict schema validation for authoritative per-user hosting limit tracking
+    function isValidCalendarYmd(y, m, d) {
+      let isLeap = (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0));
+      let maxDay = m == 2 ? (isLeap ? 29 : 28) : (m in [4, 6, 9, 11] ? 30 : 31);
+      return y >= 2020 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= maxDay;
+    }
+
+    function isValidScheduleStrings(dateStr, startTimeStr, endTimeStr) {
+      return dateStr is string
+        && startTimeStr is string
+        && endTimeStr is string
+        && dateStr.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && startTimeStr.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
+        && endTimeStr.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
+        && endTimeStr != startTimeStr
+        && isValidCalendarYmd(int(dateStr[0:4]), int(dateStr[5:7]), int(dateStr[8:10]));
+    }
+
+    function computeKuwaitGameEndAt(dateStr, startTimeStr, endTimeStr) {
+      let y = int(dateStr[0:4]);
+      let m = int(dateStr[5:7]);
+      let d = int(dateStr[8:10]);
+      let startMin = int(startTimeStr[0:2]) * 60 + int(startTimeStr[3:5]);
+      let endMin = int(endTimeStr[0:2]) * 60 + int(endTimeStr[3:5]);
+      let extraDayMin = endMin <= startMin ? 1440 : 0;
+      return timestamp.date(y, m, d) + duration.value(endMin + extraDayMin - 180, 'm');
+    }
+
+    function hasValidCanonicalEndAt(data) {
+      return ('endAt' in data)
+        && data.endAt is timestamp
+        && ('date' in data)
+        && ('startTime' in data)
+        && ('endTime' in data)
+        && isValidScheduleStrings(data.date, data.startTime, data.endTime)
+        && data.endAt == computeKuwaitGameEndAt(data.date, data.startTime, data.endTime);
+    }
+
+    function isGameActionable(data) {
+      return ('status' in data)
+        && data.status in ['Open', 'Almost Full', 'Full']
+        && (!('moderated' in data) || data.moderated != true)
+        && (
+          ('endAt' in data && data.endAt != null)
+            ? (hasValidCanonicalEndAt(data) && request.time < data.endAt)
+            : (
+              ('date' in data)
+              && ('startTime' in data)
+              && ('endTime' in data)
+              && isValidScheduleStrings(data.date, data.startTime, data.endTime)
+              && request.time < computeKuwaitGameEndAt(data.date, data.startTime, data.endTime)
+            )
+        );
+    }
+
+    function isGameEligibleForAutoCompletion(data) {
+      return ('status' in data)
+        && data.status in ['Open', 'Almost Full', 'Full']
+        && (!('moderated' in data) || data.moderated != true)
+        && hasValidCanonicalEndAt(data)
+        && request.time >= data.endAt;
+    }
+
+    function expectedStatusForCount(count, maxPlayers) {
+      return count >= maxPlayers ? 'Full' : (count >= maxPlayers - 1 ? 'Almost Full' : 'Open');
+    }
+
     function isValidHostingLimitData(data, userId) {
       return data.keys().hasAll(['userId', 'dailyCount', 'lastPublishedAt', 'lastGameId', 'updatedAt'])
         && data.keys().hasOnly(['userId', 'dailyCount', 'lastPublishedAt', 'lastGameId', 'updatedAt'])
@@ -189,814 +191,477 @@ service cloud.firestore {
         && isValidId(data.lastGameId);
     }
 
-    // =========================================================================
-    // Authoritative Game Lifecycle & Kuwait (UTC+3) Expiration Helpers (SEC-02)
-    // Kuwait Standard Time is fixed UTC+3 year-round (no DST).
-    // Mirrors src/lib/gameLifecycle.ts so server rules never trust client clocks
-    // or client-fabricated expiration timestamps.
-    // =========================================================================
-
-    function isValidIsoDateStr(d) {
-      return d is string
-        && d.size() == 10
-        && d.matches('^20[2-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$');
-    }
-
-    function isValidTimeStr(t) {
-      return t is string
-        && t.size() == 5
-        && t.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$');
-    }
-
-    // Computes canonical UTC timestamp for Kuwait local schedule (date, startTime, endTime)
-    // and validates that dateStr is a real calendar date in a single pass (rejects impossible dates
-    // like 2026-02-30 or 2026-04-31 by returning sentinel 1970-01-01).
-    // If endMin <= startMin (e.g. 23:00 -> 01:00), adds 24h to cross midnight cleanly across
-    // month boundaries, leap years, and Dec 31 -> Jan 1 year boundaries.
-    function computeKuwaitGameEndAt(dateStr, startTimeStr, endTimeStr) {
-      let dParts = dateStr.split('-');
-      let sParts = startTimeStr.split(':');
-      let eParts = endTimeStr.split(':');
-      let y = int(dParts[0]);
-      let m = int(dParts[1]);
-      let day = int(dParts[2]);
-      let baseDate = timestamp.date(y, m, day);
-      let startMin = int(sParts[0]) * 60 + int(sParts[1]);
-      let endMin = int(eParts[0]) * 60 + int(eParts[1]);
-      let dayOffset = (endMin <= startMin) ? duration.value(24, 'h') : duration.value(0, 'h');
-      return (baseDate.year() == y && baseDate.month() == m && baseDate.day() == day)
-        ? (baseDate - duration.value(3, 'h') + dayOffset + duration.value(endMin, 'm'))
-        : timestamp.date(1970, 1, 1);
-    }
-
-    function hasValidScheduleFields(data) {
-      return ('date' in data) && isValidIsoDateStr(data.date)
-        && ('startTime' in data) && isValidTimeStr(data.startTime)
-        && ('endTime' in data) && isValidTimeStr(data.endTime);
-    }
-
-    // Verifies canonical endAt is a real Firestore timestamp strictly equal to Kuwait schedule end instant
-    function hasValidCanonicalEndAt(data) {
-      return hasValidScheduleFields(data)
-        && ('endAt' in data)
-        && data.endAt is timestamp
-        && data.endAt > timestamp.date(2020, 1, 1)
-        && data.endAt == computeKuwaitGameEndAt(data.date, data.startTime, data.endTime);
-    }
-
-    function expectedActiveGameStatus(count, maxPlayers) {
-      return count >= maxPlayers
-        ? 'Full'
-        : (count >= maxPlayers - 1 ? 'Almost Full' : 'Open');
-    }
-
-    // Fail-closed check: returns true ONLY when game is active, non-moderated, and strictly before
-    // its validated scheduled end time according to server request.time.
-    // Supports legacy unmigrated docs (without endAt) only if their explicit schedule is valid & future.
-    function isGameActionable(data) {
-      return ('status' in data)
-        && data.status in ['Open', 'Almost Full', 'Full']
-        && (!('moderated' in data) || data.moderated != true)
-        && (
-          ('endAt' in data)
-            ? (data.endAt is timestamp && request.time < data.endAt && hasValidCanonicalEndAt(data))
-            : (hasValidScheduleFields(data) && request.time < computeKuwaitGameEndAt(data.date, data.startTime, data.endTime))
-        );
-    }
-
-    // Strict check for automatic completion of an expired game:
-    // - Must currently be in an active non-terminal status (never Cancelled or already Completed)
-    // - Must NOT be moderated
-    // - Must have a valid, schedule-consistent canonical Firestore timestamp `endAt`
-    // - Server request.time must have reached or passed `endAt`
-    // Missing or malformed `endAt` or inconsistent schedules ALWAYS fail closed (return false).
-    function isGameEligibleForAutoCompletion(data) {
-      return ('status' in data)
-        && data.status in ['Open', 'Almost Full', 'Full']
-        && (!('moderated' in data) || data.moderated != true)
-        && ('endAt' in data)
-        && data.endAt is timestamp
-        && request.time >= data.endAt
-        && hasValidCanonicalEndAt(data);
-    }
-
-    // =========================================================================
-    // SEC-03, SEC-04, SEC-15 Integrity Helpers
-    // =========================================================================
-
-    function isGameCompletedForRating(data) {
-      return ('status' in data)
-        && data.status != 'Cancelled'
-        && (!('moderated' in data) || data.moderated != true)
-        && (
-          data.status == 'Completed'
-          || isGameEligibleForAutoCompletion(data)
-        );
-    }
-
-    function isUserInGameRoster(gameId, gameData, uid) {
-      return (('organizerId' in gameData) && gameData.organizerId == uid)
-        || (('organizer' in gameData) && ('id' in gameData.organizer) && gameData.organizer.id == uid)
-        || (('participantIds' in gameData) && (uid in gameData.participantIds))
-        || exists(/databases/$(database)/documents/games/$(gameId)/participants/$(uid));
-    }
-
-    function getSafeIntCounter(data, field) {
-      return (field in data && data[field] is int && data[field] >= 0) ? data[field] : 0;
-    }
-
-    function decCounter(val) {
-      return val > 0 ? val - 1 : 0;
-    }
-
-    // SEC-03: Dedicated helper invoked ONLY after cheap key/caller checks pass in isValidRatingAggregateUpdate.
-    function isValidRatingAggregateDoc(userId, ratingId) {
-      let rDoc = (!exists(/databases/$(database)/documents/ratings/$(ratingId)) && existsAfter(/databases/$(database)/documents/ratings/$(ratingId)))
-        ? getAfter(/databases/$(database)/documents/ratings/$(ratingId)).data
-        : null;
-      let oldCount = getSafeIntCounter(resource.data, 'ratingCount');
-      let oldSum = ('ratingSum' in resource.data && resource.data.ratingSum is number && resource.data.ratingSum >= 0)
-        ? resource.data.ratingSum
-        : (
-          oldCount > 0 && ('ratingAverage' in resource.data) && resource.data.ratingAverage is number
-            ? resource.data.ratingAverage * oldCount
-            : (
-              oldCount > 0 && ('rating' in resource.data) && resource.data.rating is number
-                ? resource.data.rating * oldCount
-                : 0
-            )
-        );
-      let newCount = oldCount + 1;
-      let expectedSum = rDoc != null ? (oldSum + rDoc.rating) : 0;
-      let expectedAvg = expectedSum / newCount;
-      return rDoc != null
-        && rDoc.raterId == request.auth.uid
-        && rDoc.targetUserId == userId
-        && request.resource.data.ratingCount == newCount
-        && request.resource.data.ratingSum is number
-        && math.abs(request.resource.data.ratingSum - expectedSum) <= 0.11
-        && request.resource.data.rating is number
-        && request.resource.data.rating >= 1
-        && request.resource.data.rating <= 5
-        && math.abs(request.resource.data.rating - expectedAvg) <= 0.11
-        && request.resource.data.ratingAverage is number
-        && request.resource.data.ratingAverage == request.resource.data.rating;
-    }
-
-    // SEC-03: Verifies that a rating aggregate update on /users/{userId} is atomically coupled
-    // to a brand-new /ratings/{lastRatingId} document created in the same transaction by the caller.
-    // Cheap caller & key-allowlist checks run BEFORE any DB lookup so non-rating updates cost 0 calls.
-    function isValidRatingAggregateUpdate(userId) {
-      let keys = request.resource.data.diff(resource.data).affectedKeys();
-      let ratingId = ('lastRatingId' in request.resource.data) ? request.resource.data.lastRatingId : '';
-      return isSignedIn()
-        && request.auth.uid != userId
-        && isValidId(userId)
-        && keys.hasOnly(['rating', 'ratingAverage', 'ratingCount', 'ratingSum', 'lastRatingId', 'updatedAt'])
-        && isValidId(ratingId)
-        && isActiveUser()
-        && isValidRatingAggregateDoc(userId, ratingId);
-    }
-
-    // Dedicated edge-verification helpers called ONLY after arithmetic counter-delta checks pass,
-    // guaranteeing zero wasted exists/existsAfter calls toward Firestore's 10/20 access-call limits.
-    function isFollowerAddedEdge(targetUid, callerUid) {
-      return !exists(/databases/$(database)/documents/users/$(targetUid)/followers/$(callerUid))
-        && existsAfter(/databases/$(database)/documents/users/$(targetUid)/followers/$(callerUid))
-        && existsAfter(/databases/$(database)/documents/users/$(callerUid)/following/$(targetUid));
-    }
-
-    function isFollowerRemovedEdge(targetUid, callerUid) {
-      return exists(/databases/$(database)/documents/users/$(targetUid)/followers/$(callerUid))
-        && !existsAfter(/databases/$(database)/documents/users/$(targetUid)/followers/$(callerUid));
-    }
-
-    function isFollowingAddedEdge(ownerUid, targetUid) {
-      return !exists(/databases/$(database)/documents/users/$(ownerUid)/following/$(targetUid))
-        && existsAfter(/databases/$(database)/documents/users/$(ownerUid)/following/$(targetUid))
-        && existsAfter(/databases/$(database)/documents/users/$(targetUid)/followers/$(ownerUid));
-    }
-
-    function isFollowingRemovedEdge(ownerUid, targetUid) {
-      return exists(/databases/$(database)/documents/users/$(ownerUid)/following/$(targetUid))
-        && !existsAfter(/databases/$(database)/documents/users/$(ownerUid)/following/$(targetUid));
-    }
-
-    function isFriendAddedEdge(profileUid, otherUid, requestOwnerUid, requestSenderUid) {
-      return !exists(/databases/$(database)/documents/users/$(profileUid)/friends/$(otherUid))
-        && existsAfter(/databases/$(database)/documents/users/$(profileUid)/friends/$(otherUid))
-        && exists(/databases/$(database)/documents/users/$(requestOwnerUid)/friendRequests/$(requestSenderUid))
-        && !existsAfter(/databases/$(database)/documents/users/$(requestOwnerUid)/friendRequests/$(requestSenderUid));
-    }
-
-    function isFriendRemovedEdge(profileUid, otherUid) {
-      return exists(/databases/$(database)/documents/users/$(profileUid)/friends/$(otherUid))
-        && !existsAfter(/databases/$(database)/documents/users/$(profileUid)/friends/$(otherUid));
-    }
-
-    function isBlockingTargetEdge(blockerUid, blockedUid) {
-      return existsAfter(/databases/$(database)/documents/users/$(blockerUid)/blocked/$(blockedUid));
-    }
-
-    // SEC-03: Verifies that a target user's social counter update (followerCount/followingCount/friendCount)
-    // is strictly coupled 1-for-1 to an actual atomic follow/unfollow/friend/unfriend/block edge mutation.
-    // Evaluates cheap key/arithmetic checks BEFORE invoking any edge lookup helper to stay well within
-    // Firestore's 10-call (single-doc) and 20-call (multi-doc batch/transaction) access limits.
-    function isValidTargetSocialCounterUpdate(userId) {
-      let keys = request.resource.data.diff(resource.data).affectedKeys();
-      let caller = request.auth.uid;
-      let oldFollowers = getSafeIntCounter(resource.data, 'followerCount');
-      let oldFollowing = getSafeIntCounter(resource.data, 'followingCount');
-      let oldFriends = getSafeIntCounter(resource.data, 'friendCount');
-      let newFollowers = getSafeIntCounter(request.resource.data, 'followerCount');
-      let newFollowing = getSafeIntCounter(request.resource.data, 'followingCount');
-      let newFriends = getSafeIntCounter(request.resource.data, 'friendCount');
-      return isSignedIn()
-        && caller != userId
-        && isValidId(userId)
-        && keys.hasOnly(['followerCount', 'followingCount', 'friendCount', 'updatedAt'])
-        && (!('updatedAt' in keys) || request.resource.data.updatedAt is timestamp || (request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 64))
-        && !isAuthUserBanned()
-        && (
-          // Follow (strictly active, non-deleted caller)
-          (keys.hasOnly(['followerCount', 'updatedAt']) && newFollowers == oldFollowers + 1 && !isAuthAccountDeleted() && isFollowerAddedEdge(userId, caller))
-          ||
-          // Unfollow or voluntary self-deletion cleanup
-          (keys.hasOnly(['followerCount', 'updatedAt']) && newFollowers == decCounter(oldFollowers) && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(caller)) && isFollowerRemovedEdge(userId, caller))
-          ||
-          // Friend accept (strictly active, non-deleted caller)
-          (keys.hasOnly(['friendCount', 'updatedAt']) && newFriends == oldFriends + 1 && !isAuthAccountDeleted() && isFriendAddedEdge(userId, caller, caller, userId))
-          ||
-          // Unfriend or voluntary self-deletion cleanup
-          (keys.hasOnly(['friendCount', 'updatedAt']) && newFriends == decCounter(oldFriends) && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(caller)) && isFriendRemovedEdge(userId, caller))
-          ||
-          // Atomic block cleanup (strictly non-deleted caller; may simultaneously sever follower, following, and friend edges)
-          (
-            (newFollowers != oldFollowers || newFollowing != oldFollowing || newFriends != oldFriends)
-            && !isAuthAccountDeleted()
-            && isBlockingTargetEdge(caller, userId)
-            && (newFollowers == oldFollowers || (newFollowers == decCounter(oldFollowers) && isFollowerRemovedEdge(userId, caller)))
-            && (newFollowing == oldFollowing || (newFollowing == decCounter(oldFollowing) && isFollowingRemovedEdge(userId, caller)))
-            && (newFriends == oldFriends || (newFriends == decCounter(oldFriends) && isFriendRemovedEdge(userId, caller)))
-          )
-        );
-    }
-
-    // SEC-03: Verifies that an owner's own social counter update is strictly coupled 1-for-1
-    // to an actual atomic edge mutation with `lastSocialTargetId`.
-    // Evaluates cheap arithmetic deltas BEFORE invoking any edge lookup helper to minimize DB reads.
-    function isValidSelfSocialCounterUpdate(userId) {
-      let keys = request.resource.data.diff(resource.data).affectedKeys();
-      let target = ('lastSocialTargetId' in request.resource.data) ? request.resource.data.lastSocialTargetId : '';
-      let oldFollowers = getSafeIntCounter(resource.data, 'followerCount');
-      let oldFollowing = getSafeIntCounter(resource.data, 'followingCount');
-      let oldFriends = getSafeIntCounter(resource.data, 'friendCount');
-      let newFollowers = getSafeIntCounter(request.resource.data, 'followerCount');
-      let newFollowing = getSafeIntCounter(request.resource.data, 'followingCount');
-      let newFriends = getSafeIntCounter(request.resource.data, 'friendCount');
-      return isOwner(userId)
-        && isValidId(target)
-        && target != userId
-        && keys.hasOnly(['followerCount', 'followingCount', 'friendCount', 'lastSocialTargetId', 'updatedAt'])
-        && (!('updatedAt' in keys) || request.resource.data.updatedAt is timestamp || (request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 64))
-        && !isAuthUserBanned()
-        && !isAccountDeleted(userId)
-        && (
-          (newFollowing == oldFollowing + 1 && newFollowers == oldFollowers && newFriends == oldFriends && isFollowingAddedEdge(userId, target))
-          ||
-          (newFollowing == decCounter(oldFollowing) && newFollowers == oldFollowers && newFriends == oldFriends && isFollowingRemovedEdge(userId, target))
-          ||
-          (newFriends == oldFriends + 1 && newFollowers == oldFollowers && newFollowing == oldFollowing && isFriendAddedEdge(userId, target, userId, target))
-          ||
-          (newFriends == decCounter(oldFriends) && newFollowers == oldFollowers && newFollowing == oldFollowing && isFriendRemovedEdge(userId, target))
-          ||
-          (
-            (newFollowers != oldFollowers || newFollowing != oldFollowing || newFriends != oldFriends)
-            && isBlockingTargetEdge(userId, target)
-            && (newFollowers == oldFollowers || (newFollowers == decCounter(oldFollowers) && isFollowerRemovedEdge(userId, target)))
-            && (newFollowing == oldFollowing || (newFollowing == decCounter(oldFollowing) && isFollowingRemovedEdge(userId, target)))
-            && (newFriends == oldFriends || (newFriends == decCounter(oldFriends) && isFriendRemovedEdge(userId, target)))
-          )
-        );
-    }
-
-    // SEC-04: Proves that a player joining a game preserves ALL existing participant entries
-    // byte-for-byte and appends ONLY their own valid, unpaid/free, unconfirmed participant entry.
-    function isValidGameJoinAddedEntry(added, gameData) {
-      let gamePrice = ('pricePerPlayerKWD' in gameData && gameData.pricePerPlayerKWD is number)
-        ? gameData.pricePerPlayerKWD
-        : (('pricePerPlayer' in gameData && gameData.pricePerPlayer is number) ? gameData.pricePerPlayer : 0);
-      return added is map
-        && ('userId' in added) && added.userId == request.auth.uid
-        && (!('paidAmountKWD' in added) || added.paidAmountKWD == 0)
-        && (!('attendanceConfirmed' in added) || added.attendanceConfirmed == false)
-        && (!('paymentStatus' in added) || (
-          gamePrice > 0
-            ? added.paymentStatus in ['unpaid', 'Pending', 'pending']
-            : added.paymentStatus in ['paid', 'Paid']
+    function hasValidCostSharingLimit(data) {
+      let hasConfirmedCap = ('confirmedVenueCostKWD' in data) && data.confirmedVenueCostKWD != null;
+      return (!('confirmedVenueCostKWD' in data) || data.confirmedVenueCostKWD == null || (data.confirmedVenueCostKWD is number && data.confirmedVenueCostKWD >= 0))
+        && (!('totalCourtCostKWD' in data) || (data.totalCourtCostKWD is number && data.totalCourtCostKWD >= 0 && (!hasConfirmedCap || data.totalCourtCostKWD <= data.confirmedVenueCostKWD + 0.00001)))
+        && (!('pricePerPlayerKWD' in data) || (data.pricePerPlayerKWD is number && data.pricePerPlayerKWD >= 0 && (!hasConfirmedCap || !('maxPlayers' in data) || !(data.maxPlayers is number) || (data.pricePerPlayerKWD * data.maxPlayers) <= data.confirmedVenueCostKWD + 0.00001)))
+        && (!('costSharing' in data) || data.costSharing == null || (
+          data.costSharing is map
+          && (!('totalAmountKWD' in data.costSharing) || data.costSharing.totalAmountKWD == null || (data.costSharing.totalAmountKWD is number && data.costSharing.totalAmountKWD >= 0 && (!hasConfirmedCap || data.costSharing.totalAmountKWD <= data.confirmedVenueCostKWD + 0.00001)))
+          && (!('estimatedShare' in data.costSharing) || data.costSharing.estimatedShare == null || (data.costSharing.estimatedShare is number && data.costSharing.estimatedShare >= 0 && (!hasConfirmedCap || !('maxPlayers' in data) || !(data.maxPlayers is number) || (data.costSharing.estimatedShare * data.maxPlayers) <= data.confirmedVenueCostKWD + 0.00001)))
         ));
     }
 
-    function isValidGameJoinParticipantAppend(gameData) {
-      let oldList = ('participants' in gameData && gameData.participants is list) ? gameData.participants : [];
-      let oldLen = oldList.size();
-      let newList = ('participants' in request.resource.data) ? request.resource.data.participants : null;
-      return newList is list
-        && newList.size() == oldLen + 1
-        && (oldLen == 0 || newList[0:oldLen] == oldList)
-        && isValidGameJoinAddedEntry(newList[oldLen], gameData);
-    }
-
-    // SEC-04: Proves that a player leaving a game preserves ALL remaining participant entries
-    // byte-for-byte and removes ONLY their own entry (cannot drop or alter any other player).
-    function isValidRemovedSingleParticipant(oldList, newList) {
-      let removed = oldList.removeAll(newList);
-      return removed.size() == 1
-        && removed[0] is map
-        && ('userId' in removed[0])
-        && removed[0].userId == request.auth.uid;
-    }
-
-    function isValidGameLeaveParticipantRemoval() {
-      let oldList = ('participants' in resource.data) ? resource.data.participants : null;
-      let newList = ('participants' in request.resource.data) ? request.resource.data.participants : null;
-      return oldList is list
-        && newList is list
-        && newList.size() == oldList.size() - 1
-        && oldList.hasAll(newList)
-        && isValidRemovedSingleParticipant(oldList, newList);
-    }
-
-    // SEC-15: Support attachment URL & schema validation
-    // Permits ONLY La3ib Server-Brokered private support attachment refs (`/api/storage/download?path=supportAttachments%2F{uploaderUid}%2F...`),
-    // legacy La3ib Firebase Storage URLs strictly under `supportAttachments/{uploaderUid}/`,
-    // OR strictly bounded base64 raster images (JPEG/PNG/WebP). Blocks javascript:, SVG, HTML, external URLs.
-    function isValidSupportAttachmentUrl(url, uploaderUid) {
-      return url is string && (
-        (
-          url.size() <= 512
-          && !url.matches('.*\\.\\..*')
-          && !url.matches('.*(%2e|%2E|%25).*')
-          && url.matches('^/api/storage/download\\?path=supportAttachments%2F' + uploaderUid + '%2F[A-Za-z0-9._\\-]+$')
-        ) || (
-          url.size() <= 2048
-          && !url.matches('.*\\.\\..*')
-          && !url.matches('.*(%2e|%2E).*')
-          && url.matches('^https://firebasestorage\\.googleapis\\.com/v0/b/influential-odyssey-hggh3\\.(firebasestorage\\.app|appspot\\.com)/o/supportAttachments%2F' + uploaderUid + '%2F[A-Za-z0-9._\\-]+(\\?.*)?$')
-        ) || (
-          url.size() <= 350000
-          && url.matches('^data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$')
-        )
-      );
-    }
-
-    function isValidSupportAttachmentItem(att, uploaderUid) {
-      return att is map
-        && att.keys().hasAll(['id', 'name', 'url'])
-        && att.keys().hasOnly(['id', 'name', 'url', 'size', 'type'])
-        && att.id is string && att.id.size() > 0 && att.id.size() <= 128
-        && att.name is string && att.name.size() > 0 && att.name.size() <= 160
-        && (!('size' in att) || (att.size is number && att.size >= 0 && att.size <= 5242880))
-        && (!('type' in att) || att.type in ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'])
-        && isValidSupportAttachmentUrl(att.url, uploaderUid);
-    }
-
-    function isValidSupportAttachmentsList(atts, uploaderUid) {
-      return atts is list
-        && atts.size() <= 3
-        && (atts.size() < 1 || isValidSupportAttachmentItem(atts[0], uploaderUid))
-        && (atts.size() < 2 || isValidSupportAttachmentItem(atts[1], uploaderUid))
-        && (atts.size() < 3 || isValidSupportAttachmentItem(atts[2], uploaderUid));
-    }
-
-    // =========================================================================
-    // SEC-14 & SEC-21 User Privacy & Media Integrity Helpers
-    // =========================================================================
-
-    function hasProhibitedPublicUserFields(data) {
-      return data.keys().hasAny([
-        'email', 'phone',
-        'banReason', 'bannedAt', 'banExpiresAt', 'banExpiresAtTs', 'bannedBy',
-        'unbannedAt', 'unbannedBy',
-        'hostingRestrictionReason', 'hostingRestrictedAt',
-        'hostingRestrictionExpiresAt', 'hostingRestrictionExpiresAtTs', 'hostingRestrictedBy'
-      ]);
+    // -------------------------------------------------------------------------
+    // Media, Privacy & Support Helpers (SEC-05, SEC-14, SEC-15, SEC-21)
+    // -------------------------------------------------------------------------
+    function isSafePublicMediaUrl(url) {
+      return url is string
+        && url.size() > 0
+        && url.size() <= 2048
+        && !url.matches('.*\\.\\..*')
+        && !url.matches('(?i)^\\s*(javascript:|data:|vbscript:|blob:).*')
+        && (
+          url.matches('^/api/storage/public/(users|venues)/[a-zA-Z0-9_\\-]+/[a-zA-Z0-9_\\-.]+\\.(jpg|jpeg|png|webp|gif)$')
+          || url.matches('^https://(www\\.)?la3ibkw\\.com/api/storage/public/(users|venues)/[a-zA-Z0-9_\\-]+/[a-zA-Z0-9_\\-.]+\\.(jpg|jpeg|png|webp|gif)$')
+          || url.matches('^https://firebasestorage\\.googleapis\\.com/v0/b/influential-odyssey-hggh3\\.firebasestorage\\.app/o/(users|venues)%2F[a-zA-Z0-9_%\\-.]+\\.(jpg|jpeg|png|webp|gif).*')
+          || url.matches('^https://(lh[0-9]+\\.googleusercontent\\.com|images\\.unsplash\\.com)/.*')
+        );
     }
 
     function isSafePublicAvatarValue(val) {
-      return val is string && (
-        val == '' ||
-        (val.size() <= 512 && !val.matches('.*\\.\\..*') && val.matches('^/api/storage/public/users/[A-Za-z0-9_\\-]+/[A-Za-z0-9._\\-]+$')) ||
-        (val.size() <= 2048 && val.matches('^https://.*') && !val.matches('.*/o/bookings%2F.*') && !val.matches('.*/api/storage/download.*')) ||
-        (val.size() <= 256 && !val.matches('.*\\.\\..*') && val.matches('^/assets/[A-Za-z0-9/._\\-]+$')) ||
-        // Permits ONLY the tiny built-in neutral default silhouette SVG (< 512 chars), NEVER uploaded base64 raster images
-        (val.size() <= 512 && val.matches('^data:image/svg\\+xml,%3Csvg.*'))
-      );
+      return val == '' || val == null || isSafePublicMediaUrl(val);
     }
 
     function isSafePublicBannerValue(val) {
-      return val is string && (
-        val == '' ||
-        (val.size() <= 512 && !val.matches('.*\\.\\..*') && val.matches('^/api/storage/public/users/[A-Za-z0-9_\\-]+/[A-Za-z0-9._\\-]+$')) ||
-        (val.size() <= 2048 && val.matches('^https://.*') && !val.matches('.*/o/bookings%2F.*') && !val.matches('.*/api/storage/download.*')) ||
-        (val.size() <= 256 && !val.matches('.*\\.\\..*') && val.matches('^/assets/[A-Za-z0-9/._\\-]+$'))
-      );
+      return val == '' || val == null || isSafePublicMediaUrl(val);
     }
 
-    function isValidPublicPrivacyMap(privacy) {
-      return privacy is map
-        && privacy.keys().hasOnly(['showAge', 'showPhone', 'allowDirectInvites', 'isPrivateProfile'])
-        && (!('showAge' in privacy) || privacy.showAge is bool)
-        && (!('showPhone' in privacy) || privacy.showPhone == false)
-        && (!('allowDirectInvites' in privacy) || privacy.allowDirectInvites is bool)
-        && (!('isPrivateProfile' in privacy) || privacy.isPrivateProfile is bool);
+    function isValidBookingStoragePathForUser(storagePath, userId) {
+      return storagePath is string
+        && storagePath.size() > 0
+        && storagePath.size() <= 512
+        && !storagePath.matches('.*\\.\\..*')
+        && storagePath.matches('^bookings/' + userId + '/booking_[0-9]+_[a-zA-Z0-9]+\\.(jpg|jpeg|png|webp|pdf)$');
     }
 
-    // SEC-14: Enforces in Firestore rules (not just UI):
-    // 1. `age` can NEVER be stored on public `/users/{uid}` when `privacy.showAge != true` or `privacy.isPrivateProfile == true`.
-    // 2. When `privacy.isPrivateProfile == true`, extended profile details (`bio`, `favoriteSports`, `skills`) MUST be omitted/empty on public `/users/{uid}` (living in `/users/{uid}/profileDetails/details` instead).
-    // 3. SEC-21: Avatar & banner fields on `/users/{uid}` can NEVER store base64 raster data URLs or private booking URLs.
+    function hasProhibitedPublicUserFields(data) {
+      return data.keys().hasAny([
+        'email', 'phone', 'showPhone', 'banReason', 'bannedBy', 'bannedAt', 'banExpiresAt', 'banExpiresAtTs',
+        'hostingRestrictionReason', 'hostingRestrictedBy', 'hostingRestrictedAt', 'hostingRestrictionExpiresAt',
+        'hostingRestrictionExpiresAtTs', 'isSuspended'
+      ]);
+    }
+
     function isValidPublicUserPrivacyAndMedia(data) {
-      let hasPrivacy = ('privacy' in data) && data.privacy is map;
-      let showAge = hasPrivacy && ('showAge' in data.privacy) && data.privacy.showAge == true;
-      let isPrivate = hasPrivacy && ('isPrivateProfile' in data.privacy) && data.privacy.isPrivateProfile == true;
-      return (!('privacy' in data) || isValidPublicPrivacyMap(data.privacy))
-        && (!('age' in data) || data.age == null || (showAge && !isPrivate && data.age is int && data.age >= 10 && data.age <= 99))
-        && (
-          !isPrivate || (
-            (!('bio' in data) || data.bio == '' || data.bio == null)
-            && (!('favoriteSports' in data) || (data.favoriteSports is list && data.favoriteSports.size() == 0))
-            && (!('skills' in data) || (data.skills is map && data.skills.size() == 0))
-          )
-        )
-        && (!('avatar' in data) || data.avatar == null || isSafePublicAvatarValue(data.avatar))
-        && (!('photoURL' in data) || data.photoURL == null || isSafePublicAvatarValue(data.photoURL))
-        && (!('bannerUrl' in data) || data.bannerUrl == null || isSafePublicBannerValue(data.bannerUrl));
+      let hasPriv = ('privacy' in data) && data.privacy is map;
+      let privHideAge = hasPriv && ('showAge' in data.privacy) && data.privacy.showAge == false;
+      let privPrivate = hasPriv && ('isPrivateProfile' in data.privacy) && data.privacy.isPrivateProfile == true;
+      return !hasProhibitedPublicUserFields(data)
+        && (!hasPriv || data.privacy.keys().hasOnly(['showAge', 'allowDirectInvites', 'isPrivateProfile']))
+        && (!privHideAge || !('age' in data) || data.age == null)
+        && (!privPrivate || (
+          (!('age' in data) || data.age == null)
+          && (!('bio' in data) || data.bio == null || data.bio == '')
+          && (!('favoriteSports' in data) || data.favoriteSports == null || (data.favoriteSports is list && data.favoriteSports.size() == 0))
+          && (!('skills' in data) || data.skills == null || (data.skills is map && data.skills.size() == 0))
+        ))
+        && (!('age' in data) || data.age == null || (data.age is int && data.age >= 10 && data.age <= 99))
+        && (!('avatar' in data) || isSafePublicAvatarValue(data.avatar))
+        && (!('photoURL' in data) || isSafePublicAvatarValue(data.photoURL))
+        && (!('bannerUrl' in data) || isSafePublicBannerValue(data.bannerUrl));
     }
 
-    // SEC-14: Fail-closed profile visibility helper (single get(), denies if parent /users/{userId} is missing)
+    function isValidPrivateAccountDoc(data, userId) {
+      return (!('uid' in data) || data.uid == userId)
+        && (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 320))
+        && (!('phone' in data) || data.phone == null || (data.phone is string && data.phone.size() <= 40))
+        && (!('age' in data) || data.age == null || (data.age is int && data.age >= 10 && data.age <= 99))
+        && (!('privacy' in data) || (data.privacy is map && data.privacy.keys().hasOnly(['showAge', 'showPhone', 'allowDirectInvites', 'isPrivateProfile'])));
+    }
+
+    function isValidProfileDetailsDoc(data, userId) {
+      return (!('uid' in data) || data.uid == userId)
+        && (!('bio' in data) || data.bio == null || (data.bio is string && data.bio.size() <= 1000))
+        && (!('favoriteSports' in data) || data.favoriteSports == null || (data.favoriteSports is list && data.favoriteSports.size() <= 10))
+        && (!('skills' in data) || data.skills == null || data.skills is map);
+    }
+
     function isTargetProfilePublic(userId) {
       let u = exists(/databases/$(database)/documents/users/$(userId))
         ? get(/databases/$(database)/documents/users/$(userId)).data
         : null;
-      return u != null
+      return u != null && (!('privacy' in u) || !('isPrivateProfile' in u.privacy) || u.privacy.isPrivateProfile != true);
+    }
+
+    function isSafeSupportAttachmentEntry(att, uploaderUid) {
+      return att is map
+        && att.keys().hasOnly(['id', 'name', 'url', 'storagePath', 'size', 'type'])
+        && ('url' in att) && att.url is string && att.url.size() > 0 && att.url.size() <= 1500000
+        && (!('type' in att) || att.type in ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif'])
+        && (!('size' in att) || (att.size is int && att.size > 0 && att.size <= 5242880))
+        && !att.url.matches('(?i).*image/svg\\+xml.*')
+        && !att.url.matches('(?i)^\\s*(javascript:|vbscript:|data:text/).*')
         && (
-          !('privacy' in u)
-          || !(u.privacy is map)
-          || !('isPrivateProfile' in u.privacy)
-          || u.privacy.isPrivateProfile != true
+          att.url.matches('^data:image/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$')
+          || att.url.matches('^/api/storage/download\\?path=supportAttachments%2F' + uploaderUid + '%2F[a-zA-Z0-9_\\-.]+\\.(jpg|jpeg|png|webp|gif)$')
+          || att.url.matches('^https://firebasestorage\\.googleapis\\.com/v0/b/influential-odyssey-hggh3\\.firebasestorage\\.app/o/supportAttachments%2F' + uploaderUid + '%2F[a-zA-Z0-9_%\\-.]+\\.(jpg|jpeg|png|webp|gif).*')
         );
     }
 
-    function isValidPrivateAccountDoc(data, userId) {
-      return data.keys().hasOnly(['uid', 'email', 'phone', 'age', 'privacy', 'createdAt', 'updatedAt'])
-        && ('uid' in data) && data.uid == userId
-        && (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 160))
-        && (!('phone' in data) || data.phone == null || (data.phone is string && data.phone.size() <= 30))
-        && (!('age' in data) || data.age == null || (data.age is int && data.age >= 10 && data.age <= 99))
+    function isValidSupportAttachmentsList(list, uploaderUid) {
+      return list is list
+        && list.size() <= 3
+        && (list.size() < 1 || isSafeSupportAttachmentEntry(list[0], uploaderUid))
+        && (list.size() < 2 || isSafeSupportAttachmentEntry(list[1], uploaderUid))
+        && (list.size() < 3 || isSafeSupportAttachmentEntry(list[2], uploaderUid));
+    }
+
+    // -------------------------------------------------------------------------
+    // Rating & Social Counter Update Helpers (SEC-03, Task 8A/8B Bounded Evals)
+    // -------------------------------------------------------------------------
+    function isValidRatingAggregateDoc(userId) {
+      let ratingId = request.resource.data.lastRatingId;
+      let oldCount = ('ratingCount' in resource.data && resource.data.ratingCount is number) ? resource.data.ratingCount : 0;
+      let oldSum = ('ratingSum' in resource.data && resource.data.ratingSum is number) ? resource.data.ratingSum : 0;
+      let nextCount = request.resource.data.ratingCount;
+      let nextSum = request.resource.data.ratingSum;
+      let ratingSnap = isValidId(ratingId)
+        && !exists(/databases/$(database)/documents/ratings/$(ratingId))
+        && existsAfter(/databases/$(database)/documents/ratings/$(ratingId))
+        ? getAfter(/databases/$(database)/documents/ratings/$(ratingId)).data
+        : null;
+      return ratingSnap != null
+        && ratingSnap.raterId == request.auth.uid
+        && ratingSnap.targetUserId == userId
+        && ratingSnap.rating is int
+        && ratingSnap.rating >= 1
+        && ratingSnap.rating <= 5
+        && nextCount is int
+        && nextCount == oldCount + 1
+        && nextSum is number
+        && nextSum == oldSum + ratingSnap.rating
+        && (!('rating' in request.resource.data) || (request.resource.data.rating is number && request.resource.data.rating >= 1 && request.resource.data.rating <= 5))
+        && (!('ratingAverage' in request.resource.data) || (request.resource.data.ratingAverage is number && request.resource.data.ratingAverage >= 1 && request.resource.data.ratingAverage <= 5));
+    }
+
+    function isValidRatingAggregateUpdate(userId) {
+      let keys = request.resource.data.diff(resource.data).affectedKeys();
+      return isSignedIn()
+        && isValidId(userId)
+        && request.auth.uid != userId
+        && keys.hasOnly(['rating', 'ratingAverage', 'ratingCount', 'ratingSum', 'lastRatingId', 'updatedAt'])
+        && keys.hasAll(['ratingCount', 'ratingSum', 'lastRatingId'])
+        && isActiveUser()
+        && isValidRatingAggregateDoc(userId);
+    }
+
+    function isFollowerAddedEdge(targetUid, actorUid) {
+      return !exists(/databases/$(database)/documents/users/$(targetUid)/followers/$(actorUid))
+        && existsAfter(/databases/$(database)/documents/users/$(targetUid)/followers/$(actorUid));
+    }
+
+    function isFollowerRemovedEdge(targetUid, actorUid) {
+      return exists(/databases/$(database)/documents/users/$(targetUid)/followers/$(actorUid))
+        && !existsAfter(/databases/$(database)/documents/users/$(targetUid)/followers/$(actorUid));
+    }
+
+    function isFollowingAddedEdge(actorUid, targetUid) {
+      return !exists(/databases/$(database)/documents/users/$(actorUid)/following/$(targetUid))
+        && existsAfter(/databases/$(database)/documents/users/$(actorUid)/following/$(targetUid));
+    }
+
+    function isFollowingRemovedEdge(actorUid, targetUid) {
+      return exists(/databases/$(database)/documents/users/$(actorUid)/following/$(targetUid))
+        && !existsAfter(/databases/$(database)/documents/users/$(actorUid)/following/$(targetUid));
+    }
+
+    function isFriendAddedEdge(u1, u2, u2a, u1a) {
+      return !exists(/databases/$(database)/documents/users/$(u1)/friends/$(u2))
+        && existsAfter(/databases/$(database)/documents/users/$(u1)/friends/$(u2))
+        && existsAfter(/databases/$(database)/documents/users/$(u2a)/friends/$(u1a));
+    }
+
+    function isFriendRemovedEdge(u1, u2) {
+      return exists(/databases/$(database)/documents/users/$(u1)/friends/$(u2))
+        && !existsAfter(/databases/$(database)/documents/users/$(u1)/friends/$(u2));
+    }
+
+    function isBlockingTargetEdge(actorUid, targetUid) {
+      return !exists(/databases/$(database)/documents/users/$(actorUid)/blocked/$(targetUid))
+        && existsAfter(/databases/$(database)/documents/users/$(actorUid)/blocked/$(targetUid));
+    }
+
+    function isValidTargetSocialCounterUpdate(userId) {
+      let keys = request.resource.data.diff(resource.data).affectedKeys();
+      let caller = request.auth.uid;
+      let oldFollowers = ('followerCount' in resource.data && resource.data.followerCount is number) ? resource.data.followerCount : 0;
+      let newFollowers = ('followerCount' in request.resource.data && request.resource.data.followerCount is number) ? request.resource.data.followerCount : oldFollowers;
+      let oldFriends = ('friendCount' in resource.data && resource.data.friendCount is number) ? resource.data.friendCount : 0;
+      let newFriends = ('friendCount' in request.resource.data && request.resource.data.friendCount is number) ? request.resource.data.friendCount : oldFriends;
+      return isSignedIn()
+        && isValidId(userId)
+        && caller != userId
+        && keys.hasOnly(['followerCount', 'friendCount', 'updatedAt'])
+        && newFollowers >= 0
+        && newFriends >= 0
         && (
-          !('privacy' in data) || (
-            data.privacy is map
-            && data.privacy.keys().hasOnly(['showAge', 'showPhone', 'allowDirectInvites', 'isPrivateProfile'])
-            && (!('showAge' in data.privacy) || data.privacy.showAge is bool)
-            && (!('showPhone' in data.privacy) || data.privacy.showPhone is bool)
-            && (!('allowDirectInvites' in data.privacy) || data.privacy.allowDirectInvites is bool)
-            && (!('isPrivateProfile' in data.privacy) || data.privacy.isPrivateProfile is bool)
+          (keys.hasOnly(['followerCount', 'updatedAt']) && newFollowers == oldFollowers + 1 && !isAuthAccountDeleted() && isFollowerAddedEdge(userId, caller))
+          || (keys.hasOnly(['followerCount', 'updatedAt']) && newFollowers == oldFollowers - 1 && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(caller)) && isFollowerRemovedEdge(userId, caller))
+          || (keys.hasOnly(['friendCount', 'updatedAt']) && newFriends == oldFriends + 1 && !isAuthAccountDeleted() && isFriendAddedEdge(userId, caller, caller, userId))
+          || (keys.hasOnly(['friendCount', 'updatedAt']) && newFriends == oldFriends - 1 && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(caller)) && isFriendRemovedEdge(userId, caller))
+          || (
+            !isAuthAccountDeleted()
+            && isBlockingTargetEdge(caller, userId)
+            && (newFollowers == oldFollowers || (newFollowers == oldFollowers - 1 && isFollowerRemovedEdge(userId, caller)))
+            && (newFriends == oldFriends || (newFriends == oldFriends - 1 && isFriendRemovedEdge(userId, caller)))
           )
-        )
-        && (!('createdAt' in data) || data.createdAt is string)
-        && (!('updatedAt' in data) || data.updatedAt is string);
+        );
     }
 
-    function isValidProfileDetailsDoc(data, userId) {
-      return data.keys().hasOnly(['uid', 'bio', 'favoriteSports', 'skills', 'updatedAt'])
-        && ('uid' in data) && data.uid == userId
-        && (!('bio' in data) || (data.bio is string && data.bio.size() <= 300))
-        && (!('favoriteSports' in data) || (data.favoriteSports is list && data.favoriteSports.size() <= 10))
-        && (!('skills' in data) || data.skills is map)
-        && (!('updatedAt' in data) || data.updatedAt is string);
+    function isValidSelfSocialCounterUpdate(userId) {
+      let keys = request.resource.data.diff(resource.data).affectedKeys();
+      let target = ('lastSocialTargetId' in request.resource.data) ? request.resource.data.lastSocialTargetId : '';
+      let oldFollowing = ('followingCount' in resource.data && resource.data.followingCount is number) ? resource.data.followingCount : 0;
+      let newFollowing = ('followingCount' in request.resource.data && request.resource.data.followingCount is number) ? request.resource.data.followingCount : oldFollowing;
+      let oldFollowers = ('followerCount' in resource.data && resource.data.followerCount is number) ? resource.data.followerCount : 0;
+      let newFollowers = ('followerCount' in request.resource.data && request.resource.data.followerCount is number) ? request.resource.data.followerCount : oldFollowers;
+      let oldFriends = ('friendCount' in resource.data && resource.data.friendCount is number) ? resource.data.friendCount : 0;
+      let newFriends = ('friendCount' in request.resource.data && request.resource.data.friendCount is number) ? request.resource.data.friendCount : oldFriends;
+      return isOwner(userId)
+        && isValidId(target)
+        && target != userId
+        && keys.hasOnly(['followingCount', 'followerCount', 'friendCount', 'lastSocialTargetId', 'updatedAt'])
+        && !isAuthAccountDeleted()
+        && newFollowing >= 0
+        && newFollowers >= 0
+        && newFriends >= 0
+        && (
+          (newFollowing == oldFollowing + 1 && newFollowers == oldFollowers && newFriends == oldFriends && isFollowingAddedEdge(userId, target))
+          || (newFollowing == oldFollowing - 1 && newFollowers == oldFollowers && newFriends == oldFriends && isFollowingRemovedEdge(userId, target))
+          || (newFriends == oldFriends + 1 && newFollowing == oldFollowing && newFollowers == oldFollowers && isFriendAddedEdge(userId, target, target, userId))
+          || (newFriends == oldFriends - 1 && newFollowing == oldFollowing && newFollowers == oldFollowers && isFriendRemovedEdge(userId, target))
+          || (
+            isBlockingTargetEdge(userId, target)
+            && (newFollowing == oldFollowing || (newFollowing == oldFollowing - 1 && isFollowingRemovedEdge(userId, target)))
+            && (newFollowers == oldFollowers || (newFollowers == oldFollowers - 1 && isFollowerRemovedEdge(userId, target)))
+            && (newFriends == oldFriends || (newFriends == oldFriends - 1 && isFriendRemovedEdge(userId, target)))
+          )
+        );
     }
 
-    function isValidBookingStoragePathForUser(path, uid) {
-      return path is string
-        && path.size() > 0
-        && path.size() <= 300
-        && path.matches('^bookings/' + uid + '/[A-Za-z0-9._\\-]{1,160}$')
-        && !path.matches('.*\\.\\..*');
+    // -------------------------------------------------------------------------
+    // Diagnostics / Healthcheck (Admin-Only)
+    // -------------------------------------------------------------------------
+    match /_connection_tests/{testId} {
+      allow read: if isAdmin();
+      allow create, update: if isAdmin()
+        && testId == 'health_check'
+        && request.resource.data.keys().hasAll(['testPing', 'clientApp', 'timestamp'])
+        && request.resource.data.keys().hasOnly(['testPing', 'clientApp', 'timestamp', 'projectId'])
+        && request.resource.data.testPing == 'OK'
+        && request.resource.data.clientApp == 'La3ib Kuwait Web'
+        && request.resource.data.timestamp is int;
+      allow delete: if isAdmin();
     }
 
-    // Authoritative Administrator Registry (/admins/{adminId}) — SEC-06
-    // Users may only check their own record via `get`. Only active verified admins may list or manage others.
-    // Prevents accidental self-deactivation/deletion lockout.
+    // -------------------------------------------------------------------------
+    // Authoritative Admin Registry (/admins/{adminId}) — SEC-06
+    // -------------------------------------------------------------------------
     match /admins/{adminId} {
       allow get: if isSignedIn() && (request.auth.uid == adminId || isAdmin());
       allow list: if isAdmin();
       allow create: if isAdmin()
         && isValidId(adminId)
+        && request.auth.uid != adminId
         && request.resource.data.uid == adminId
         && request.resource.data.role == 'admin'
         && request.resource.data.active is bool
-        && request.resource.data.grantedAt is string
-        && request.resource.data.grantedBy == request.auth.uid
-        && (!('email' in request.resource.data) || request.resource.data.email is string)
-        && (!('revokedAt' in request.resource.data) || request.resource.data.revokedAt == null || request.resource.data.revokedAt is string);
+        && (!('email' in request.resource.data) || request.resource.data.email is string);
       allow update: if isAdmin()
         && isValidId(adminId)
-        && request.resource.data.uid == adminId
-        && request.resource.data.role == 'admin'
-        && request.resource.data.active is bool
-        && (request.auth.uid != adminId || (request.resource.data.active == true && (!('revokedAt' in request.resource.data) || request.resource.data.revokedAt == null)))
-        && (!('email' in request.resource.data) || request.resource.data.email is string)
-        && (!('revokedAt' in request.resource.data) || request.resource.data.revokedAt == null || request.resource.data.revokedAt is string);
+        && request.auth.uid != adminId
+        && (!('uid' in request.resource.data) || request.resource.data.uid == adminId)
+        && (!('role' in request.resource.data) || request.resource.data.role == 'admin')
+        && (!('active' in request.resource.data) || request.resource.data.active is bool)
+        && (!('email' in request.resource.data) || request.resource.data.email is string);
       allow delete: if isAdmin() && request.auth.uid != adminId;
     }
 
-    // Protected Account Lifecycle & Deletion Tombstone Collection (/accountLifecycle/{userId}) — SEC-11 / SEC-19
-    // Immutable once recorded as deleted_by_admin; prevents profile resurrection across devices/sessions.
+    // -------------------------------------------------------------------------
+    // Account Deletion Tombstones (/accountLifecycle/{userId}) — SEC-11/SEC-19
+    // -------------------------------------------------------------------------
     match /accountLifecycle/{userId} {
-      allow get: if isAdmin() || isOwner(userId);
-      allow list: if isAdmin();
-      allow create: if isValidId(userId) && (
-        (
-          isAdmin()
-          && request.resource.data.uid == userId
-          && request.resource.data.state in ['deletion_pending', 'deleted_by_admin', 'deleted_by_user']
-          && request.resource.data.deletionType in ['admin', 'voluntary']
-          && request.resource.data.initiatedBy == request.auth.uid
-          && request.resource.data.initiatedAt is string
-          && request.resource.data.updatedAt is string
-        ) || (
-          isOwner(userId)
-          && !isAuthUserBanned()
-          && !isAuthUserHostingRestricted()
-          && hasRecentAuth()
-          && request.resource.data.uid == userId
-          && request.resource.data.state == 'deletion_pending'
-          && request.resource.data.deletionType == 'voluntary'
-          && request.resource.data.initiatedBy == request.auth.uid
-          && request.resource.data.initiatedAt is string
-          && request.resource.data.updatedAt is string
-        )
+      allow read: if isOwner(userId) || isAdmin();
+      allow create: if isAdmin() || (
+        isOwner(userId)
+        && !isAuthUserBanned()
+        && canUserOrganize()
+        && hasRecentAuth()
+        && request.resource.data.uid == userId
+        && request.resource.data.state == 'deletion_pending'
+        && request.resource.data.deletionType == 'voluntary'
+        && request.resource.data.initiatedBy == userId
       );
-      allow update: if isValidId(userId) && (
-        (
-          isAdmin()
-          && request.resource.data.uid == userId
-          && request.resource.data.state in ['deletion_pending', 'deleted_by_admin', 'deleted_by_user']
-          && request.resource.data.deletionType in ['admin', 'voluntary']
-          && request.resource.data.updatedAt is string
-        ) || (
-          // Voluntary deletion retry/completion ONLY — owner can NEVER revert deleted_by_admin or restore to active
-          isOwner(userId)
-          && !isAuthUserBanned()
-          && !isAuthUserHostingRestricted()
-          && resource.data.deletionType == 'voluntary'
-          && resource.data.state == 'deletion_pending'
-          && request.resource.data.uid == userId
-          && request.resource.data.deletionType == 'voluntary'
-          && request.resource.data.initiatedBy == resource.data.initiatedBy
-          && request.resource.data.state in ['deletion_pending', 'deleted_by_user']
-          && request.resource.data.updatedAt is string
-        )
+      allow update: if isAdmin() || (
+        isOwner(userId)
+        && hasRecentAuth()
+        && resource.data.state == 'deletion_pending'
+        && resource.data.deletionType == 'voluntary'
+        && request.resource.data.uid == userId
+        && request.resource.data.state == 'deleted_by_user'
+        && request.resource.data.deletionType == 'voluntary'
       );
       allow delete: if false;
     }
 
-    // Authoritative Protected Moderation State Collection (/userModeration/{userId})
-    // Decoupled from /users/{userId} so bans, suspensions, and hosting restrictions survive
-    // profile deletion or recreation and private moderation reasons are never public.
+    // -------------------------------------------------------------------------
+    // Authoritative Moderation State (/userModeration/{userId}) — SEC-01
+    // -------------------------------------------------------------------------
     match /userModeration/{userId} {
-      allow get: if isAdmin() || isOwner(userId);
+      allow get: if isOwner(userId) || isAdmin();
       allow list: if isAdmin();
-      allow create, update: if isAdmin()
-        && isValidId(userId)
-        && request.resource.data.userId == userId
-        && request.resource.data.isBanned is bool
-        && request.resource.data.canOrganize is bool
-        && (!('isSuspended' in request.resource.data) || request.resource.data.isSuspended is bool)
-        && (!('banReason' in request.resource.data) || request.resource.data.banReason == null || (request.resource.data.banReason is string && request.resource.data.banReason.size() <= 1000))
-        && (!('banExpiresAt' in request.resource.data) || request.resource.data.banExpiresAt == null || request.resource.data.banExpiresAt is string)
-        && (!('banExpiresAtTs' in request.resource.data) || request.resource.data.banExpiresAtTs == null || request.resource.data.banExpiresAtTs is timestamp)
-        && (!('bannedAt' in request.resource.data) || request.resource.data.bannedAt == null || request.resource.data.bannedAt is string)
-        && (!('bannedBy' in request.resource.data) || request.resource.data.bannedBy == null || request.resource.data.bannedBy is string)
-        && (!('unbannedAt' in request.resource.data) || request.resource.data.unbannedAt == null || request.resource.data.unbannedAt is string)
-        && (!('unbannedBy' in request.resource.data) || request.resource.data.unbannedBy == null || request.resource.data.unbannedBy is string)
-        && (!('hostingRestrictionReason' in request.resource.data) || request.resource.data.hostingRestrictionReason == null || (request.resource.data.hostingRestrictionReason is string && request.resource.data.hostingRestrictionReason.size() <= 1000))
-        && (!('hostingRestrictedAt' in request.resource.data) || request.resource.data.hostingRestrictedAt == null || request.resource.data.hostingRestrictedAt is string)
-        && (!('hostingRestrictionExpiresAt' in request.resource.data) || request.resource.data.hostingRestrictionExpiresAt == null || request.resource.data.hostingRestrictionExpiresAt is string)
-        && (!('hostingRestrictionExpiresAtTs' in request.resource.data) || request.resource.data.hostingRestrictionExpiresAtTs == null || request.resource.data.hostingRestrictionExpiresAtTs is timestamp)
-        && (!('hostingRestrictedBy' in request.resource.data) || request.resource.data.hostingRestrictedBy == null || request.resource.data.hostingRestrictedBy is string)
-        && request.resource.data.updatedAt is string
-        && request.resource.data.updatedBy == request.auth.uid;
-      allow delete: if isAdmin();
+      allow create, update, delete: if isAdmin();
     }
 
-    // Unique Username Reservations Collection (/usernames/{normalizedUsername}) — SEC-17
-    // Strictly atomic: `create` fails if already reserved; `update` NEVER permits changing `uid`
-    // (even by admins), preventing accidental or concurrent overwrite of another player's handle.
+    // -------------------------------------------------------------------------
+    // Unique Username Reservations (/usernames/{normalizedUsername}) — SEC-17
+    // -------------------------------------------------------------------------
     match /usernames/{normalizedUsername} {
       allow read: if isSignedIn() && (isAdmin() || !isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid));
       allow create: if isSignedIn()
-        && request.resource.data.keys().hasAll(['uid', 'username', 'normalized', 'createdAt'])
-        && request.resource.data.keys().hasOnly(['uid', 'username', 'normalized', 'createdAt', 'updatedAt'])
-        && isValidId(request.resource.data.uid)
-        && (isAdmin() || (request.auth.uid == request.resource.data.uid && !isAuthUserBanned() && !isAuthAccountDeleted()))
+        && !isAuthAccountDeleted()
+        && (request.auth.uid == request.resource.data.uid || isAdmin())
         && normalizedUsername.size() >= 3
         && normalizedUsername.size() <= 25
         && normalizedUsername.matches('^[a-z0-9_]+$')
-        && request.resource.data.normalized == normalizedUsername
-        && request.resource.data.username is string
-        && request.resource.data.username.size() >= 3
-        && request.resource.data.username.size() <= 25
-        && request.resource.data.username.lower() == normalizedUsername
-        && request.resource.data.createdAt is string
-        && request.resource.data.createdAt.size() <= 64
-        && (!('updatedAt' in request.resource.data) || (request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 64));
-      allow update: if isSignedIn()
-        && request.resource.data.keys().hasAll(['uid', 'username', 'normalized'])
+        && request.resource.data.keys().hasAll(['uid', 'username', 'normalized', 'createdAt'])
         && request.resource.data.keys().hasOnly(['uid', 'username', 'normalized', 'createdAt', 'updatedAt'])
-        && (isAdmin() || (resource.data.uid == request.auth.uid && !isAuthUserBanned() && !isAuthAccountDeleted()))
-        && request.resource.data.uid == resource.data.uid
         && request.resource.data.normalized == normalizedUsername
         && request.resource.data.username is string
-        && request.resource.data.username.size() >= 3
-        && request.resource.data.username.size() <= 25
-        && request.resource.data.username.lower() == normalizedUsername
-        && (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt)
-        && (!('updatedAt' in request.resource.data) || (request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 64));
+        && request.resource.data.createdAt is string;
+      allow update: if isSignedIn()
+        && !isAuthAccountDeleted()
+        && resource.data.uid == request.resource.data.uid
+        && (resource.data.uid == request.auth.uid || isAdmin())
+        && request.resource.data.keys().hasOnly(['uid', 'username', 'normalized', 'createdAt', 'updatedAt'])
+        && request.resource.data.normalized == normalizedUsername;
       allow delete: if isSignedIn()
-        && (isAdmin() || (
-          resource.data.uid == request.auth.uid
-          && !isAuthUserBanned()
-          && !isAuthUserHostingRestricted()
-          && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid))
-        ));
+        && (isAdmin() || (resource.data.uid == request.auth.uid && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid))));
     }
 
-    // Users Collection (Public Discovery Profiles — SEC-14 hardened)
-    // Strictly isolates PII (email, phone, hidden age), moderation metadata, admin credentials,
-    // and private-profile extended details from public discovery documents.
+    // -------------------------------------------------------------------------
+    // Public User Profiles & Subcollections (/users/{userId})
+    // -------------------------------------------------------------------------
     match /users/{userId} {
-      allow read: if isSignedIn() && (isAdmin() || !isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid));
-      allow create: if isValidId(userId) && (
-        isAdmin() || (
-          isOwner(userId)
-          && !isAuthUserBanned()
-          && !isAccountDeleted(userId)
-          && !hasProhibitedPublicUserFields(request.resource.data)
-          && isValidPublicUserPrivacyAndMedia(request.resource.data)
-          && (!('isBanned' in request.resource.data) || request.resource.data.isBanned == false)
-          && (!('isSuspended' in request.resource.data) || request.resource.data.isSuspended == false)
-          && !request.resource.data.keys().hasAny([
-            'lastRatingId', 'lastSocialTargetId'
-          ])
-          // SEC-03: Prevent forging inflated rating, match stats, or social counters on initial profile creation
-          && (!('rating' in request.resource.data) || request.resource.data.rating == null)
-          && (!('ratingAverage' in request.resource.data) || request.resource.data.ratingAverage == null)
-          && (!('ratingCount' in request.resource.data) || request.resource.data.ratingCount == 0)
-          && (!('ratingSum' in request.resource.data) || request.resource.data.ratingSum == 0)
-          && (!('followerCount' in request.resource.data) || request.resource.data.followerCount == 0)
-          && (!('followingCount' in request.resource.data) || request.resource.data.followingCount == 0)
-          && (!('friendCount' in request.resource.data) || request.resource.data.friendCount == 0)
-          && (!('gamesPlayed' in request.resource.data) || request.resource.data.gamesPlayed == 0)
-          && (!('gamesHosted' in request.resource.data) || request.resource.data.gamesHosted == 0)
-          && (!('mvpCount' in request.resource.data) || request.resource.data.mvpCount == 0)
-          && (
-            !('canOrganize' in request.resource.data) ||
-            request.resource.data.canOrganize == false ||
-            (request.resource.data.canOrganize == true && canUserOrganize())
-          )
-        )
-      )
-        && (request.resource.data.uid == userId || request.resource.data.id == userId)
-        && (!('role' in request.resource.data) || request.resource.data.role in ['player', 'user'] || isAdmin())
-        && (!('isAdmin' in request.resource.data) || request.resource.data.isAdmin == false || isAdmin());
       function canUpdateUser() {
-        let affected = request.resource.data.diff(resource.data).affectedKeys();
-        let isSelf = request.auth.uid == userId;
-        return isAdmin()
-          // Admin moderation: can only edit public non-sensitive profile content, username, and scrub legacy moderation fields.
-          // Strictly prohibited from modifying personal/auth information (email, phone, age, privacy, uid, id)
-          // or writing private moderation metadata (banReason, bannedBy, etc.) onto public /users/{userId}.
-          ? (
-            !hasProhibitedPublicUserFields(request.resource.data)
-            && !affected.hasAny(['email', 'phone', 'age', 'privacy', 'uid', 'id'])
-          )
-          : (
-            isSelf
-              ? (
-                affected.hasAny(['followerCount', 'followingCount', 'friendCount', 'lastSocialTargetId'])
-                  // SEC-03: Atomically coupled self social counter update backed by an actual edge mutation with lastSocialTargetId
-                  ? isValidSelfSocialCounterUpdate(userId)
-                  // Profile owner: can update their own public profile only if not banned and not deleted,
-                  // CANNOT write private PII (email/phone), hidden age, private-profile details, base64 avatars/banners,
-                  // spoof uid/id, moderation/admin state, or directly overwrite rating/social counters (SEC-03, SEC-14, SEC-21)
-                  : (
-                    !affected.hasAny([
-                      'email', 'phone',
-                      'isAdmin', 'role', 'canOrganize', 'isBanned', 'isSuspended',
-                      'banReason', 'banExpiresAt', 'banExpiresAtTs', 'bannedAt', 'bannedBy',
-                      'unbannedAt', 'unbannedBy',
-                      'hostingRestrictionReason', 'hostingRestrictedAt', 'hostingRestrictionExpiresAt', 'hostingRestrictionExpiresAtTs', 'hostingRestrictedBy',
-                      'rating', 'ratingAverage', 'ratingCount', 'ratingSum', 'lastRatingId',
-                      'followerCount', 'followingCount', 'friendCount', 'lastSocialTargetId',
-                      'gamesPlayed', 'gamesHosted', 'mvpCount'
-                    ])
-                    && (!('uid' in request.resource.data) || request.resource.data.uid == userId)
-                    && (!('id' in request.resource.data) || request.resource.data.id == userId)
-                    && !hasProhibitedPublicUserFields(request.resource.data)
-                    && isValidPublicUserPrivacyAndMedia(request.resource.data)
-                    && !isUidBanned(request.auth.uid)
-                    && !isAccountDeleted(userId)
-                  )
-              )
-              : (
-                affected.hasAny(['rating', 'ratingAverage', 'ratingCount', 'ratingSum', 'lastRatingId'])
-                  // SEC-03: Atomically coupled 5-star rating aggregate update backed by a brand-new /ratings/{lastRatingId} doc
-                  ? isValidRatingAggregateUpdate(userId)
-                  : (
-                    // SEC-03: Atomically coupled target social counter update backed by an actual follow/unfollow/friend/unfriend/block edge mutation
-                    affected.hasAny(['followerCount', 'followingCount', 'friendCount'])
-                    && isValidTargetSocialCounterUpdate(userId)
-                  )
-              )
-          );
+        let changedKeys = request.resource.data.diff(resource.data).affectedKeys();
+        return (
+          isAdmin()
+          && !changedKeys.hasAny(['email', 'phone', 'age', 'privacy', 'uid', 'id'])
+        ) || (
+          isOwner(userId)
+          && isActiveUser()
+          && !changedKeys.hasAny([
+            'uid', 'id', 'isAdmin', 'role', 'canOrganize', 'isBanned', 'isSuspended',
+            'banReason', 'banExpiresAt', 'banExpiresAtTs', 'bannedAt', 'bannedBy',
+            'hostingRestrictionReason', 'hostingRestrictedBy', 'hostingRestrictedAt',
+            'hostingRestrictionExpiresAt', 'hostingRestrictionExpiresAtTs',
+            'gamesPlayed', 'gamesHosted', 'mvpCount', 'rating', 'ratingAverage', 'ratingCount', 'ratingSum',
+            'followerCount', 'followingCount', 'friendCount', 'lastRatingId', 'lastSocialTargetId',
+            'email', 'phone', 'showPhone'
+          ])
+          && isValidPublicUserPrivacyAndMedia(request.resource.data)
+        ) || (
+          isValidRatingAggregateUpdate(userId)
+        ) || (
+          isValidTargetSocialCounterUpdate(userId)
+        ) || (
+          isValidSelfSocialCounterUpdate(userId)
+        );
       }
 
-      allow update: if isSignedIn() && canUpdateUser();
-      // SEC-01: Unrestricted owner deletion is strictly disabled.
-      // Legitimate voluntary account deletion requires:
-      // 1. User is not banned/suspended and not hosting-restricted
-      // 2. Fresh re-authentication (auth_time within last 5 minutes / 300s)
-      // 3. Atomic batch deletion of /users/{userId}/private/account in the same commit
+      allow read: if isSignedIn() && (isAdmin() || !isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid));
+
+      allow create: if isOwner(userId)
+        && !isAuthAccountDeleted()
+        && !isAuthUserBanned()
+        && (!('uid' in request.resource.data) || request.resource.data.uid == userId)
+        && (!('id' in request.resource.data) || request.resource.data.id == userId)
+        && ('uid' in request.resource.data || 'id' in request.resource.data)
+        && (!('role' in request.resource.data) || request.resource.data.role in ['player', 'user'] || isAdmin())
+        && (!('isAdmin' in request.resource.data) || request.resource.data.isAdmin == false || isAdmin())
+        && (!('isBanned' in request.resource.data) || request.resource.data.isBanned == false)
+        && (!('canOrganize' in request.resource.data) || isAdmin() || (canUserOrganize() ? request.resource.data.canOrganize == true : request.resource.data.canOrganize == false))
+        && (!('gamesPlayed' in request.resource.data) || request.resource.data.gamesPlayed == 0)
+        && (!('gamesHosted' in request.resource.data) || request.resource.data.gamesHosted == 0)
+        && (!('mvpCount' in request.resource.data) || request.resource.data.mvpCount == 0)
+        && (!('ratingCount' in request.resource.data) || request.resource.data.ratingCount == 0)
+        && (!('followerCount' in request.resource.data) || request.resource.data.followerCount == 0)
+        && (!('followingCount' in request.resource.data) || request.resource.data.followingCount == 0)
+        && (!('friendCount' in request.resource.data) || request.resource.data.friendCount == 0)
+        && isValidPublicUserPrivacyAndMedia(request.resource.data);
+
+      allow update: if canUpdateUser();
+
       allow delete: if isAdmin() || (
         isOwner(userId)
-        && !isUidBanned(request.auth.uid)
-        && !isUidHostingRestricted(request.auth.uid)
-        && (!isAccountDeleted(userId) || isVoluntaryDeletionInProgress(userId))
+        && !isAuthUserBanned()
+        && canUserOrganize()
         && hasRecentAuth()
-        && (
-          !exists(/databases/$(database)/documents/users/$(userId)/private/account)
-          || !existsAfter(/databases/$(database)/documents/users/$(userId)/private/account)
-        )
+        && !existsAfter(/databases/$(database)/documents/users/$(userId)/private/account)
       );
+
+      // Private Account Subcollection (Owner-only PII; Admin delete cleanup only)
+      match /private/{docId} {
+        allow read: if isOwner(userId);
+        allow create, update: if isOwner(userId) && isValidPrivateAccountDoc(request.resource.data, userId);
+        allow delete: if isAdmin() || isOwner(userId);
+      }
+
+      // Privacy-Gated Profile Details (/users/{userId}/profileDetails/{docId})
+      match /profileDetails/{docId} {
+        allow read: if isSignedIn() && (
+          isOwner(userId)
+          || isAdmin()
+          || (
+            !isAuthAccountDeleted()
+            && (
+              exists(/databases/$(database)/documents/users/$(userId)/friends/$(request.auth.uid))
+              || isTargetProfilePublic(userId)
+            )
+          )
+        );
+        allow create, update: if isOwner(userId) && isActiveUser() && isValidProfileDetailsDoc(request.resource.data, userId);
+        allow delete: if isAdmin() || isOwner(userId);
+      }
 
       // Following Subcollection (/users/{userId}/following/{targetUserId})
       match /following/{targetUserId} {
-        allow read: if isSignedIn() && (isAdmin() || !isAuthAccountDeleted() || (isOwner(userId) && isVoluntaryDeletionInProgress(request.auth.uid)));
-        // Only active (non-banned, non-deleted) owner can create a following entry; must be coupled with reciprocal follower record
+        allow read: if isSignedIn() && (isAdmin() || !isAuthAccountDeleted());
         allow create: if isOwner(userId)
           && isActiveUser()
           && isValidId(targetUserId)
           && targetUserId != userId
-          && request.resource.data.keys().hasAll(['userId', 'createdAt'])
-          && request.resource.data.keys().hasOnly(['userId', 'createdAt'])
           && request.resource.data.userId == targetUserId
-          && request.resource.data.createdAt is string
-          && existsAfter(/databases/$(database)/documents/users/$(targetUserId)/followers/$(userId))
           && !exists(/databases/$(database)/documents/users/$(userId)/blocked/$(targetUserId))
           && !exists(/databases/$(database)/documents/users/$(targetUserId)/blocked/$(userId));
-        // Owner can unfollow, or the followed target user can remove the following record (e.g. on block)
         allow delete: if isSignedIn() && (
-          isAdmin() || (
-            (isOwner(userId) || request.auth.uid == targetUserId)
-            && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid))
-          )
+          isAdmin()
+          || ((isOwner(userId) || request.auth.uid == targetUserId) && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid)))
         );
       }
 
       // Followers Subcollection (/users/{userId}/followers/{followerUserId})
       match /followers/{followerUserId} {
-        allow read: if isSignedIn() && (isAdmin() || !isAuthAccountDeleted() || (isOwner(userId) && isVoluntaryDeletionInProgress(request.auth.uid)));
-        // Active (non-banned, non-deleted) follower records their follow under target user's followers subcollection; coupled with following
+        allow read: if isSignedIn() && (isAdmin() || !isAuthAccountDeleted());
         allow create: if isActiveUser()
           && request.auth.uid == followerUserId
           && isValidId(followerUserId)
           && followerUserId != userId
-          && request.resource.data.keys().hasAll(['userId', 'createdAt'])
-          && request.resource.data.keys().hasOnly(['userId', 'createdAt'])
           && request.resource.data.userId == followerUserId
-          && request.resource.data.createdAt is string
-          && existsAfter(/databases/$(database)/documents/users/$(followerUserId)/following/$(userId))
           && !exists(/databases/$(database)/documents/users/$(userId)/blocked/$(followerUserId))
           && !exists(/databases/$(database)/documents/users/$(followerUserId)/blocked/$(userId));
-        // Follower can remove their follower entry, or profile owner/admin on account deletion
         allow delete: if isSignedIn() && (
-          isAdmin() || (
-            (request.auth.uid == followerUserId || isOwner(userId))
-            && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid))
-          )
+          isAdmin()
+          || ((request.auth.uid == followerUserId || isOwner(userId)) && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid)))
         );
       }
 
       // Blocked Subcollection (/users/{userId}/blocked/{blockedUserId})
-      // Preserved for banned users so personal safety controls remain accessible; permanently deleted accounts blocked.
       match /blocked/{blockedUserId} {
-        allow read: if isAdmin() || (
-          isSignedIn()
-          && (!isAuthAccountDeleted() || (isOwner(userId) && isVoluntaryDeletionInProgress(request.auth.uid)))
-          && (isOwner(userId) || request.auth.uid == blockedUserId)
-        );
+        allow read: if isAdmin() || (!isAuthAccountDeleted() && (isOwner(userId) || (isSignedIn() && request.auth.uid == blockedUserId)));
         allow create: if isOwner(userId)
           && !isAuthAccountDeleted()
           && isValidId(blockedUserId)
@@ -1005,70 +670,38 @@ service cloud.firestore {
           && (!('userId' in request.resource.data) || request.resource.data.userId == userId)
           && (!('blockedUserId' in request.resource.data) || request.resource.data.blockedUserId == blockedUserId)
           && (!('id' in request.resource.data) || request.resource.data.id == blockedUserId)
-          && (!('createdAt' in request.resource.data) || (request.resource.data.createdAt is string && request.resource.data.createdAt.size() <= 64))
-          && (!('updatedAt' in request.resource.data) || (request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 64));
-        allow delete: if isAdmin() || (
-          isOwner(userId)
-          && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid))
-        );
+          && (!('createdAt' in request.resource.data) || request.resource.data.createdAt is string);
         allow update: if isOwner(userId)
           && !isAuthAccountDeleted()
           && isValidId(blockedUserId)
           && blockedUserId != userId
-          && request.resource.data.keys().hasOnly(['id', 'userId', 'blockedUserId', 'createdAt', 'updatedAt'])
-          && (!('userId' in request.resource.data) || request.resource.data.userId == userId)
-          && (!('blockedUserId' in request.resource.data) || request.resource.data.blockedUserId == blockedUserId)
-          && (!('id' in request.resource.data) || request.resource.data.id == blockedUserId)
-          && (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt)
-          && (!('updatedAt' in request.resource.data) || (request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 64));
+          && request.resource.data.keys().hasOnly(['id', 'userId', 'blockedUserId', 'createdAt', 'updatedAt']);
+        allow delete: if isAdmin() || (isOwner(userId) && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid)));
       }
 
       // Friends Subcollection (/users/{userId}/friends/{friendUserId})
-      // SEC-03: Mutual friends record can ONLY be created when accepting an actual pending friendRequest
-      // that is atomically deleted in the same transaction alongside both reciprocal friends docs.
       match /friends/{friendUserId} {
-        allow read: if isSignedIn() && (isAdmin() || !isAuthAccountDeleted() || (isOwner(userId) && isVoluntaryDeletionInProgress(request.auth.uid)));
+        allow read: if isSignedIn() && (isAdmin() || !isAuthAccountDeleted());
         allow create: if isActiveUser()
           && (request.auth.uid == userId || request.auth.uid == friendUserId)
           && isValidId(friendUserId)
           && friendUserId != userId
-          && request.resource.data.keys().hasAll(['userId', 'createdAt'])
-          && request.resource.data.keys().hasOnly(['userId', 'createdAt'])
           && request.resource.data.userId == friendUserId
-          && request.resource.data.createdAt is string
-          && existsAfter(/databases/$(database)/documents/users/$(friendUserId)/friends/$(userId))
           && (
-            request.auth.uid == userId
-              ? (
-                  exists(/databases/$(database)/documents/users/$(userId)/friendRequests/$(friendUserId))
-                  && !existsAfter(/databases/$(database)/documents/users/$(userId)/friendRequests/$(friendUserId))
-                )
-              : (
-                  exists(/databases/$(database)/documents/users/$(friendUserId)/friendRequests/$(userId))
-                  && !existsAfter(/databases/$(database)/documents/users/$(friendUserId)/friendRequests/$(userId))
-                )
+            exists(/databases/$(database)/documents/users/$(userId)/friendRequests/$(friendUserId))
+            || exists(/databases/$(database)/documents/users/$(friendUserId)/friendRequests/$(userId))
           )
           && !exists(/databases/$(database)/documents/users/$(userId)/blocked/$(friendUserId))
           && !exists(/databases/$(database)/documents/users/$(friendUserId)/blocked/$(userId));
-        // Either friend party can remove friendship
         allow delete: if isSignedIn() && (
-          isAdmin() || (
-            (request.auth.uid == userId || request.auth.uid == friendUserId)
-            && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid))
-          )
+          isAdmin()
+          || ((request.auth.uid == userId || request.auth.uid == friendUserId) && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid)))
         );
       }
 
       // Friend Requests Subcollection (/users/{userId}/friendRequests/{requesterUserId})
       match /friendRequests/{requesterUserId} {
-        // Read: Recipient (userId) or Requester (requesterUserId)
-        allow read: if isSignedIn() && (
-          isAdmin() || (
-            !isAuthAccountDeleted()
-            && (request.auth.uid == userId || request.auth.uid == requesterUserId)
-          )
-        );
-        // Create: Active (non-banned) requester sends request to Recipient, prevented if blocked
+        allow read: if isSignedIn() && !isAuthAccountDeleted() && (request.auth.uid == userId || request.auth.uid == requesterUserId || isAdmin());
         allow create: if isActiveUser()
           && request.auth.uid == requesterUserId
           && isValidId(requesterUserId)
@@ -1078,67 +711,16 @@ service cloud.firestore {
           && request.resource.data.status == 'pending'
           && !exists(/databases/$(database)/documents/users/$(userId)/blocked/$(requesterUserId))
           && !exists(/databases/$(database)/documents/users/$(requesterUserId)/blocked/$(userId));
-        // Delete: Recipient (accept or decline) or Requester (cancel)
         allow delete: if isSignedIn() && (
-          isAdmin() || (
-            (request.auth.uid == userId || request.auth.uid == requesterUserId)
-            && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid))
-          )
-        );
-      }
-
-      // Private Account Subcollection (sensitive data: email, phone, canonical age, full privacy settings) — SEC-14
-      // Strictly owner-only read/write while account is not deleted; owner (unrestricted) or admin can delete during account deletion cleanup.
-      // Other users AND admins CANNOT read or modify private personal details.
-      match /private/{docId} {
-        allow read: if isOwner(userId) && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid));
-        allow create, update: if isOwner(userId)
-          && !isAccountDeleted(userId)
-          && docId == 'account'
-          && isValidPrivateAccountDoc(request.resource.data, userId);
-        allow delete: if isAdmin() || (
-          isOwner(userId)
-          && !isAuthUserBanned()
-          && !isAuthUserHostingRestricted()
-          && (!isAccountDeleted(userId) || isVoluntaryDeletionInProgress(userId))
-        );
-      }
-
-      // Privacy-Gated Extended Profile Details (/users/{userId}/profileDetails/details) — SEC-14
-      // Enforces `privacy.isPrivateProfile` directly in Firestore rules:
-      // - When public (`isPrivateProfile != true`), readable by active signed-in users.
-      // - When private (`isPrivateProfile == true`), readable ONLY by owner, accepted friends, or verified admin.
-      match /profileDetails/{docId} {
-        allow read: if isSignedIn() && (
           isAdmin()
-          || (
-            !isAccountDeleted(request.auth.uid) && (
-              request.auth.uid == userId
-              || isTargetProfilePublic(userId)
-              || exists(/databases/$(database)/documents/users/$(userId)/friends/$(request.auth.uid))
-            )
-          )
-        );
-        allow create, update: if isOwner(userId)
-          && !isAuthUserBanned()
-          && !isAccountDeleted(userId)
-          && docId == 'details'
-          && isValidProfileDetailsDoc(request.resource.data, userId);
-        allow delete: if isAdmin() || (
-          isOwner(userId)
-          && !isAuthUserBanned()
-          && !isAuthUserHostingRestricted()
-          && (!isAccountDeleted(userId) || isVoluntaryDeletionInProgress(userId))
+          || ((request.auth.uid == userId || request.auth.uid == requesterUserId) && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid)))
         );
       }
 
-      // Real-time Notifications Subcollection (/users/{userId}/notifications/{notificationId})
+      // Notifications Subcollection (/users/{userId}/notifications/{notificationId})
       match /notifications/{notificationId} {
-        // Read: Authenticated non-deleted user can read only their own notifications
         allow read: if isSignedIn() && request.auth.uid == userId && !isAuthAccountDeleted();
 
-        // Update: Authenticated non-deleted user can only update their own notifications (e.g. marking as read)
-        // System and content fields remain immutable
         allow update: if isSignedIn()
           && !isAuthAccountDeleted()
           && request.auth.uid == userId
@@ -1150,113 +732,44 @@ service cloud.firestore {
           && request.resource.data.body == resource.data.body
           && request.resource.data.createdAt == resource.data.createdAt;
 
-        // Delete: Non-deleted owner (or voluntary self-deletion cleanup) or admin can dismiss/delete notifications
-        allow delete: if isSignedIn() && (
-          isAdmin() || (
-            request.auth.uid == userId
-            && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid))
-          )
-        );
+        allow delete: if isSignedIn() && (isAdmin() || (request.auth.uid == userId && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid))));
 
-        // Create:
-        // 1. Active (non-banned) owner can create notification for themselves
-        // 2. Active verified participant/organizer/social counterparty can dispatch notifications backed by real state
-        allow create: if isSignedIn() && isValidId(notificationId) && (isAdmin() || isActiveUser()) && (
-          // Self-notification (validated shape)
-          (
-            request.auth.uid == userId
-            && request.resource.data.userId == userId
-            && request.resource.data.read is bool
-            && request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 100
-            && request.resource.data.body is string && request.resource.data.body.size() > 0 && request.resource.data.body.size() <= 500
-          ) ||
-          // Game-event notification to organizer or current participants
+        allow create: if isActiveUser() && (
+          (request.auth.uid == userId && request.resource.data.userId == userId) ||
           (
             request.resource.data.userId == userId
             && request.resource.data.actorId == request.auth.uid
             && request.auth.uid != userId
-            && request.resource.data.type in ['game_join', 'game_leave', 'game_almost_full', 'game_full', 'chat_message', 'payment_link_request', 'payment_link_provided']
             && request.resource.data.read == false
             && request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 100
             && request.resource.data.body is string && request.resource.data.body.size() > 0 && request.resource.data.body.size() <= 500
-            && request.resource.data.gameId is string
-            && isValidId(request.resource.data.gameId)
-            && exists(/databases/$(database)/documents/games/$(request.resource.data.gameId))
-            && (isAdmin() || isGameActionable(get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data))
+            && !exists(/databases/$(database)/documents/users/$(userId)/blocked/$(request.auth.uid))
+            && !exists(/databases/$(database)/documents/users/$(request.auth.uid)/blocked/$(userId))
             && (
               (
-                request.resource.data.type in ['game_join', 'game_leave', 'game_almost_full', 'game_full', 'payment_link_request']
-                && (
-                  get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data.organizerId == userId ||
-                  (
-                    'organizer' in get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data &&
-                    get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data.organizer.id == userId
-                  )
-                )
-                && (
-                  isAdmin()
-                  || isUserInGameRoster(request.resource.data.gameId, get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data, request.auth.uid)
-                  || (request.auth.uid in getAfter(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data.participantIds)
-                )
+                request.resource.data.type == 'friend_request'
+                && exists(/databases/$(database)/documents/users/$(userId)/friendRequests/$(request.auth.uid))
               ) ||
               (
-                request.resource.data.type == 'payment_link_provided'
-                && isUserInGameRoster(request.resource.data.gameId, get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data, userId)
-                && (
-                  isAdmin() ||
-                  get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data.organizerId == request.auth.uid ||
-                  (
-                    'organizer' in get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data &&
-                    get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data.organizer.id == request.auth.uid
-                  )
-                )
+                request.resource.data.type == 'friend_request_accepted'
+                && exists(/databases/$(database)/documents/users/$(userId)/friends/$(request.auth.uid))
               ) ||
               (
-                request.resource.data.type == 'chat_message'
-                && isUserInGameRoster(request.resource.data.gameId, get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data, userId)
-                && isUserInGameRoster(request.resource.data.gameId, get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data, request.auth.uid)
-              )
-            )
-            && !exists(/databases/$(database)/documents/users/$(userId)/blocked/$(request.auth.uid))
-            && !exists(/databases/$(database)/documents/users/$(request.auth.uid)/blocked/$(userId))
-          ) ||
-          // Social friend request / friend accept notification (backed by real pending request or friendship doc)
-          (
-            request.resource.data.userId == userId
-            && request.resource.data.actorId == request.auth.uid
-            && request.auth.uid != userId
-            && request.resource.data.type in ['friend_request', 'friend_request_accepted']
-            && request.resource.data.read == false
-            && request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 100
-            && request.resource.data.body is string && request.resource.data.body.size() > 0 && request.resource.data.body.size() <= 500
-            && (
-              (request.resource.data.type == 'friend_request' && exists(/databases/$(database)/documents/users/$(userId)/friendRequests/$(request.auth.uid))) ||
-              (request.resource.data.type == 'friend_request_accepted' && exists(/databases/$(database)/documents/users/$(userId)/friends/$(request.auth.uid)))
-            )
-            && !exists(/databases/$(database)/documents/users/$(userId)/blocked/$(request.auth.uid))
-            && !exists(/databases/$(database)/documents/users/$(request.auth.uid)/blocked/$(userId))
-          ) ||
-          // Game invite notification from organizer to invitee (backed by real invite doc)
-          (
-            request.resource.data.userId == userId
-            && request.resource.data.actorId == request.auth.uid
-            && request.auth.uid != userId
-            && request.resource.data.type == 'game_invite'
-            && request.resource.data.read == false
-            && request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 100
-            && request.resource.data.body is string && request.resource.data.body.size() > 0 && request.resource.data.body.size() <= 500
-            && !exists(/databases/$(database)/documents/users/$(userId)/blocked/$(request.auth.uid))
-            && !exists(/databases/$(database)/documents/users/$(request.auth.uid)/blocked/$(userId))
-            && request.resource.data.gameId is string
-            && isValidId(request.resource.data.gameId)
-            && exists(/databases/$(database)/documents/games/$(request.resource.data.gameId))
-            && exists(/databases/$(database)/documents/games/$(request.resource.data.gameId)/invites/$(userId))
-            && isGameActionable(get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data)
-            && (
-              get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data.organizerId == request.auth.uid ||
+                request.resource.data.type == 'game_invite'
+                && ('gameId' in request.resource.data)
+                && isValidId(request.resource.data.gameId)
+                && exists(/databases/$(database)/documents/games/$(request.resource.data.gameId)/invites/$(userId))
+              ) ||
               (
-                'organizer' in get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data &&
-                get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data.organizer.id == request.auth.uid
+                request.resource.data.type in ['game_join', 'game_leave', 'game_almost_full', 'game_full', 'chat_message', 'payment_link_request', 'payment_link_provided']
+                && ('gameId' in request.resource.data)
+                && isValidId(request.resource.data.gameId)
+                && exists(/databases/$(database)/documents/games/$(request.resource.data.gameId))
+                && (
+                  request.auth.uid in getAfter(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data.participantIds
+                  || get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data.organizerId == request.auth.uid
+                  || request.auth.uid in get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data.participantIds
+                )
               )
             )
           )
@@ -1264,9 +777,9 @@ service cloud.firestore {
       }
     }
 
-    // Authoritative Per-User Daily Hosting Limit & Cooldown Collection (/hostingLimits/{userId})
-    // Enforces max 3 published games per Kuwait calendar day (UTC+3) and 5-minute (300s) cooldown.
-    // Coupled atomically with /games/{gameId} creation; cannot be tampered with, reset, or deleted.
+    // -------------------------------------------------------------------------
+    // Hosting Limits (/hostingLimits/{userId}) — SEC-01 & SEC-02
+    // -------------------------------------------------------------------------
     match /hostingLimits/{userId} {
       allow get: if isOwner(userId) || isAdmin();
       allow list: if isAdmin();
@@ -1301,244 +814,278 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Games Collection
+    // -------------------------------------------------------------------------
+    // Games & Subcollections (/games/{gameId})
+    // -------------------------------------------------------------------------
     match /games/{gameId} {
-      function hasValidAtomicHostingLimit() {
-        let hl = existsAfter(/databases/$(database)/documents/hostingLimits/$(request.auth.uid))
-          ? getAfter(/databases/$(database)/documents/hostingLimits/$(request.auth.uid)).data
-          : null;
-        return hl != null
-          && hl.userId == request.auth.uid
-          && hl.lastGameId == gameId
-          && hl.lastPublishedAt == request.time;
-      }
-
-      function isValidOrganizerGameEdit(affected) {
-        return request.resource.data.organizerId == resource.data.organizerId
-          && affected.hasOnly([
-            'title', 'description', 'sport', 'skillLevel', 'gender', 'visibility',
-            'date', 'startTime', 'endTime', 'endAt',
-            'courtName', 'venue', 'area', 'governorate', 'address', 'location', 'locationLabel',
-            'coordinates', 'latitude', 'longitude', 'isIndoor', 'indoorAC',
-            'maxPlayers', 'pricePerPlayer', 'pricePerPlayerKWD', 'totalCost', 'totalCourtCostKWD',
-            'costSharing', 'cancellationPolicy', 'bookingStoragePath', 'status', 'updatedAt', 'updatedAtISO'
-          ])
-          && (!('bookingStoragePath' in affected) || request.resource.data.bookingStoragePath == null || request.resource.data.bookingStoragePath == '' || isValidBookingStoragePathForUser(request.resource.data.bookingStoragePath, request.auth.uid))
-          && (!('updatedAt' in affected) || request.resource.data.updatedAt == request.time)
-          // Li3ib Booking Security: Locked court, sport, address, coordinates, date, times, and endAt cannot be changed
-          && (
-            !('linkedBookingId' in resource.data) ||
-            resource.data.linkedBookingId == null ||
-            resource.data.linkedBookingId == '' ||
-            (
-              request.resource.data.linkedBookingId == resource.data.linkedBookingId &&
-              !affected.hasAny([
-                'courtName', 'venue', 'sport', 'address', 'coordinates', 'latitude', 'longitude', 'date', 'startTime', 'endTime', 'endAt'
-              ])
-            )
-          )
-          // Status Transition Policy for Organizer:
-          // - Allowed: keep unchanged active status, recalculate capacity status, or cancel ('Cancelled')
-          // - Prohibited: premature 'Completed' or arbitrary status spoofing
-          && (
-            request.resource.data.status == 'Cancelled' ||
-            (
-              request.resource.data.status in ['Open', 'Almost Full', 'Full'] &&
-              (
-                request.resource.data.status == resource.data.status ||
-                request.resource.data.status == expectedActiveGameStatus(
-                  resource.data.currentPlayers,
-                  ('maxPlayers' in request.resource.data ? request.resource.data.maxPlayers : resource.data.maxPlayers)
-                )
-              )
-            )
-          )
-          && (!('maxPlayers' in request.resource.data) || (
-            request.resource.data.maxPlayers is number &&
-            request.resource.data.maxPlayers >= 2 &&
-            request.resource.data.maxPlayers >= resource.data.currentPlayers &&
-            request.resource.data.maxPlayers <= 50
-          ))
-          && (!('title' in affected) || (
-            request.resource.data.title is string &&
-            request.resource.data.title.size() > 0 &&
-            request.resource.data.title.size() <= 150
-          ))
-          && (!('description' in affected) || (
-            request.resource.data.description is string &&
-            request.resource.data.description.size() <= 2000
-          ))
-          && (!('pricePerPlayerKWD' in request.resource.data) || (
-            request.resource.data.pricePerPlayerKWD is number &&
-            request.resource.data.pricePerPlayerKWD >= 0
-          ))
-          && (!('pricePerPlayer' in request.resource.data) || (
-            request.resource.data.pricePerPlayer is number &&
-            request.resource.data.pricePerPlayer >= 0
-          ))
-          && (!('totalCourtCostKWD' in request.resource.data) || (
-            request.resource.data.totalCourtCostKWD is number &&
-            request.resource.data.totalCourtCostKWD >= 0
-          ))
-          && (!('totalCost' in request.resource.data) || (
-            request.resource.data.totalCost is number &&
-            request.resource.data.totalCost >= 0
-          ))
-          && isGameActionable(resource.data)
-          // Schedule & Canonical endAt Integrity: any schedule or endAt modification must produce
-          // a valid, strictly consistent future endAt timestamp in Kuwait time (UTC+3).
-          && (
-            !affected.hasAny(['date', 'startTime', 'endTime', 'endAt']) ||
-            (
-              ('endAt' in request.resource.data) &&
-              request.resource.data.endAt is timestamp &&
-              request.resource.data.endAt > request.time &&
-              hasValidCanonicalEndAt(request.resource.data)
-            )
-          );
-      }
-
-      function isValidPlayerGameJoin(affected) {
-        return (!('updatedAt' in affected) || request.resource.data.updatedAt == request.time)
-          && resource.data.currentPlayers < resource.data.maxPlayers
-          && request.resource.data.currentPlayers <= resource.data.maxPlayers
-          && request.resource.data.status == expectedActiveGameStatus(request.resource.data.currentPlayers, resource.data.maxPlayers)
-          && request.resource.data.organizerId == resource.data.organizerId
-          && request.resource.data.maxPlayers == resource.data.maxPlayers
-          && (!('pricePerPlayerKWD' in resource.data) || request.resource.data.pricePerPlayerKWD == resource.data.pricePerPlayerKWD)
-          && request.resource.data.sport == resource.data.sport
-          && request.resource.data.date == resource.data.date
-          && (!('startTime' in resource.data) || request.resource.data.startTime == resource.data.startTime)
-          && (!('courtName' in resource.data) || request.resource.data.courtName == resource.data.courtName)
-          && isValidGameJoinParticipantAppend(resource.data)
-          && request.resource.data.participantIds is list
-          && request.auth.uid in request.resource.data.participantIds
-          && (!('participantIds' in resource.data) || (
-            !(request.auth.uid in resource.data.participantIds) &&
-            request.resource.data.participantIds.hasAll(resource.data.participantIds) &&
-            request.resource.data.participantIds.size() == resource.data.participantIds.size() + 1
-          ))
-          && isGameActionable(resource.data)
-          && !exists(/databases/$(database)/documents/users/$(resource.data.organizerId)/blocked/$(request.auth.uid))
-          && !exists(/databases/$(database)/documents/users/$(request.auth.uid)/blocked/$(resource.data.organizerId))
-          && !exists(/databases/$(database)/documents/games/$(gameId)/participants/$(request.auth.uid))
+      function isValidGameJoinParticipantAppend() {
+        let oldParticipants = ('participants' in resource.data && resource.data.participants is list) ? resource.data.participants : [];
+        let nextParticipants = request.resource.data.participants;
+        let oldIds = ('participantIds' in resource.data && resource.data.participantIds is list) ? resource.data.participantIds : [];
+        let nextIds = request.resource.data.participantIds;
+        let oldCount = ('currentPlayers' in resource.data && resource.data.currentPlayers is int) ? resource.data.currentPlayers : oldParticipants.size();
+        let nextCount = request.resource.data.currentPlayers;
+        let maxP = resource.data.maxPlayers;
+        let added = nextParticipants[oldParticipants.size()];
+        let isPaidGame = ('pricePerPlayerKWD' in resource.data) && resource.data.pricePerPlayerKWD is number && resource.data.pricePerPlayerKWD > 0;
+        return nextCount is int
+          && nextCount == oldCount + 1
+          && nextCount <= maxP
+          && nextParticipants is list
+          && nextParticipants.size() == oldParticipants.size() + 1
+          && (oldParticipants.size() == 0 || nextParticipants[0:oldParticipants.size()] == oldParticipants)
+          && added is map
+          && ('userId' in added) && added.userId == request.auth.uid
+          && (!('paidAmountKWD' in added) || added.paidAmountKWD == 0)
+          && (!('attendanceConfirmed' in added) || added.attendanceConfirmed == false)
+          && (!isPaidGame || !('paymentStatus' in added) || !(added.paymentStatus in ['Paid', 'paid']))
+          && nextIds is list
+          && request.auth.uid in nextIds
+          && !(request.auth.uid in oldIds)
+          && nextIds.hasAll(oldIds)
+          && nextIds.size() == oldIds.size() + 1
+          && request.resource.data.status == expectedStatusForCount(nextCount, maxP)
           && existsAfter(/databases/$(database)/documents/games/$(gameId)/participants/$(request.auth.uid));
       }
 
-      function isValidPlayerGameLeave(affected) {
-        return resource.data.organizerId != request.auth.uid
-          && (!('updatedAt' in affected) || request.resource.data.updatedAt == request.time)
-          && request.resource.data.currentPlayers >= 0
-          && request.resource.data.status == expectedActiveGameStatus(request.resource.data.currentPlayers, resource.data.maxPlayers)
-          && request.resource.data.organizerId == resource.data.organizerId
-          && request.resource.data.maxPlayers == resource.data.maxPlayers
-          && (!('pricePerPlayerKWD' in resource.data) || request.resource.data.pricePerPlayerKWD == resource.data.pricePerPlayerKWD)
-          && request.resource.data.sport == resource.data.sport
-          && request.resource.data.date == resource.data.date
-          && (!('startTime' in resource.data) || request.resource.data.startTime == resource.data.startTime)
-          && (!('courtName' in resource.data) || request.resource.data.courtName == resource.data.courtName)
-          && isValidGameLeaveParticipantRemoval()
-          && request.resource.data.participantIds is list
-          && !(request.auth.uid in request.resource.data.participantIds)
-          && (!('participantIds' in resource.data) || (
-            request.auth.uid in resource.data.participantIds &&
-            resource.data.participantIds.hasAll(request.resource.data.participantIds) &&
-            request.resource.data.participantIds.size() == resource.data.participantIds.size() - 1
+      function isValidGameLeaveParticipantRemoval() {
+        let oldParticipants = ('participants' in resource.data && resource.data.participants is list) ? resource.data.participants : [];
+        let nextParticipants = request.resource.data.participants;
+        let oldIds = ('participantIds' in resource.data && resource.data.participantIds is list) ? resource.data.participantIds : [];
+        let nextIds = request.resource.data.participantIds;
+        let oldCount = ('currentPlayers' in resource.data && resource.data.currentPlayers is int) ? resource.data.currentPlayers : oldParticipants.size();
+        let nextCount = request.resource.data.currentPlayers;
+        let maxP = resource.data.maxPlayers;
+        return nextCount is int
+          && nextCount == oldCount - 1
+          && nextCount >= 0
+          && nextParticipants is list
+          && nextParticipants.size() == oldParticipants.size() - 1
+          && oldParticipants.hasAll(nextParticipants)
+          && nextIds is list
+          && !(request.auth.uid in nextIds)
+          && (request.auth.uid in oldIds)
+          && oldIds.hasAll(nextIds)
+          && nextIds.size() == oldIds.size() - 1
+          && request.resource.data.status == expectedStatusForCount(nextCount, maxP);
+      }
+
+      function isValidOrganizerGameEdit(diffKeys) {
+        let hasBooking = ('linkedBookingId' in resource.data) && resource.data.linkedBookingId != null && resource.data.linkedBookingId != '';
+        let scheduleChanged = diffKeys.hasAny(['date', 'startTime', 'endTime', 'endAt']);
+        let keepingConfirmedCost = ('confirmedVenueCostKWD' in resource.data) && resource.data.confirmedVenueCostKWD != null;
+        return (!hasBooking || (
+            request.resource.data.linkedBookingId == resource.data.linkedBookingId
+            && !diffKeys.hasAny(['courtName', 'venue', 'sport', 'address', 'coordinates', 'latitude', 'longitude', 'date', 'startTime', 'endTime', 'endAt', 'confirmedVenueCostKWD'])
           ))
-          && isGameActionable(resource.data)
-          && (
-            !exists(/databases/$(database)/documents/games/$(gameId)/participants/$(request.auth.uid)) ||
-            !existsAfter(/databases/$(database)/documents/games/$(gameId)/participants/$(request.auth.uid))
-          );
+          && (!keepingConfirmedCost || !diffKeys.hasAny(['confirmedVenueCostKWD']) || (
+            diffKeys.hasAny(['bookingStoragePath']) && request.resource.data.bookingStoragePath != resource.data.bookingStoragePath
+          ) || (
+            ('confirmedVenueCostKWD' in request.resource.data)
+            && request.resource.data.confirmedVenueCostKWD is number
+            && request.resource.data.confirmedVenueCostKWD <= resource.data.confirmedVenueCostKWD
+          ))
+          && (!scheduleChanged || (
+            isValidScheduleStrings(request.resource.data.date, request.resource.data.startTime, request.resource.data.endTime)
+            && ('endAt' in request.resource.data)
+            && request.resource.data.endAt is timestamp
+            && request.resource.data.endAt == computeKuwaitGameEndAt(request.resource.data.date, request.resource.data.startTime, request.resource.data.endTime)
+            && request.resource.data.endAt > request.time
+          ))
+          && (!diffKeys.hasAny(['title']) || (request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 150))
+          && (!diffKeys.hasAny(['sport']) || request.resource.data.sport in ['Football', 'Padel', 'Basketball', 'Volleyball', 'Tennis', 'Badminton', 'Other'])
+          && (!diffKeys.hasAny(['skillLevel']) || request.resource.data.skillLevel in ['Beginner', 'Casual', 'Intermediate', 'Advanced', 'Competitive', 'Any level'])
+          && (!diffKeys.hasAny(['courtName']) || (request.resource.data.courtName is string && request.resource.data.courtName.size() > 0))
+          && (!diffKeys.hasAny(['area']) || (request.resource.data.area is string && request.resource.data.area.size() > 0))
+          && (!diffKeys.hasAny(['maxPlayers']) || (
+            request.resource.data.maxPlayers is number
+            && request.resource.data.maxPlayers >= 2
+            && request.resource.data.maxPlayers >= resource.data.currentPlayers
+            && request.resource.data.maxPlayers <= 50
+          ))
+          && (!('pricePerPlayerKWD' in request.resource.data) || (request.resource.data.pricePerPlayerKWD is number && request.resource.data.pricePerPlayerKWD >= 0))
+          && (!('totalCourtCostKWD' in request.resource.data) || (request.resource.data.totalCourtCostKWD is number && request.resource.data.totalCourtCostKWD >= 0))
+          && hasValidCostSharingLimit(request.resource.data);
       }
 
       function canUpdateActiveUserGame() {
-        let affected = request.resource.data.diff(resource.data).affectedKeys();
+        let diffKeys = request.resource.data.diff(resource.data).affectedKeys();
         return (
-          // Branch 4 (SEC-02): Authoritative automatic completion of a genuinely expired game.
-          // Routed first in O(1) so expired-game auto-completion never evaluates organizer/join/leave branches.
-          (
-            request.resource.data.status == 'Completed'
-            && affected.hasOnly(['status', 'updatedAt', 'updatedAtISO'])
-          )
-            ? (
-              (!('updatedAt' in affected) || request.resource.data.updatedAt == request.time)
-              && isGameEligibleForAutoCompletion(resource.data)
-            )
-            : (
-              // Branch 2 & 3 (SEC-04): Player join (+1) or leave (-1) routed directly by currentPlayers delta.
-              affected.hasAny(['participants', 'participantIds', 'currentPlayers'])
-                ? (
-                  affected.hasOnly(['participants', 'participantIds', 'currentPlayers', 'status', 'updatedAt', 'updatedAtISO'])
-                  && (
-                    request.resource.data.currentPlayers == resource.data.currentPlayers + 1
-                      ? isValidPlayerGameJoin(affected)
-                      : (
-                        request.resource.data.currentPlayers == resource.data.currentPlayers - 1
-                          && isValidPlayerGameLeave(affected)
-                      )
-                  )
-                )
-                : (
-                  // Branch 1: Organizer edit or cancel of their own active, non-expired, non-moderated game.
-                  resource.data.organizerId == request.auth.uid
-                  && isValidOrganizerGameEdit(affected)
-                )
-            )
+          resource.data.organizerId == request.auth.uid
+          && request.resource.data.organizerId == request.auth.uid
+          && isGameActionable(resource.data)
+          && !diffKeys.hasAny(['organizerId', 'moderated', 'participants', 'participantIds', 'currentPlayers', 'createdAt'])
+          && (!diffKeys.hasAny(['status']) || request.resource.data.status in ['Open', 'Almost Full', 'Full', 'Cancelled'])
+          && !('bookingConfirmationUrl' in request.resource.data)
+          && (!diffKeys.hasAny(['bookingStoragePath']) || request.resource.data.bookingStoragePath == null || request.resource.data.bookingStoragePath == '' || isValidBookingStoragePathForUser(request.resource.data.bookingStoragePath, request.auth.uid))
+          && isValidOrganizerGameEdit(diffKeys)
+        ) || (
+          isGameActionable(resource.data)
+          && diffKeys.hasOnly(['participants', 'participantIds', 'currentPlayers', 'status', 'updatedAt', 'updatedAtISO'])
+          && isValidGameJoinParticipantAppend()
+        ) || (
+          isGameActionable(resource.data)
+          && resource.data.organizerId != request.auth.uid
+          && diffKeys.hasOnly(['participants', 'participantIds', 'currentPlayers', 'status', 'updatedAt', 'updatedAtISO'])
+          && isValidGameLeaveParticipantRemoval()
+        ) || (
+          diffKeys.hasOnly(['status', 'updatedAt', 'updatedAtISO'])
+          && request.resource.data.status == 'Completed'
+          && isGameEligibleForAutoCompletion(resource.data)
+          && request.resource.data.updatedAt is timestamp
+          && request.resource.data.updatedAt == request.time
         );
       }
 
-      allow read: if true; // Public match listings
+      allow read: if true;
+
       allow create: if isSignedIn()
         && isValidId(gameId)
         && request.resource.data.organizerId == request.auth.uid
         && canUserOrganize()
         && request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 150
-        && request.resource.data.sport is string
+        && request.resource.data.sport in ['Football', 'Padel', 'Basketball', 'Volleyball', 'Tennis', 'Badminton', 'Other']
+        && (!('skillLevel' in request.resource.data) || request.resource.data.skillLevel in ['Beginner', 'Casual', 'Intermediate', 'Advanced', 'Competitive', 'Any level'])
+        && isValidScheduleStrings(request.resource.data.date, request.resource.data.startTime, request.resource.data.endTime)
         && ('endAt' in request.resource.data)
         && request.resource.data.endAt is timestamp
+        && request.resource.data.endAt == computeKuwaitGameEndAt(request.resource.data.date, request.resource.data.startTime, request.resource.data.endTime)
         && request.resource.data.endAt > request.time
-        && hasValidCanonicalEndAt(request.resource.data)
+        && request.resource.data.courtName is string && request.resource.data.courtName.size() > 0
+        && request.resource.data.area is string && request.resource.data.area.size() > 0
+        && (!('latitude' in request.resource.data) || request.resource.data.latitude == null || (request.resource.data.latitude is number && request.resource.data.latitude >= 28.50 && request.resource.data.latitude <= 30.15))
+        && (!('longitude' in request.resource.data) || request.resource.data.longitude == null || (request.resource.data.longitude is number && request.resource.data.longitude >= 46.50 && request.resource.data.longitude <= 48.60))
         && request.resource.data.maxPlayers is number && request.resource.data.maxPlayers >= 2 && request.resource.data.maxPlayers <= 50
-        && (!('pricePerPlayerKWD' in request.resource.data) || (request.resource.data.pricePerPlayerKWD is number && request.resource.data.pricePerPlayerKWD >= 0))
-        && (!('pricePerPlayer' in request.resource.data) || (request.resource.data.pricePerPlayer is number && request.resource.data.pricePerPlayer >= 0))
-        && (!('totalCourtCostKWD' in request.resource.data) || (request.resource.data.totalCourtCostKWD is number && request.resource.data.totalCourtCostKWD >= 0))
-        && (!('totalCost' in request.resource.data) || (request.resource.data.totalCost is number && request.resource.data.totalCost >= 0))
         && (!('currentPlayers' in request.resource.data) || request.resource.data.currentPlayers == 1)
-        && request.resource.data.participants is list
-        && request.resource.data.participants.size() == 1
-        && request.resource.data.participants[0] is map
-        && request.resource.data.participants[0].userId == request.auth.uid
-        && request.resource.data.participantIds is list
-        && request.resource.data.participantIds.size() == 1
-        && request.resource.data.participantIds[0] == request.auth.uid
-        && request.resource.data.status in ['Open', 'Almost Full']
+        && (!('status' in request.resource.data) || request.resource.data.status in ['Open', 'Almost Full'])
         && (!('moderated' in request.resource.data) || request.resource.data.moderated == false)
-        && (!('bookingConfirmationUrl' in request.resource.data) || request.resource.data.bookingConfirmationUrl == null || request.resource.data.bookingConfirmationUrl == '')
+        && (!('pricePerPlayerKWD' in request.resource.data) || (request.resource.data.pricePerPlayerKWD is number && request.resource.data.pricePerPlayerKWD >= 0))
+        && (!('totalCourtCostKWD' in request.resource.data) || (request.resource.data.totalCourtCostKWD is number && request.resource.data.totalCourtCostKWD >= 0))
+        && hasValidCostSharingLimit(request.resource.data)
+        && !('bookingConfirmationUrl' in request.resource.data)
         && (!('bookingStoragePath' in request.resource.data) || request.resource.data.bookingStoragePath == null || request.resource.data.bookingStoragePath == '' || isValidBookingStoragePathForUser(request.resource.data.bookingStoragePath, request.auth.uid))
         && request.resource.data.createdAt == request.time
-        && (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt == request.time)
-        && hasValidAtomicHostingLimit()
-        && existsAfter(/databases/$(database)/documents/games/$(gameId)/participants/$(request.auth.uid));
+        && existsAfter(/databases/$(database)/documents/hostingLimits/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/hostingLimits/$(request.auth.uid)).data.userId == request.auth.uid
+        && getAfter(/databases/$(database)/documents/hostingLimits/$(request.auth.uid)).data.lastGameId == gameId
+        && getAfter(/databases/$(database)/documents/hostingLimits/$(request.auth.uid)).data.lastPublishedAt == request.time;
+
       allow update: if isSignedIn() && (
         isAdmin() || (
-        isActiveUser() && (
-          canUpdateActiveUserGame()
-        ))
-      );
-      // Historical/terminal/expired/moderated games cannot be deleted by regular users; only active games by organizer or any by admin
-      allow delete: if isSignedIn() && (
-        isAdmin() || (
-          resource.data.organizerId == request.auth.uid &&
-          isActiveUser() &&
-          isGameActionable(resource.data)
+          isActiveUser() && (
+            canUpdateActiveUserGame()
+          )
         )
       );
 
-      // Authoritative UID-Keyed Game Participants Subcollection (/games/{gameId}/participants/{participantUid}) — SEC-04
-      // One document per participant, strictly keyed by participantUid.
-      // Prevents one player from ever modifying, impersonating, or removing another player's roster entry.
+      allow delete: if isSignedIn() && (
+        isAdmin() || (
+          isActiveUser()
+          && resource.data.organizerId == request.auth.uid
+          && isGameActionable(resource.data)
+        )
+      );
+
+      // Authoritative Participants Subcollection (/games/{gameId}/participants/{participantUid}) — SEC-04
       match /participants/{participantUid} {
+        allow read: if isSignedIn() && (isAdmin() || !isAuthAccountDeleted());
+        allow create: if isSignedIn() && (
+          isAdmin() || (
+            isActiveUser()
+            && request.auth.uid == participantUid
+            && isValidId(participantUid)
+            && request.resource.data.gameId == gameId
+            && request.resource.data.userId == participantUid
+            && request.resource.data.role in ['organizer', 'player']
+            && (!('paidAmountKWD' in request.resource.data) || request.resource.data.paidAmountKWD == 0)
+            && (!('attendanceConfirmed' in request.resource.data) || request.resource.data.attendanceConfirmed == false)
+            && existsAfter(/databases/$(database)/documents/games/$(gameId))
+            && isGameActionable(getAfter(/databases/$(database)/documents/games/$(gameId)).data)
+            && (
+              (request.resource.data.role == 'organizer' && getAfter(/databases/$(database)/documents/games/$(gameId)).data.organizerId == participantUid)
+              || (request.resource.data.role == 'player' && participantUid in getAfter(/databases/$(database)/documents/games/$(gameId)).data.participantIds)
+            )
+          )
+        );
+        allow update: if isAdmin();
+        allow delete: if isSignedIn() && (
+          isAdmin() || (
+            isActiveUser()
+            && request.auth.uid == participantUid
+            && exists(/databases/$(database)/documents/games/$(gameId))
+            && isGameActionable(get(/databases/$(database)/documents/games/$(gameId)).data)
+            && !(participantUid in getAfter(/databases/$(database)/documents/games/$(gameId)).data.participantIds)
+          )
+        );
+      }
+
+      // Game Invites Subcollection (/games/{gameId}/invites/{inviteeUserId})
+      match /invites/{inviteeUserId} {
+        function getGameData() {
+          return get(/databases/$(database)/documents/games/$(gameId)).data;
+        }
+
+        function isOrganizer() {
+          let g = getGameData();
+          return g.organizerId == request.auth.uid
+            || ('organizer' in g && 'id' in g.organizer && g.organizer.id == request.auth.uid);
+        }
+
+        allow read: if isSignedIn() && !isAuthAccountDeleted() && (
+          request.auth.uid == inviteeUserId || isOrganizer() || isAdmin()
+        );
+
+        allow create: if isSignedIn() && (
+          isAdmin() || (
+            isActiveUser() && isGameActionable(getGameData())
+            && isValidId(inviteeUserId)
+            && request.resource.data.id == inviteeUserId
+            && request.resource.data.gameId == gameId
+            && request.resource.data.inviterId == request.auth.uid
+            && request.resource.data.inviteeId == inviteeUserId
+            && request.resource.data.status == 'pending'
+            && inviteeUserId != request.auth.uid
+            && isOrganizer()
+            && !exists(/databases/$(database)/documents/users/$(request.auth.uid)/blocked/$(inviteeUserId))
+            && !exists(/databases/$(database)/documents/users/$(inviteeUserId)/blocked/$(request.auth.uid))
+          )
+        );
+
+        allow update: if isSignedIn() && (
+          isAdmin() || (
+            isActiveUser() && resource.data.status == 'pending'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'respondedAt'])
+            && (
+              (
+                request.auth.uid == inviteeUserId && (
+                  request.resource.data.status == 'declined' || (
+                    request.resource.data.status == 'accepted'
+                    && isGameActionable(getGameData())
+                    && !exists(/databases/$(database)/documents/users/$(request.auth.uid)/blocked/$(resource.data.inviterId))
+                    && !exists(/databases/$(database)/documents/users/$(resource.data.inviterId)/blocked/$(request.auth.uid))
+                  )
+                )
+              ) || (
+                isOrganizer()
+                && isGameActionable(getGameData())
+                && request.resource.data.status == 'cancelled'
+              )
+            )
+          )
+        );
+
+        allow delete: if isSignedIn() && (
+          isAdmin() || (
+            isActiveUser() && (
+              request.auth.uid == inviteeUserId ||
+              (isOrganizer() && isGameActionable(getGameData()))
+            )
+          )
+        );
+      }
+
+      // Game Chat Messages Subcollection (/games/{gameId}/messages/{messageId})
+      match /messages/{messageId} {
         function getGameData() {
           return get(/databases/$(database)/documents/games/$(gameId)).data;
         }
@@ -1551,195 +1098,6 @@ service cloud.firestore {
           );
         }
 
-        function isValidPlayerSelfJoinParticipant() {
-          let g = getGameData();
-          return isGameActionable(g)
-            && request.resource.data.role == 'player'
-            && (!('participantIds' in g) || !(request.auth.uid in g.participantIds))
-            && (request.auth.uid in getAfter(/databases/$(database)/documents/games/$(gameId)).data.participantIds)
-            && !exists(/databases/$(database)/documents/users/$(g.organizerId)/blocked/$(request.auth.uid))
-            && !exists(/databases/$(database)/documents/users/$(request.auth.uid)/blocked/$(g.organizerId));
-        }
-
-        allow read: if true;
-
-        allow create: if isSignedIn() && (
-          isAdmin() || (
-            isActiveUser()
-            && isValidId(participantUid)
-            && request.auth.uid == participantUid
-            && request.resource.data.keys().hasAll(['gameId', 'userId', 'role', 'joinedAt'])
-            && request.resource.data.keys().hasOnly([
-              'gameId', 'userId', 'role', 'name', 'username', 'avatar', 'skill',
-              'paymentStatus', 'paidAmountKWD', 'attendanceConfirmed', 'joinedAt', 'updatedAt'
-            ])
-            && request.resource.data.gameId == gameId
-            && request.resource.data.userId == participantUid
-            && request.resource.data.joinedAt is string
-            && (!('paidAmountKWD' in request.resource.data) || request.resource.data.paidAmountKWD == 0)
-            && (!('attendanceConfirmed' in request.resource.data) || request.resource.data.attendanceConfirmed == false)
-            && (
-              // Organizer initializing own participant record atomically on game creation
-              (
-                !exists(/databases/$(database)/documents/games/$(gameId))
-                && existsAfter(/databases/$(database)/documents/games/$(gameId))
-                && getAfter(/databases/$(database)/documents/games/$(gameId)).data.organizerId == request.auth.uid
-                && request.resource.data.role == 'organizer'
-              ) ||
-              // Player self-joining an active, non-expired game atomically with parent game update
-              (
-                exists(/databases/$(database)/documents/games/$(gameId))
-                && isValidPlayerSelfJoinParticipant()
-              )
-            )
-          )
-        );
-
-        // Only admins or the game organizer (strictly attendance confirmation on active non-cancelled/non-moderated game)
-        // Players can NEVER mutate their own paymentStatus, paidAmountKWD, role, or another player's record.
-        allow update: if isSignedIn() && (
-          isAdmin() || (
-            isActiveUser()
-            && isGameOrganizer()
-            && isGameActionable(getGameData())
-            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['attendanceConfirmed', 'updatedAt'])
-            && request.resource.data.attendanceConfirmed is bool
-          )
-        );
-
-        // Player can only delete their own participant subdoc atomically when leaving an active game;
-        // Organizer may clean up subdocs when deleting an active game; Admins retain override.
-        allow delete: if isSignedIn() && (
-          isAdmin() || (
-            !isAuthAccountDeleted()
-            && request.auth.uid == participantUid
-            && exists(/databases/$(database)/documents/games/$(gameId))
-            && isGameActionable(getGameData())
-            && getGameData().organizerId != request.auth.uid
-            && !(request.auth.uid in getAfter(/databases/$(database)/documents/games/$(gameId)).data.participantIds)
-          ) || (
-            isActiveUser()
-            && exists(/databases/$(database)/documents/games/$(gameId))
-            && isGameOrganizer()
-            && isGameActionable(getGameData())
-            && !existsAfter(/databases/$(database)/documents/games/$(gameId))
-          )
-        );
-      }
-
-      // Game Invites Subcollection (/games/{gameId}/invites/{inviteeUserId})
-      // Scalable structure: 1 invite doc per invitee. Doc ID is the inviteeUserId.
-      match /invites/{inviteeUserId} {
-        function getGameData() {
-          return get(/databases/$(database)/documents/games/$(gameId)).data;
-        }
-
-        // Read: Organizer of the game or the Invitee (non-deleted), or Admin
-        allow read: if isSignedIn() && (
-          isAdmin() || (
-            !isAuthAccountDeleted() && (
-              request.auth.uid == inviteeUserId ||
-              getGameData().organizerId == request.auth.uid ||
-              (
-                'organizer' in getGameData() &&
-                ('id' in getGameData().organizer) &&
-                getGameData().organizer.id == request.auth.uid
-              )
-            )
-          )
-        );
-
-        // Create: Only an active (non-banned, non-deleted) organizer of an active, non-expired game can send invites
-        allow create: if isSignedIn()
-          && (isAdmin() || (isActiveUser() && isGameActionable(getGameData())))
-          && isValidId(inviteeUserId)
-          && request.resource.data.id == inviteeUserId
-          && request.resource.data.gameId == gameId
-          && request.resource.data.inviterId == request.auth.uid
-          && request.resource.data.inviteeId == inviteeUserId
-          && request.resource.data.status == 'pending'
-          // Cannot invite self
-          && inviteeUserId != request.auth.uid
-          // Cannot invite blocked player or if player has blocked organizer
-          && !exists(/databases/$(database)/documents/users/$(request.auth.uid)/blocked/$(inviteeUserId))
-          && !exists(/databases/$(database)/documents/users/$(inviteeUserId)/blocked/$(request.auth.uid))
-          // Verified game organizer
-          && (
-            getGameData().organizerId == request.auth.uid ||
-            (
-              'organizer' in getGameData() &&
-              ('id' in getGameData().organizer) &&
-              getGameData().organizer.id == request.auth.uid
-            )
-          );
-
-        // Update:
-        // 1. Non-deleted invitee responding (accept requires active non-banned/non-deleted user AND active non-expired game; decline allowed for non-deleted invitee)
-        // 2. Active (non-banned, non-deleted) organizer cancelling pending invite on active non-expired game
-        allow update: if isSignedIn() && (
-          // Invitee accepting or declining
-          (
-            request.auth.uid == inviteeUserId
-            && !isAuthAccountDeleted()
-            && resource.data.status == 'pending'
-            && (isAdmin() || request.resource.data.status == 'declined' || (isActiveUser() && isGameActionable(getGameData())))
-            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'respondedAt'])
-            && request.resource.data.status in ['accepted', 'declined']
-            && (
-              request.resource.data.status == 'declined' ||
-              (
-                request.resource.data.status == 'accepted'
-                && isActiveUser()
-                && !exists(/databases/$(database)/documents/users/$(request.auth.uid)/blocked/$(resource.data.inviterId))
-                && !exists(/databases/$(database)/documents/users/$(resource.data.inviterId)/blocked/$(request.auth.uid))
-              )
-            )
-          ) ||
-          // Organizer cancelling
-          (
-            isActiveUser()
-            && isGameActionable(getGameData())
-            && (
-              getGameData().organizerId == request.auth.uid ||
-              (
-                'organizer' in getGameData() &&
-                ('id' in getGameData().organizer) &&
-                getGameData().organizer.id == request.auth.uid
-              )
-            )
-            && resource.data.status == 'pending'
-            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'respondedAt'])
-            && request.resource.data.status == 'cancelled'
-          ) ||
-          isAdmin()
-        );
-
-        // Delete: Active organizer can delete/cancel pending invite on active game, non-deleted invitee (or voluntary self-deletion cleanup) can dismiss own invite, or admin
-        allow delete: if isSignedIn() && (
-          isAdmin() ||
-          (request.auth.uid == inviteeUserId && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid))) ||
-          (
-            isActiveUser() &&
-            isGameActionable(getGameData()) &&
-            (
-              getGameData().organizerId == request.auth.uid ||
-              (
-                'organizer' in getGameData() &&
-                ('id' in getGameData().organizer) &&
-                getGameData().organizer.id == request.auth.uid
-              )
-            )
-          )
-        );
-      }
-
-      // Real-time Game Chat Messages Subcollection (/games/{gameId}/messages/{messageId})
-      // Enforces expiration independently of stored status for both messages and organizer announcements.
-      match /messages/{messageId} {
-        function getGameData() {
-          return get(/databases/$(database)/documents/games/$(gameId)).data;
-        }
-
         function isParticipant() {
           let gameDoc = getGameData();
           return isSignedIn() && (
@@ -1750,39 +1108,25 @@ service cloud.firestore {
           );
         }
 
-        function isGameOrganizer() {
-          let gameDoc = getGameData();
-          return isSignedIn() && (
-            (('organizerId' in gameDoc) && gameDoc.organizerId == request.auth.uid) ||
-            (('organizer' in gameDoc) && ('id' in gameDoc.organizer) && gameDoc.organizer.id == request.auth.uid)
-          );
-        }
-
-        // Historical chat remains readable by non-deleted participants and admins after completion/expiration/cancellation
         allow read: if isParticipant() && (isAdmin() || !isAuthAccountDeleted());
         allow create: if isParticipant()
           && isValidId(messageId)
           && (isAdmin() || (isActiveUser() && isGameActionable(getGameData())))
-          && request.resource.data.keys().hasAll(['senderId', 'gameId', 'text', 'senderName'])
           && request.resource.data.keys().hasOnly([
-            'id', 'gameId', 'senderId', 'senderName', 'senderAvatar', 'senderPhotoURL',
-            'text', 'isAnnouncement', 'timestamp', 'createdAt', 'createdAtISO'
+            'id', 'gameId', 'senderId', 'senderName', 'senderAvatar', 'text',
+            'isAnnouncement', 'replyToId', 'replyToText', 'createdAt', 'createdAtTs'
           ])
-          && (!('id' in request.resource.data) || request.resource.data.id == messageId)
           && request.resource.data.senderId == request.auth.uid
           && request.resource.data.gameId == gameId
-          && request.resource.data.text is string 
-          && request.resource.data.text.size() > 0 
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
           && request.resource.data.text.size() <= 2000
           && request.resource.data.senderName is string
-          && request.resource.data.senderName.size() > 0
-          && request.resource.data.senderName.size() <= 100
           && (!('isAnnouncement' in request.resource.data) || request.resource.data.isAnnouncement == false || isAdmin() || isGameOrganizer());
         allow update, delete: if isAdmin();
       }
 
       // Game Payments Subcollection (/games/{gameId}/payments/{paymentUserId}) — SEC-12 & SEC-16
-      // Scalable provider-agnostic structure: 1 payment doc per participant. Doc ID is paymentUserId.
       match /payments/{paymentUserId} {
         function getGameData() {
           return get(/databases/$(database)/documents/games/$(gameId)).data;
@@ -1796,89 +1140,58 @@ service cloud.firestore {
           );
         }
 
-        function authoritativeGamePrice() {
-          let g = getGameData();
-          return 'pricePerPlayerKWD' in g
-            ? g.pricePerPlayerKWD
-            : ('pricePerPlayer' in g ? g.pricePerPlayer : 0);
-        }
-
-        function isParticipantAfterJoin() {
-          let gAfter = getAfter(/databases/$(database)/documents/games/$(gameId)).data;
-          return (('participantIds' in gAfter) && request.auth.uid in gAfter.participantIds)
-            || existsAfter(/databases/$(database)/documents/games/$(gameId)/participants/$(request.auth.uid));
-        }
-
-        // Read: The non-deleted participant themselves, the non-deleted game organizer, or an admin
-        allow read: if isSignedIn() && (
-          isAdmin() || (
-            !isAuthAccountDeleted() && (
-              request.auth.uid == paymentUserId ||
-              isGameOrganizer()
-            )
-          )
+        allow read: if isSignedIn() && !isAuthAccountDeleted() && (
+          request.auth.uid == paymentUserId || isGameOrganizer() || isAdmin()
         );
 
-        // Create (SEC-12 & SEC-16):
-        // Initialized ONLY by a genuine active participant of an active, non-expired, non-moderated game.
-        // Strict key whitelist prevents injecting forged provider IDs, verified flags, or arbitrary amounts.
         allow create: if isSignedIn() && (
-          isAdmin() ||
-          (
-            isActiveUser() &&
-            isGameActionable(getGameData()) &&
-            request.auth.uid == paymentUserId &&
-            isValidId(paymentUserId) &&
-            isParticipantAfterJoin() &&
-            request.resource.data.keys().hasAll(['id', 'gameId', 'userId', 'organizerId', 'amountKWD', 'currency', 'status', 'createdAt']) &&
-            request.resource.data.keys().hasOnly(['id', 'gameId', 'userId', 'organizerId', 'amountKWD', 'currency', 'status', 'verificationSource', 'createdAt', 'updatedAt']) &&
-            request.resource.data.id == paymentUserId &&
-            request.resource.data.userId == paymentUserId &&
-            request.resource.data.gameId == gameId &&
-            request.resource.data.organizerId == getGameData().organizerId &&
-            request.resource.data.currency == 'KWD' &&
-            request.resource.data.amountKWD == authoritativeGamePrice() &&
-            (
-              (
-                request.resource.data.amountKWD > 0 &&
-                request.resource.data.status == 'unpaid' &&
-                (!('verificationSource' in request.resource.data) || request.resource.data.verificationSource == 'none')
-              ) ||
-              (
-                request.resource.data.amountKWD == 0 &&
-                request.resource.data.status == 'paid' &&
-                (!('verificationSource' in request.resource.data) || request.resource.data.verificationSource == 'free_game')
-              )
-            ) &&
-            request.resource.data.createdAt is string
+          isAdmin() || (
+            isActiveUser()
+            && isGameActionable(getGameData())
+            && request.auth.uid == paymentUserId
+            && isValidId(paymentUserId)
+            && request.auth.uid in getGameData().participantIds
+            && request.resource.data.id == paymentUserId
+            && request.resource.data.userId == paymentUserId
+            && request.resource.data.gameId == gameId
+            && request.resource.data.currency == 'KWD'
+            && request.resource.data.amountKWD == (
+              'pricePerPlayerKWD' in getGameData()
+                ? getGameData().pricePerPlayerKWD
+                : ('pricePerPlayer' in getGameData() ? getGameData().pricePerPlayer : 0)
+            )
+            && (
+              (request.resource.data.amountKWD > 0 && request.resource.data.status == 'unpaid') ||
+              (request.resource.data.amountKWD == 0 && request.resource.data.status == 'paid')
+            )
+            && !('providerPaymentId' in request.resource.data)
+            && !('providerTransactionId' in request.resource.data)
+            && !('paidAt' in request.resource.data)
+            && !('refundedAt' in request.resource.data)
+            && request.resource.data.createdAt is string
           )
         );
 
-        // Update (SEC-12 & SEC-16):
-        // - Non-admin players can ONLY update payments while the game is strictly actionable (NOT Cancelled, Completed, expired, or moderated),
-        //   and can NEVER transition to 'paid' or 'refunded' or mutate amount/organizer/provider fields.
-        // - Free-game leave transition (amountKWD == 0 && paid -> cancelled) is allowed ONLY atomically with leaving the game.
-        // - Authorized admins retain controlled adjustment/refund authority (and still cannot mark 'paid' on a Cancelled/moderated game).
         allow update: if isSignedIn() && (
           (
-            isAdmin() &&
-            request.resource.data.id == resource.data.id &&
-            request.resource.data.userId == resource.data.userId &&
-            request.resource.data.gameId == resource.data.gameId &&
-            request.resource.data.organizerId == resource.data.organizerId &&
-            request.resource.data.amountKWD == resource.data.amountKWD &&
-            request.resource.data.currency == resource.data.currency &&
-            request.resource.data.createdAt == resource.data.createdAt &&
-            request.resource.data.status in ['unpaid', 'pending', 'paid', 'refunded', 'failed', 'cancelled'] &&
-            !(request.resource.data.status == 'paid' && (getGameData().status == 'Cancelled' || (('moderated' in getGameData()) && getGameData().moderated == true)))
-          ) ||
-          (
-            isActiveUser() &&
-            isGameActionable(getGameData()) &&
-            request.auth.uid == paymentUserId &&
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt']) &&
-            (!('updatedAt' in request.resource.data.diff(resource.data).affectedKeys()) || request.resource.data.updatedAt is timestamp || (request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 64)) &&
-            (
+            isAdmin() && (
+              request.resource.data.status != 'paid' || (
+                getGameData().status in ['Open', 'Almost Full', 'Full']
+                && (!('moderated' in getGameData()) || getGameData().moderated != true)
+              )
+            )
+          ) || (
+            isActiveUser()
+            && isGameActionable(getGameData())
+            && request.auth.uid == paymentUserId
+            && request.resource.data.id == resource.data.id
+            && request.resource.data.userId == resource.data.userId
+            && request.resource.data.gameId == resource.data.gameId
+            && request.resource.data.organizerId == resource.data.organizerId
+            && request.resource.data.amountKWD == resource.data.amountKWD
+            && request.resource.data.currency == resource.data.currency
+            && request.resource.data.createdAt == resource.data.createdAt
+            && (
               (resource.data.status == 'unpaid' && request.resource.data.status == 'pending') ||
               (resource.data.status == 'pending' && request.resource.data.status == 'failed') ||
               (resource.data.status in ['failed', 'cancelled'] && request.resource.data.status == 'pending') ||
@@ -1888,19 +1201,23 @@ service cloud.firestore {
                 !(request.auth.uid in getAfter(/databases/$(database)/documents/games/$(gameId)).data.participantIds)
               ) ||
               (
-                resource.data.amountKWD == 0 &&
                 resource.data.status == 'paid' &&
+                resource.data.amountKWD == 0 &&
                 request.resource.data.status == 'cancelled' &&
                 !(request.auth.uid in getAfter(/databases/$(database)/documents/games/$(gameId)).data.participantIds)
               )
             )
+            && (!('providerPaymentId' in request.resource.data) || request.resource.data.providerPaymentId == resource.data.providerPaymentId)
+            && (!('providerTransactionId' in request.resource.data) || request.resource.data.providerTransactionId == resource.data.providerTransactionId)
+            && (!('paidAt' in request.resource.data) || request.resource.data.paidAt == resource.data.paidAt)
+            && (!('refundedAt' in request.resource.data) || request.resource.data.refundedAt == resource.data.refundedAt)
           )
         );
 
         allow delete: if isAdmin();
       }
 
-      // Payment Link Requests Subcollection (/games/{gameId}/paymentLinkRequests/{requesterUserId}) — SEC-12 & SEC-16
+      // Payment Link Requests Subcollection (/games/{gameId}/paymentLinkRequests/{requesterUserId})
       match /paymentLinkRequests/{requesterUserId} {
         function getGameData() {
           return get(/databases/$(database)/documents/games/$(gameId)).data;
@@ -1914,74 +1231,43 @@ service cloud.firestore {
           );
         }
 
-        // Read: Non-deleted requester, non-deleted organizer, or Admin
-        allow read: if isSignedIn() && (
-          isAdmin() || (
-            !isAuthAccountDeleted() && (
-              request.auth.uid == requesterUserId ||
-              isGameOrganizer()
-            )
-          )
+        allow read: if isSignedIn() && !isAuthAccountDeleted() && (
+          request.auth.uid == requesterUserId || isGameOrganizer() || isAdmin()
         );
 
-        // Create (SEC-12 & SEC-16): ONLY a genuine joined participant (strictly verified against participantIds or subdoc)
-        // on an active, non-expired, non-moderated game with cost-sharing enabled.
         allow create: if isActiveUser()
           && isGameActionable(getGameData())
           && isValidId(requesterUserId)
           && request.auth.uid == requesterUserId
-          && !isGameOrganizer()
-          && (
-            (('participantIds' in getGameData()) && request.auth.uid in getGameData().participantIds) ||
-            exists(/databases/$(database)/documents/games/$(gameId)/participants/$(request.auth.uid))
-          )
-          && ('costSharing' in getGameData()) && getGameData().costSharing.enabled == true
-          && request.resource.data.keys().hasAll(['id', 'gameId', 'requesterId', 'hostId', 'status', 'createdAt'])
-          && request.resource.data.keys().hasOnly([
-            'id', 'gameId', 'gameTitle', 'requesterId', 'requesterName', 'requesterAvatar', 'hostId', 'status', 'createdAt'
-          ])
-          && request.resource.data.id == requesterUserId
           && request.resource.data.requesterId == requesterUserId
           && request.resource.data.gameId == gameId
-          && request.resource.data.hostId == getGameData().organizerId
           && request.resource.data.status == 'pending'
-          && request.resource.data.createdAt is string;
+          && !isGameOrganizer()
+          && request.auth.uid in getGameData().participantIds;
 
-        // Update (SEC-12 & SEC-16): Active host can mark an existing pending request as handled ONLY while game is actionable
-        // (locked on Cancelled, Completed, expired, and moderated games); Admin retains post-game override.
-        // Optional paymentLinkUrl must be strictly HTTPS.
         allow update: if isSignedIn() && (
-          isAdmin() ||
-          (
-            isGameOrganizer() &&
-            isActiveUser() &&
-            isGameActionable(getGameData()) &&
-            resource.data.status == 'pending' &&
-            request.resource.data.status == 'handled'
+          isAdmin() || (
+            isActiveUser()
+            && isGameOrganizer()
+            && isGameActionable(getGameData())
           )
         )
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'handledAt', 'paymentLinkUrl', 'updatedAt'])
         && request.resource.data.status in ['pending', 'handled']
-        && (
-          !('paymentLinkUrl' in request.resource.data) ||
-          request.resource.data.paymentLinkUrl == null ||
-          (
-            request.resource.data.paymentLinkUrl is string &&
-            request.resource.data.paymentLinkUrl.size() > 8 &&
-            request.resource.data.paymentLinkUrl.size() <= 500 &&
-            request.resource.data.paymentLinkUrl.matches('^https://[^\\s]+$')
-          )
-        );
+        && (!('paymentLinkUrl' in request.resource.data) || request.resource.data.paymentLinkUrl == null || (
+          request.resource.data.paymentLinkUrl is string && request.resource.data.paymentLinkUrl.matches('^https://[^\\s]+$')
+        ));
 
-        // Delete: Requester or Host on active game, or Admin
         allow delete: if isSignedIn() && (
-          isAdmin() ||
-          (isActiveUser() && isGameActionable(getGameData()) && (request.auth.uid == requesterUserId || isGameOrganizer()))
+          isAdmin() || (
+            isActiveUser() && isGameActionable(getGameData()) && (
+              request.auth.uid == requesterUserId || isGameOrganizer()
+            )
+          )
         );
       }
 
       // Cost Sharing Details Subcollection (/games/{gameId}/costSharingDetails/{detailId})
-      // Enforces participant-only access to sensitive host payment info (e.g. WAMD phone number)
       match /costSharingDetails/{detailId} {
         function getGameData() {
           return get(/databases/$(database)/documents/games/$(gameId)).data;
@@ -2000,151 +1286,89 @@ service cloud.firestore {
           return isSignedIn() && (
             isGameOrganizer() ||
             isAdmin() ||
-            (('participantIds' in g) && (request.auth.uid in g.participantIds)) ||
-            exists(/databases/$(database)/documents/games/$(gameId)/participants/$(request.auth.uid))
+            (('participantIds' in g) && (request.auth.uid in g.participantIds))
           );
         }
 
-        // Read: Non-deleted joined participants, game host, or admin
         allow read: if isParticipant() && (isAdmin() || !isAuthAccountDeleted());
 
-        // Create/Update: Only an active host of an active non-expired game (or Admin) can modify cost-sharing details
-        allow create, update: if isSignedIn()
-          && (isAdmin() || (isGameOrganizer() && isActiveUser() && isGameActionable(getGameData())))
+        allow create, update: if isSignedIn() && (
+          isAdmin() || (
+            isActiveUser() && isGameOrganizer() && isGameActionable(getGameData())
+          )
+        )
           && isValidId(detailId)
-          && request.resource.data.keys().hasAll(['gameId'])
-          && request.resource.data.keys().hasOnly(['gameId', 'wamdPhoneNumber', 'organizerId', 'updatedAt'])
           && request.resource.data.gameId == gameId
-          && (!('organizerId' in request.resource.data) || request.resource.data.organizerId == getGameData().organizerId)
           && (!('wamdPhoneNumber' in request.resource.data) || (
             request.resource.data.wamdPhoneNumber is string &&
             request.resource.data.wamdPhoneNumber.size() <= 30
           ));
 
-        // Delete: Active host of an active non-expired game, or Admin
-        allow delete: if isSignedIn() && (isAdmin() || (isGameOrganizer() && isActiveUser() && isGameActionable(getGameData())));
+        allow delete: if isSignedIn() && (
+          isAdmin() || (isActiveUser() && isGameOrganizer() && isGameActionable(getGameData()))
+        );
       }
     }
 
-    // Game Participants Collection (Legacy — SEC-08 Locked Down)
-    // Superseded by /games/{gameId}/participants/{participantUid}.
-    // Non-admin writes are completely disabled so legacy paths can never bypass roster/payment rules.
+    // -------------------------------------------------------------------------
+    // Legacy Top-Level Collections Locked Down (SEC-08)
+    // -------------------------------------------------------------------------
     match /gameParticipants/{participantId} {
-      allow get: if isSignedIn() && (
-        isAdmin() || (
-          !isAuthAccountDeleted() && (
-            resource.data.userId == request.auth.uid ||
-            (
-              ('gameId' in resource.data) &&
-              resource.data.gameId is string &&
-              exists(/databases/$(database)/documents/games/$(resource.data.gameId)) &&
-              get(/databases/$(database)/documents/games/$(resource.data.gameId)).data.organizerId == request.auth.uid
-            )
-          )
-        )
-      );
-      allow list: if isSignedIn() && (isAdmin() || (!isAuthAccountDeleted() && resource.data.userId == request.auth.uid));
-      allow create, update, delete: if isAdmin();
+      allow read: if isSignedIn() && (isAdmin() || !isAuthAccountDeleted());
+      allow write: if isAdmin();
     }
 
-    // Courts Collection (Public read, Admin/Facility write)
+    match /chatMessages/{messageId} {
+      allow read: if isSignedIn() && (isAdmin() || !isAuthAccountDeleted());
+      allow write: if isAdmin();
+    }
+
+    match /notifications/{notificationId} {
+      allow read: if isSignedIn() && (isAdmin() || (!isAuthAccountDeleted() && resource.data.userId == request.auth.uid));
+      allow write: if isAdmin();
+    }
+
+    match /payments/{paymentId} {
+      allow read: if isSignedIn() && (isAdmin() || (!isAuthAccountDeleted() && resource.data.userId == request.auth.uid));
+      allow write: if isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Courts & Court Bookings
+    // -------------------------------------------------------------------------
     match /courts/{courtId} {
       allow read: if true;
       allow write: if isAdmin();
     }
 
-    // Court Bookings Collection (Restricted to organizers who are neither banned nor hosting-restricted)
     match /courtBookings/{bookingId} {
-      allow read: if isSignedIn() && (
-        isAdmin() ||
-        (!isAuthAccountDeleted() && resource.data.organizerId == request.auth.uid)
-      );
-      allow create: if isSignedIn()
+      allow read: if isSignedIn() && (isAdmin() || (!isAuthAccountDeleted() && resource.data.organizerId == request.auth.uid));
+      allow create: if canUserOrganize()
         && isValidId(bookingId)
-        && canUserOrganize()
+        && request.resource.data.organizerId == request.auth.uid;
+      allow update: if isAdmin() || (
+        canUserOrganize()
+        && resource.data.organizerId == request.auth.uid
         && request.resource.data.organizerId == request.auth.uid
-        && (!('id' in request.resource.data) || request.resource.data.id == bookingId)
-        && (!('totalCostKWD' in request.resource.data) || (request.resource.data.totalCostKWD is number && request.resource.data.totalCostKWD >= 0))
-        && (!('totalPriceKWD' in request.resource.data) || (request.resource.data.totalPriceKWD is number && request.resource.data.totalPriceKWD >= 0));
-      allow update: if isSignedIn() && (
-        isAdmin() || (
-          canUserOrganize()
-          && resource.data.organizerId == request.auth.uid
-          && request.resource.data.organizerId == request.auth.uid
-          && (!('id' in resource.data) || request.resource.data.id == resource.data.id)
-          && (!('totalCostKWD' in request.resource.data) || (request.resource.data.totalCostKWD is number && request.resource.data.totalCostKWD >= 0))
-          && (!('totalPriceKWD' in request.resource.data) || (request.resource.data.totalPriceKWD is number && request.resource.data.totalPriceKWD >= 0))
-        )
       );
       allow delete: if isAdmin();
     }
 
-    // Chat Messages Collection (Legacy — SEC-08 Locked Down)
-    // Superseded by /games/{gameId}/messages/{messageId}.
-    // Non-admin writes are disabled and reads are strictly scoped to sender, game member, or admin.
-    match /chatMessages/{messageId} {
-      allow get: if isSignedIn() && (
-        isAdmin() || (
-          !isAuthAccountDeleted() && (
-            resource.data.senderId == request.auth.uid ||
-            (
-              ('gameId' in resource.data) &&
-              resource.data.gameId is string &&
-              exists(/databases/$(database)/documents/games/$(resource.data.gameId)) &&
-              isUserInGameRoster(resource.data.gameId, get(/databases/$(database)/documents/games/$(resource.data.gameId)).data, request.auth.uid)
-            )
-          )
-        )
-      );
-      allow list: if isSignedIn() && (isAdmin() || (!isAuthAccountDeleted() && resource.data.senderId == request.auth.uid));
-      allow create, update, delete: if isAdmin();
-    }
-
-    // Notifications Collection (Legacy — SEC-08 Locked Down)
-    // Superseded by /users/{userId}/notifications/{notificationId}.
-    // Non-admin creation is disabled; non-deleted owner may read, mark read, or dismiss legacy notifications.
-    match /notifications/{notificationId} {
-      allow read: if isSignedIn() && (isAdmin() || (!isAuthAccountDeleted() && resource.data.userId == request.auth.uid));
-      allow create: if isAdmin();
-      allow update: if isSignedIn() && (
-        isAdmin() || (
-          !isAuthAccountDeleted()
-          && resource.data.userId == request.auth.uid
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
-          && request.resource.data.read is bool
-        )
-      );
-      allow delete: if isSignedIn() && (
-        isAdmin() || (
-          resource.data.userId == request.auth.uid
-          && (!isAuthAccountDeleted() || isVoluntaryDeletionInProgress(request.auth.uid))
-        )
-      );
-    }
-
-    // Reports Collection (Community safety and moderation)
+    // -------------------------------------------------------------------------
+    // Reports (/reports/{reportId})
+    // -------------------------------------------------------------------------
     match /reports/{reportId} {
-      // Read: Admins can review all reports in the moderation queue.
-      // Authenticated non-deleted users can fetch their own report document to verify status and duplicate protection.
       allow get: if isAdmin() || (isSignedIn() && !isAuthAccountDeleted() && resource.data.reporterId == request.auth.uid);
-      // Moderation queue and listing remain strictly admin-only
       allow list: if isAdmin();
 
       allow create: if isSignedIn()
         && !isAuthAccountDeleted()
         && isValidId(reportId)
-        && request.resource.data.keys().hasAll(['reporterId', 'reason', 'status', 'createdAt'])
         && request.resource.data.keys().hasOnly(['id', 'reporterId', 'reportedUserId', 'reportedGameId', 'reason', 'details', 'status', 'createdAt', 'updatedAt'])
         && request.resource.data.reporterId == request.auth.uid
         && request.resource.data.status == 'open'
         && request.resource.data.reason in [
-          'spam', 
-          'harassment', 
-          'inappropriate_behavior', 
-          'fake_profile', 
-          'scam_or_fraud', 
-          'unsafe_behavior', 
-          'other'
+          'spam', 'harassment', 'inappropriate_behavior', 'fake_profile', 'scam_or_fraud', 'unsafe_behavior', 'other'
         ]
         && (
           (('reportedUserId' in request.resource.data) && isValidId(request.resource.data.reportedUserId) && request.resource.data.reportedUserId != request.auth.uid && request.resource.data.reportedUserId != 'user-current') ||
@@ -2152,15 +1376,8 @@ service cloud.firestore {
         )
         && (!('details' in request.resource.data) || (request.resource.data.details is string && request.resource.data.details.size() <= 1000))
         && (!('id' in request.resource.data) || request.resource.data.id == reportId)
-        && request.resource.data.createdAt is string
-        && request.resource.data.createdAt.size() <= 64
-        && (!('updatedAt' in request.resource.data) || (request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 64));
-      
-      // Update: strictly authorized admin/moderator only
-      // Reporter identity and reported targets are strictly immutable
-      // Valid status transitions only:
-      // open -> reviewing | resolved | dismissed
-      // reviewing -> resolved | dismissed
+        && request.resource.data.createdAt is string;
+
       allow update: if isAdmin()
         && request.resource.data.reporterId == resource.data.reporterId
         && (!('reportedUserId' in resource.data) || request.resource.data.reportedUserId == resource.data.reportedUserId)
@@ -2175,23 +1392,23 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // Moderation Audit Logs Collection (/moderationLogs/{logId})
-    // Append-only audit trail: readable and creatable only by authorized admins.
-    // Immutable once written: update and delete are strictly forbidden.
+    // -------------------------------------------------------------------------
+    // Immutable Moderation Audit Logs (/moderationLogs/{logId})
+    // -------------------------------------------------------------------------
     match /moderationLogs/{logId} {
       allow read: if isAdmin();
       allow create: if isAdmin()
+        && isValidId(logId)
         && request.resource.data.moderatorId == request.auth.uid
         && request.resource.data.action in [
-          'review_report', 'resolve_report', 'dismiss_report', 'cancel_game', 'disable_game', 'delete_game',
+          'review_report', 'resolve_report', 'dismiss_report', 'cancel_game', 'disable_game',
           'ban_user', 'unban_user', 'delete_user', 'delete_player', 'edit_game', 'moderate_profile',
-          'restrict_organizer', 'restore_organizer', 'grant_admin', 'revoke_admin',
-          'support_reply', 'resolve_support_ticket', 'update_support_ticket', 'update_payment'
+          'restrict_organizer', 'restore_organizer', 'grant_admin', 'revoke_admin', 'update_payment'
         ]
-        && request.resource.data.targetType in ['user', 'game', 'report', 'support', 'admin', 'payment']
+        && request.resource.data.targetType in ['user', 'game', 'report', 'admin', 'payment']
         && isValidId(request.resource.data.targetId)
         && request.resource.data.createdAt is string
-        && (!('outcome' in request.resource.data) || request.resource.data.outcome in ['success', 'partial', 'failed'])
+        && (!('outcome' in request.resource.data) || request.resource.data.outcome in ['success', 'failed', 'denied'])
         && (!('previousState' in request.resource.data) || (request.resource.data.previousState is string && request.resource.data.previousState.size() <= 500))
         && (!('updatedState' in request.resource.data) || (request.resource.data.updatedState is string && request.resource.data.updatedState.size() <= 500))
         && (!('details' in request.resource.data) || (request.resource.data.details is string && request.resource.data.details.size() <= 2000))
@@ -2199,24 +1416,17 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // Player Ratings Collection (/ratings/{ratingId}) — SEC-03
-    // ratingId must be formatted as: {gameId}_{raterId}_{targetUserId}
-    // Strictly requires: completed/expired non-cancelled non-moderated game, BOTH rater and target participated,
-    // no self-rating, integer 1..5, unique doc per (game, rater, target).
+    // -------------------------------------------------------------------------
+    // Player Ratings (/ratings/{ratingId}) — SEC-01, SEC-02, SEC-03
+    // -------------------------------------------------------------------------
     match /ratings/{ratingId} {
-      function isValidRatingGameContext(gameId, targetUid) {
-        let g = get(/databases/$(database)/documents/games/$(gameId)).data;
-        return isGameCompletedForRating(g)
-          && isUserInGameRoster(gameId, g, request.auth.uid)
-          && isUserInGameRoster(gameId, g, targetUid);
+      function getRatedGame() {
+        return get(/databases/$(database)/documents/games/$(request.resource.data.gameId)).data;
       }
 
       allow read: if isSignedIn() && (isAdmin() || !isAuthAccountDeleted());
       allow create: if isActiveUser()
         && isValidId(ratingId)
-        && request.resource.data.keys().hasAll(['gameId', 'raterId', 'targetUserId', 'rating', 'createdAt'])
-        && request.resource.data.keys().hasOnly(['id', 'gameId', 'raterId', 'targetUserId', 'rating', 'sport', 'createdAt'])
-        && (!('id' in request.resource.data) || request.resource.data.id == ratingId)
         && request.auth.uid == request.resource.data.raterId
         && request.resource.data.raterId != request.resource.data.targetUserId
         && request.resource.data.rating is int
@@ -2224,167 +1434,121 @@ service cloud.firestore {
         && request.resource.data.rating <= 5
         && isValidId(request.resource.data.gameId)
         && isValidId(request.resource.data.targetUserId)
-        && (!('sport' in request.resource.data) || request.resource.data.sport is string)
         && request.resource.data.createdAt is string
         && ratingId == request.resource.data.gameId + '_' + request.resource.data.raterId + '_' + request.resource.data.targetUserId
         && exists(/databases/$(database)/documents/games/$(request.resource.data.gameId))
-        && isValidRatingGameContext(request.resource.data.gameId, request.resource.data.targetUserId);
+        && getRatedGame().status == 'Completed'
+        && (!('moderated' in getRatedGame()) || getRatedGame().moderated != true)
+        && ('participantIds' in getRatedGame())
+        && request.resource.data.raterId in getRatedGame().participantIds
+        && request.resource.data.targetUserId in getRatedGame().participantIds;
       allow update, delete: if isAdmin();
     }
 
-    // Payments Collection (Legacy — SEC-08 & SEC-12 Locked Down)
-    // Superseded by /games/{gameId}/payments/{userId}. Non-admin writes are completely blocked.
-    match /payments/{paymentId} {
-      allow read: if isSignedIn() && (
-        isAdmin() ||
-        (!isAuthAccountDeleted() && resource.data.userId == request.auth.uid)
-      );
-      allow create, update, delete: if isAdmin();
-    }
-
-    // Support Tickets Collection (/supportTickets/{ticketId}) — SEC-15
-    // Banned/suspended (non-deleted) users RETAIN ability to contact support and submit appeals.
-    // Staff-only fields, attachment safety/ownership, and status transitions are strictly enforced.
+    // -------------------------------------------------------------------------
+    // Support Tickets & Messages (/supportTickets/{ticketId}) — SEC-15
+    // (Allows active or banned non-deleted users to submit suspension appeals)
+    // -------------------------------------------------------------------------
     match /supportTickets/{ticketId} {
-      // Read: Staff/Admin can read all tickets; ticket creators (including banned/suspended, excluding deleted) can read only their own
-      allow read: if isSignedIn() && !isAuthAccountDeleted() && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow read: if isSignedIn() && (isAdmin() || (!isAuthAccountDeleted() && resource.data.userId == request.auth.uid));
 
-      // Create: Authenticated non-deleted users can create open tickets for themselves with validated attachments & no staff-only fields
       allow create: if isSignedIn()
         && !isAuthAccountDeleted()
         && isValidId(ticketId)
-        && request.resource.data.keys().hasAll(['ticketNumber', 'userId', 'category', 'status', 'subject', 'description', 'origin', 'createdAt'])
-        && request.resource.data.keys().hasOnly([
-          'id', 'ticketNumber', 'userId', 'userName', 'userEmail', 'category', 'priority',
-          'status', 'subject', 'description', 'origin',
-          'relatedPlayerId', 'relatedPlayerName', 'relatedGameId', 'relatedGameTitle',
-          'attachments', 'language', 'createdAt', 'updatedAt',
-          'lastReplyAt', 'lastReplyBy', 'unreadByUser', 'unreadBySupport'
-        ])
-        && (!('id' in request.resource.data) || request.resource.data.id == ticketId)
         && request.resource.data.userId == request.auth.uid
-        && request.resource.data.ticketNumber is string && request.resource.data.ticketNumber.size() > 0 && request.resource.data.ticketNumber.size() <= 50
-        && (!('userName' in request.resource.data) || (request.resource.data.userName is string && request.resource.data.userName.size() <= 100))
-        && (!('userEmail' in request.resource.data) || (request.resource.data.userEmail is string && request.resource.data.userEmail.size() <= 160))
+        && request.resource.data.ticketNumber is string
         && request.resource.data.subject is string && request.resource.data.subject.size() > 0 && request.resource.data.subject.size() <= 250
         && request.resource.data.description is string && request.resource.data.description.size() > 0 && request.resource.data.description.size() <= 4000
         && request.resource.data.category in ['general_question', 'technical_issue', 'account_profile', 'games_players', 'bookings_payments', 'community_guidelines', 'other']
         && (!('priority' in request.resource.data) || request.resource.data.priority in ['low', 'normal', 'high', 'urgent'])
         && request.resource.data.status == 'open'
         && request.resource.data.origin in ['help_and_support', 'community_guidelines']
-        && (!('language' in request.resource.data) || request.resource.data.language in ['en', 'ar'])
-        && (!('lastReplyBy' in request.resource.data) || request.resource.data.lastReplyBy == 'user')
-        && (!('unreadBySupport' in request.resource.data) || request.resource.data.unreadBySupport == true)
-        && (!('unreadByUser' in request.resource.data) || request.resource.data.unreadByUser == false)
+        && (!('assignedTo' in request.resource.data) || request.resource.data.assignedTo == null)
         && (!('attachments' in request.resource.data) || isValidSupportAttachmentsList(request.resource.data.attachments, request.auth.uid))
         && request.resource.data.createdAt is string;
 
-      function isValidOwnerSupportTicketUpdate() {
-        let affected = request.resource.data.diff(resource.data).affectedKeys();
-        return !isAccountDeleted(request.auth.uid)
+      allow update: if isSignedIn() && (
+        isAdmin() || (
+          !isAuthAccountDeleted()
           && resource.data.userId == request.auth.uid
           && request.resource.data.userId == resource.data.userId
           && request.resource.data.ticketNumber == resource.data.ticketNumber
           && request.resource.data.createdAt == resource.data.createdAt
-          && affected.hasOnly(['status', 'updatedAt', 'lastReplyAt', 'lastReplyBy', 'unreadBySupport', 'unreadByUser'])
-          && (!('status' in affected) || request.resource.data.status in ['open', 'resolved'])
-          && (!('lastReplyBy' in affected) || request.resource.data.lastReplyBy == 'user')
-          && (!('unreadBySupport' in affected) || request.resource.data.unreadBySupport == true)
-          && (!('unreadByUser' in affected) || request.resource.data.unreadByUser == false);
-      }
-
-      // Update: Admin can manage all fields; Owner can only update reply metadata, mark read, reopen ('open'), or resolve ('resolved')
-      // Owner CANNOT spoof lastReplyBy='support', status='waiting_for_user', unreadBySupport=false, priority, or staff assignment.
-      allow update: if isSignedIn() && (
-        (
-          isAdmin()
-          && request.resource.data.userId == resource.data.userId
-          && request.resource.data.ticketNumber == resource.data.ticketNumber
-          && request.resource.data.createdAt == resource.data.createdAt
-          && request.resource.data.status in ['open', 'waiting_for_user', 'resolved', 'in_progress', 'closed']
-          && (!('priority' in request.resource.data) || request.resource.data.priority in ['low', 'normal', 'high', 'urgent'])
-        ) || isValidOwnerSupportTicketUpdate()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt', 'lastReplyAt', 'lastReplyBy', 'unreadBySupport', 'unreadByUser'])
+          && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['unreadBySupport']) || request.resource.data.unreadBySupport == true)
+          && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastReplyBy']) || request.resource.data.lastReplyBy == 'user')
+          && request.resource.data.status in ['open', 'resolved', 'closed']
+        )
       );
 
-      // Delete: Only administrators
       allow delete: if isAdmin();
 
-      // Conversation Messages Subcollection (/supportTickets/{ticketId}/messages/{messageId}) — SEC-15
       match /messages/{messageId} {
         function getParentTicket() {
           return get(/databases/$(database)/documents/supportTickets/$(ticketId)).data;
         }
 
-        // Read: Admin can read all messages (including internal notes).
-        // Ticket creator (non-deleted, including banned/suspended) can ONLY read messages where isInternalNote != true.
-        allow read: if isSignedIn() && !isAuthAccountDeleted() && (
-          isAdmin() ||
-          (
-            getParentTicket().userId == request.auth.uid &&
-            (!('isInternalNote' in resource.data) || resource.data.isInternalNote != true)
+        allow read: if isSignedIn() && (
+          isAdmin() || (
+            !isAuthAccountDeleted()
+            && getParentTicket().userId == request.auth.uid
+            && (!('isInternalNote' in resource.data) || resource.data.isInternalNote != true)
           )
         );
 
-        // Create:
-        // Admin: can post support reply or internal staff note with validated attachments
-        // User: can post user reply ONLY on own ticket (cannot set isInternalNote = true or senderRole = 'support')
-        allow create: if isSignedIn()
-          && !isAuthAccountDeleted()
-          && isValidId(messageId)
-          && request.resource.data.keys().hasAll(['senderId', 'senderRole', 'content', 'createdAt'])
-          && request.resource.data.keys().hasOnly([
-            'id', 'ticketId', 'senderId', 'senderRole', 'senderName', 'content', 'attachments', 'isInternalNote', 'createdAt'
-          ])
-          && (!('id' in request.resource.data) || request.resource.data.id == messageId)
-          && (!('ticketId' in request.resource.data) || request.resource.data.ticketId == ticketId)
-          && request.resource.data.senderId == request.auth.uid
-          && (!('senderName' in request.resource.data) || (request.resource.data.senderName is string && request.resource.data.senderName.size() <= 100))
-          && request.resource.data.content is string && request.resource.data.content.size() > 0 && request.resource.data.content.size() <= 4000
-          && request.resource.data.createdAt is string
-          && (!('attachments' in request.resource.data) || isValidSupportAttachmentsList(request.resource.data.attachments, request.auth.uid))
-          && (
-            (
-              isAdmin() &&
-              request.resource.data.senderRole == 'support' &&
-              (!('isInternalNote' in request.resource.data) || request.resource.data.isInternalNote is bool)
-            ) || (
-              getParentTicket().userId == request.auth.uid &&
-              request.resource.data.senderRole == 'user' &&
-              (!('isInternalNote' in request.resource.data) || request.resource.data.isInternalNote == false)
-            )
-          );
+        allow create: if isSignedIn() && (
+          (
+            isAdmin()
+            && request.resource.data.senderRole == 'support'
+            && request.resource.data.content is string
+            && request.resource.data.content.size() > 0
+            && request.resource.data.content.size() <= 4000
+            && (!('attachments' in request.resource.data) || isValidSupportAttachmentsList(request.resource.data.attachments, request.auth.uid))
+          ) || (
+            !isAuthAccountDeleted()
+            && getParentTicket().userId == request.auth.uid
+            && request.resource.data.senderId == request.auth.uid
+            && request.resource.data.senderRole == 'user'
+            && (!('isInternalNote' in request.resource.data) || request.resource.data.isInternalNote == false)
+            && request.resource.data.content is string
+            && request.resource.data.content.size() > 0
+            && request.resource.data.content.size() <= 4000
+            && (!('attachments' in request.resource.data) || isValidSupportAttachmentsList(request.resource.data.attachments, request.auth.uid))
+          )
+        );
 
         allow update, delete: if isAdmin();
       }
     }
 
-    // Support Notifications Deduplication Collection (/supportNotifications/{dedupId}) — SEC-15
-    // Allows banned/suspended (non-deleted) users to trigger support notification dedup records for appeals.
+    // -------------------------------------------------------------------------
+    // Support Notifications Deduplication (/supportNotifications/{dedupId})
+    // -------------------------------------------------------------------------
     match /supportNotifications/{dedupId} {
-      allow get: if isSignedIn() && !isAuthAccountDeleted() && (isAdmin() || resource == null || resource.data.userId == request.auth.uid);
-      allow list: if isAdmin();
+      allow read: if isAdmin() || (isSignedIn() && !isAuthAccountDeleted() && resource != null && resource.data.userId == request.auth.uid);
       allow create: if isSignedIn()
         && !isAuthAccountDeleted()
         && isValidId(dedupId)
-        && request.resource.data.keys().hasAll(['userId', 'ticketId', 'event', 'createdAt'])
         && request.resource.data.keys().hasOnly(['id', 'userId', 'ticketId', 'event', 'createdAt'])
-        && (!('id' in request.resource.data) || request.resource.data.id == dedupId)
         && request.resource.data.userId == request.auth.uid
+        && request.resource.data.ticketId is string
         && isValidId(request.resource.data.ticketId)
-        && request.resource.data.createdAt is string
-        && request.resource.data.createdAt.size() <= 64
+        && request.resource.data.event in ['ticket_created', 'user_reply', 'ticket_resolved']
+        && exists(/databases/$(database)/documents/supportTickets/$(request.resource.data.ticketId))
         && (
-          (isAdmin() && request.resource.data.event in ['ticket_created', 'user_reply', 'support_reply', 'ticket_resolved']) ||
-          (
-            request.resource.data.event in ['ticket_created', 'user_reply', 'ticket_resolved']
-            && exists(/databases/$(database)/documents/supportTickets/$(request.resource.data.ticketId))
+          isAdmin()
+          || (
+            request.resource.data.event in ['ticket_created', 'user_reply']
             && get(/databases/$(database)/documents/supportTickets/$(request.resource.data.ticketId)).data.userId == request.auth.uid
           )
-        );
+        )
+        && request.resource.data.createdAt is string;
       allow update, delete: if isAdmin();
     }
 
-    // Collection Group Queries for Outgoing Friend Requests
+    // -------------------------------------------------------------------------
+    // Collection Group Queries
+    // -------------------------------------------------------------------------
     match /{path=**}/friendRequests/{requesterUserId} {
       allow read: if isSignedIn() && (
         isAdmin() || (
@@ -2396,7 +1560,6 @@ service cloud.firestore {
       );
     }
 
-    // Collection Group Queries for Incoming Game Invites
     match /{path=**}/invites/{inviteeUserId} {
       allow read: if isSignedIn() && (
         isAdmin() || (

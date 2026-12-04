@@ -794,13 +794,24 @@ export async function handleStorageUpload(input: StorageUploadRequestInput): Pro
         isPrivate: true
       }
     };
-  } catch {
+  } catch (err: any) {
+    const rawMsg = typeof err?.message === 'string' ? err.message : 'Unknown storage adapter error';
+    const isMissingSchema = /no such table:\s*storage_(objects|chunks)/i.test(rawMsg);
+    console.error('[Storage Broker] Storage upload write failed:', {
+      category: rawCategory,
+      targetId: resolvedTargetId,
+      adapterKind: storageAdapter.kind,
+      code: isMissingSchema ? 'STORAGE_SCHEMA_MISSING' : 'STORAGE_UPLOAD_FAILED',
+      error: rawMsg
+    });
     return {
       status: 502,
       body: {
         success: false,
-        code: 'STORAGE_UPLOAD_FAILED',
-        error: 'Could not save file to storage right now. Please try again.'
+        code: isMissingSchema ? 'STORAGE_SCHEMA_MISSING' : 'STORAGE_UPLOAD_FAILED',
+        error: isMissingSchema
+          ? 'Storage database schema is not initialized. Run d1-storage-schema.sql on STORAGE_D1 and try again.'
+          : 'Could not save file to storage right now. Please try again.'
       }
     };
   }
@@ -906,7 +917,12 @@ export async function handleStoragePublicRead(
         'Cache-Control': 'public, max-age=31536000, immutable'
       }
     };
-  } catch {
+  } catch (err: any) {
+    console.error('[Storage Broker] Public storage read failed:', {
+      path: parsed.normalizedPath,
+      adapterKind: input.storageAdapter.kind,
+      error: typeof err?.message === 'string' ? err.message : 'Unknown storage read error'
+    });
     return {
       ok: false,
       status: 502,
@@ -1066,7 +1082,12 @@ export async function handleStorageDownload(input: StorageDownloadRequestInput):
         Pragma: 'no-cache'
       }
     };
-  } catch {
+  } catch (err: any) {
+    console.error('[Storage Broker] Private storage download failed:', {
+      path: parsed.normalizedPath,
+      adapterKind: input.storageAdapter.kind,
+      error: typeof err?.message === 'string' ? err.message : 'Unknown storage download error'
+    });
     return {
       ok: false,
       status: 502,
@@ -1213,7 +1234,12 @@ export async function handleStorageDelete(input: StorageDeleteRequestInput): Pro
       status: 200,
       body: { success: true, deleted: true, storagePath: parsed.normalizedPath }
     };
-  } catch {
+  } catch (err: any) {
+    console.error('[Storage Broker] Storage delete failed:', {
+      path: parsed.normalizedPath,
+      adapterKind: input.storageAdapter.kind,
+      error: typeof err?.message === 'string' ? err.message : 'Unknown storage delete error'
+    });
     return {
       status: 502,
       body: {

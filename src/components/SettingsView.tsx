@@ -31,7 +31,7 @@ import {
   Sliders,
   ShieldAlert
 } from 'lucide-react';
-import { resolvePlayerAvatar, ThemePreference } from '../types';
+import { resolvePlayerAvatar, handleAvatarImageError, ThemePreference } from '../types';
 import { mapFirebaseAuthError } from '../lib/firebase';
 import { La3ibLogo } from './La3ibLogo';
 import { HelpSupportSection } from './support/HelpSupportSection';
@@ -301,6 +301,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <img 
                 src={resolvePlayerAvatar(currentUser)} 
                 alt={currentUser.name} 
+                onError={handleAvatarImageError}
                 className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl object-cover border border-slate-200 dark:border-[#223577] shrink-0"
               />
               <div className="min-w-0 flex-1">

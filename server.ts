@@ -459,27 +459,17 @@ app.post('/api/extract-booking', async (req, res) => {
 });
 
 // Content Moderation API
-app.post('/api/moderate-content', async (req, res) => {
-  const requestId = res.locals.requestId as string;
+app.post('/api/moderate-content', (req, res) => {
   try {
     const { text } = req.body || {};
     if (typeof text !== 'string') {
-      return res.status(400).json({ success: false, error: 'Text field must be a string', requestId });
-    }
-    if (text.length > 5000) {
-      return res.status(400).json({ success: false, error: 'Text exceeds maximum length (5000 characters).', requestId });
+      return res.status(400).json({ success: false, error: 'Text field must be a string' });
     }
     const result = moderateText(text);
     return res.json({ success: true, ...result });
   } catch (err) {
-    serverLogger.error('moderate_content_error', { error: err }, requestId);
-    return res.status(500).json(
-      createSafeHttpErrorPayload({
-        code: 'MODERATION_ERROR',
-        message: 'Moderation check failed.',
-        requestId
-      })
-    );
+    serverLogger.error('moderate_content_error', { error: err }, res.locals?.requestId as string | undefined);
+    return res.status(500).json({ success: false, error: 'Moderation check failed.' });
   }
 });
 

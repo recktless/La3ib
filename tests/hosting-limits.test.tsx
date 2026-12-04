@@ -319,17 +319,19 @@ describe('Daily Hosting Limit & Posting Cooldown', () => {
     });
 
     it('disables publish button and shows live cooldown countdown discreetly in English & Arabic', () => {
-      const nowMs = Date.now();
+      const fixedNowMs = Date.parse('2026-06-15T12:00:00Z');
+      const offsetMs = fixedNowMs - Date.now();
       const record: HostingLimitRecord = {
         userId: 'user-kuwait-1',
         dailyCount: 1,
-        lastPublishedAtMs: nowMs - (5 * 60 - 222) * 1000, // 3:42 remaining
+        lastPublishedAtMs: fixedNowMs - (5 * 60 - 222) * 1000, // 3:42 remaining
         lastGameId: 'game-1'
       };
 
       mockAppContextValue.current = buildBaseContext({
         language: 'en',
-        hostingLimitRecord: record
+        hostingLimitRecord: record,
+        serverTimeOffsetMs: offsetMs
       });
       const htmlEn = renderToStaticMarkup(<CreateGameModal />);
       expect(htmlEn).toContain('data-hosting-state="cooldown-active"');
@@ -339,7 +341,8 @@ describe('Daily Hosting Limit & Posting Cooldown', () => {
 
       mockAppContextValue.current = buildBaseContext({
         language: 'ar',
-        hostingLimitRecord: record
+        hostingLimitRecord: record,
+        serverTimeOffsetMs: offsetMs
       });
       const htmlAr = renderToStaticMarkup(<CreateGameModal />);
       expect(htmlAr).toContain('تقدر تنشر مرة ثانية بعد ٣:٤٢');
@@ -347,17 +350,19 @@ describe('Daily Hosting Limit & Posting Cooldown', () => {
     });
 
     it('disables publish button with neutral muted text when daily limit (3/3) is reached', () => {
-      const nowMs = Date.now();
+      const fixedNowMs = Date.parse('2026-06-15T12:00:00Z');
+      const offsetMs = fixedNowMs - Date.now();
       const record: HostingLimitRecord = {
         userId: 'user-kuwait-1',
         dailyCount: 3,
-        lastPublishedAtMs: nowMs - 30 * 60 * 1000,
+        lastPublishedAtMs: fixedNowMs - 30 * 60 * 1000,
         lastGameId: 'game-3'
       };
 
       mockAppContextValue.current = buildBaseContext({
         language: 'en',
-        hostingLimitRecord: record
+        hostingLimitRecord: record,
+        serverTimeOffsetMs: offsetMs
       });
       const htmlEn = renderToStaticMarkup(<CreateGameModal />);
       expect(htmlEn).toContain('data-hosting-state="daily-limit-reached"');
@@ -369,7 +374,8 @@ describe('Daily Hosting Limit & Posting Cooldown', () => {
 
       mockAppContextValue.current = buildBaseContext({
         language: 'ar',
-        hostingLimitRecord: record
+        hostingLimitRecord: record,
+        serverTimeOffsetMs: offsetMs
       });
       const htmlAr = renderToStaticMarkup(<CreateGameModal />);
       expect(htmlAr).toContain('وصلت للحد اليومي للنشر. يتجدد الساعة ١٢ بالليل.');
@@ -451,10 +457,9 @@ describe('Daily Hosting Limit & Posting Cooldown', () => {
     it('atomically couples /games/{gameId} creation with /hostingLimits/{uid} to block direct Firestore bypasses', () => {
       expect(rulesContent).toContain("request.resource.data.createdAt == request.time");
       expect(rulesContent).toContain("existsAfter(/databases/$(database)/documents/hostingLimits/$(request.auth.uid))");
-      expect(rulesContent).toContain("getAfter(/databases/$(database)/documents/hostingLimits/$(request.auth.uid)).data");
-      expect(rulesContent).toContain("hl.lastGameId == gameId");
-      expect(rulesContent).toContain("hl.lastPublishedAt == request.time");
-      expect(rulesContent).toContain("hasValidAtomicHostingLimit()");
+      expect(rulesContent).toContain("getAfter(/databases/$(database)/documents/hostingLimits/$(request.auth.uid)).data.userId == request.auth.uid");
+      expect(rulesContent).toContain("getAfter(/databases/$(database)/documents/hostingLimits/$(request.auth.uid)).data.lastGameId == gameId");
+      expect(rulesContent).toContain("getAfter(/databases/$(database)/documents/hostingLimits/$(request.auth.uid)).data.lastPublishedAt == request.time");
       expect(rulesContent).toContain("canUserOrganize()");
     });
   });

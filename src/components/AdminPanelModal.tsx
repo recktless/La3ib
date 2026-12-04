@@ -12,8 +12,18 @@ import {
   AdminProfileModerationInput,
   Game,
   UserProfile,
-  DEFAULT_GUEST_AVATAR
+  DEFAULT_GUEST_AVATAR,
+  resolvePlayerAvatar,
+  handleAvatarImageError,
+  getSportLabel,
+  getSkillLabel,
+  getKuwaitAreaLabel
 } from '../types';
+import {
+  SUPPORTED_SPORTS,
+  SUPPORTED_SKILL_LEVELS,
+  KUWAIT_AREAS
+} from '../lib/gameValidation';
 import { 
   ShieldCheck, 
   Shield,
@@ -745,7 +755,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
     const payload: AdminProfileModerationInput = {
       ...formData,
       ...(formData.username ? { username: formData.username.trim() } : {}),
-      avatar: removeAvatar ? DEFAULT_GUEST_AVATAR : (formData.avatar || user.avatar)
+      avatar: removeAvatar ? '' : (formData.avatar || user.avatar || '')
     };
 
     setActionLoadingMap(prev => ({ ...prev, [targetUserId]: true }));
@@ -1609,10 +1619,10 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
                                 <div key={p.userId} className="py-2 flex items-center justify-between">
                                   <div className="flex items-center gap-2.5">
                                     <img 
-                                      src={p.avatar} 
+                                      src={resolvePlayerAvatar(p)} 
                                       alt={p.name} 
                                       className="w-7 h-7 rounded-full object-cover ring-1 ring-slate-200 dark:ring-slate-700" 
-                                      onError={(e) => { (e.target as HTMLElement).style.display = 'none'; }}
+                                      onError={handleAvatarImageError}
                                     />
                                     <div>
                                       <span className="font-bold text-slate-900 dark:text-white block">{p.name}</span>
@@ -1716,10 +1726,10 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
                       <div key={u.id} className="p-3.5 sm:p-4 bg-slate-50 dark:bg-[#1B253D] rounded-xl border border-slate-200 dark:border-[#22304E] flex flex-col md:flex-row md:items-center justify-between text-xs gap-3.5 min-w-0">
                         <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1 w-full md:w-auto">
                           <img 
-                            src={u.avatar} 
+                            src={resolvePlayerAvatar(u)} 
                             alt={u.name} 
                             className="w-10 h-10 rounded-full object-cover ring-1 ring-slate-200 dark:ring-slate-700 shrink-0" 
-                            onError={(e) => { (e.target as HTMLElement).style.display = 'none'; }}
+                            onError={handleAvatarImageError}
                           />
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
@@ -2872,12 +2882,9 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
                   } : null)}
                   className="w-full bg-slate-50 dark:bg-[#1B253D] border border-slate-200 dark:border-[#22304E] rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-blue-500"
                 >
-                  <option value="Football">Football / كرة قدم</option>
-                  <option value="Padel">Padel / بادل</option>
-                  <option value="Basketball">Basketball / كرة سلة</option>
-                  <option value="Volleyball">Volleyball / كرة طائرة</option>
-                  <option value="Tennis">Tennis / تنس</option>
-                  <option value="Cricket">Cricket / كريكت</option>
+                  {SUPPORTED_SPORTS.map((s) => (
+                    <option key={s} value={s}>{getSportLabel(s, 'en')} / {getSportLabel(s, 'ar')}</option>
+                  ))}
                 </select>
               </div>
 
@@ -2887,17 +2894,16 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
                   {t('Skill Level', 'المستوى')}
                 </label>
                 <select
-                  value={adminGameEditDialog.formData.skillLevel ?? 'All Levels'}
+                  value={adminGameEditDialog.formData.skillLevel ?? 'Any level'}
                   onChange={(e) => setAdminGameEditDialog(prev => prev ? {
                     ...prev,
                     formData: { ...prev.formData, skillLevel: e.target.value as any }
                   } : null)}
                   className="w-full bg-slate-50 dark:bg-[#1B253D] border border-slate-200 dark:border-[#22304E] rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-blue-500"
                 >
-                  <option value="Casual">Casual / ترفيهي</option>
-                  <option value="Intermediate">Intermediate / متوسط</option>
-                  <option value="Advanced">Advanced / متقدم</option>
-                  <option value="All Levels">All Levels / جميع المستويات</option>
+                  {SUPPORTED_SKILL_LEVELS.map((lvl) => (
+                    <option key={lvl} value={lvl}>{getSkillLabel(lvl, 'en')} / {getSkillLabel(lvl, 'ar')}</option>
+                  ))}
                 </select>
               </div>
 
@@ -2973,16 +2979,11 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
                   } : null)}
                   className="w-full bg-slate-50 dark:bg-[#1B253D] border border-slate-200 dark:border-[#22304E] rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-blue-500"
                 >
-                  <option value="Mishref">Mishref / مشرف</option>
-                  <option value="Salmiya">Salmiya / السالمية</option>
-                  <option value="Hawally">Hawally / حولي</option>
-                  <option value="Jabriya">Jabriya / الجابرية</option>
-                  <option value="Kuwait City">Kuwait City / مدينة الكويت</option>
-                  <option value="Shuwaikh">Shuwaikh / الشويخ</option>
-                  <option value="Sabah Al-Salem">Sabah Al-Salem / صباح السالم</option>
-                  <option value="Bayan">Bayan / بيان</option>
-                  <option value="Rumaithiya">Rumaithiya / الرميثية</option>
-                  <option value="Fintas">Fintas / الفنطاس</option>
+                  {KUWAIT_AREAS.map((areaItem) => (
+                    <option key={areaItem} value={areaItem}>
+                      {getKuwaitAreaLabel(areaItem, 'en')} / {getKuwaitAreaLabel(areaItem, 'ar')}
+                    </option>
+                  ))}
                 </select>
               </div>
 

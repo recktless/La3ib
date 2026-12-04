@@ -35,7 +35,9 @@ import {
   ChatMessage, 
   GameInvite, 
   ReportReason, 
-  resolvePlayerAvatar, 
+  resolvePlayerAvatar,
+  resolveLivePlayerAvatar,
+  handleAvatarImageError, 
   PaymentLinkRequest, 
   getCostSharingMethods, 
   isCostSharingMethodSelected,
@@ -1072,8 +1074,9 @@ export const GameDetailModal: React.FC<{ initialTab?: 'details' | 'chat' | 'orga
               >
                 <div className="flex items-center gap-3">
                   <img 
-                    src={resolvePlayerAvatar(game.organizer)} 
+                    src={resolveLivePlayerAvatar(game.organizer, players, currentUser)} 
                     alt={game.organizer.name}
+                    onError={handleAvatarImageError}
                     className="w-10 h-10 rounded-full object-cover ring-2 ring-slate-200 dark:ring-slate-700 group-hover:ring-[#1246DF] dark:group-hover:ring-[#05BCD1] transition-all"
                   />
                   <div>
@@ -1156,8 +1159,9 @@ export const GameDetailModal: React.FC<{ initialTab?: 'details' | 'chat' | 'orga
                       >
                         <div className="flex items-center gap-2.5">
                           <img 
-                            src={resolvePlayerAvatar(player as any)} 
+                            src={resolveLivePlayerAvatar(player as any, players, currentUser)} 
                             alt={player.name}
+                            onError={handleAvatarImageError}
                             className="w-8 h-8 rounded-full object-cover ring-1 ring-slate-200 dark:ring-slate-700 group-hover:ring-[#1246DF] dark:group-hover:ring-[#05BCD1] transition-all"
                           />
                           <div>

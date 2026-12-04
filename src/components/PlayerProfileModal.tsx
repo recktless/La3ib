@@ -27,7 +27,8 @@ import {
   SportType, 
   PlayerActivityStats, 
   ReportReason, 
-  resolvePlayerAvatar, 
+  resolvePlayerAvatar,
+  handleAvatarImageError, 
   getSportLabel, 
   getSkillLabel, 
   getKuwaitAreaLabel,
@@ -370,6 +371,7 @@ export const PlayerProfileModal: React.FC = () => {
                 <img 
                   src={resolvePlayerAvatar(player)} 
                   alt={player.name} 
+                  onError={handleAvatarImageError}
                   className="w-18 h-18 sm:w-20 sm:h-20 rounded-2xl object-cover ring-2 ring-slate-200 dark:ring-[#2A3B5C] shrink-0"
                 />
                 <span className="absolute -bottom-1 -right-1 w-4 h-4 rounded-full bg-[#05BCD1] ring-2 ring-white dark:ring-[#131C31]" title="Active Player" />

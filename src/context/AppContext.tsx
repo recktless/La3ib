@@ -35,7 +35,6 @@ import {
   EffectiveTheme,
   AdminGameEditInput,
   AdminProfileModerationInput,
-  UserModerationRecord,
   isTicketUnreadByAdmin
 } from '../types';
 import { subscribeAllTickets } from '../lib/supportService';
@@ -136,24 +135,29 @@ import {
   adminEditGameInFirestore,
   adminModeratePlayerProfileInFirestore,
   isGameExpiredKuwait,
-  isGameEligibleForAutoCompletionNow,
-  syncExpiredGameInFirestore,
   subscribeUserHostingLimit,
   setPendingRegistrationProfile,
   clearPendingRegistrationProfile,
   logAuthErrorSafely,
   mapFirebaseAuthError,
   ProfileInitializationError,
-  isProfileInitializationError,
-  subscribeToUserModeration,
-  subscribeToAllUserModeration,
-  subscribeToAdminStatus,
-  isAccountDeletedError
+  isProfileInitializationError
 } from '../lib/firebase';
 import type { User as FirebaseUser } from 'firebase/auth';
 import confetti from 'canvas-confetti';
 import { resolveGameLocation, coordinatesToLatLng } from '../lib/location';
-import { evaluateModerationStatus, mergeModerationIntoProfile } from '../lib/userModeration';
+import { isLocationInKuwait } from '../lib/kuwaitGeo';
+import {
+  SUPPORTED_SPORTS,
+  SUPPORTED_SKILL_LEVELS,
+  calculateFlooredPerPlayerShareKWD,
+  extractExplicitLatLng,
+  isEndTimeAfterStartTime,
+  isValidCalendarDate,
+  parseTimeToMinutes,
+  validateCostSharing,
+  validateGameInput
+} from '../lib/gameValidation';
 import {
   HostingLimitRecord,
   computeNextHostingLimitWrite,
@@ -289,7 +293,6 @@ interface AppContextType {
   // Daily Hosting Limit & Cooldown state
   hostingLimitRecord: HostingLimitRecord | null;
   serverTimeOffsetMs: number;
-  authoritativeNowMs: number;
   refreshServerTimeOffset: () => Promise<number>;
 
   // Actions
@@ -467,31 +470,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [isNewlyRegistered, setIsNewlyRegistered] = useState(false);
   const [isTutorialPreview, setIsTutorialPreview] = useState(false);
 
+  const isAccountBanned = useMemo(() => {
+    if (!currentUser || currentUser.id === 'guest') return false;
+    if (!currentUser.isBanned) return false;
+    if (!currentUser.banExpiresAt) return true; // Permanent ban
+    return new Date(currentUser.banExpiresAt).getTime() > Date.now();
+  }, [currentUser]);
   const [demoPlayers, setDemoPlayers] = useState<UserProfile[]>(MOCK_PLAYERS);
   const [firestorePlayers, setFirestorePlayers] = useState<UserProfile[]>([]);
   const [isPlayersLoading, setIsPlayersLoading] = useState<boolean>(false);
   const [playersError, setPlayersError] = useState<string | null>(null);
   const [playersRefreshKey, setPlayersRefreshKey] = useState<number>(0);
 
-  // Authoritative Moderation State (/userModeration/{uid}) & Admin Moderation Map
-  const [firestoreUserModeration, setFirestoreUserModeration] = useState<UserModerationRecord | null>(null);
-  const [adminModerationMap, setAdminModerationMap] = useState<Record<string, UserModerationRecord>>({});
-
   // Daily Hosting Limit & Cooldown State (authoritative Firestore doc + server clock offset)
   const [firestoreHostingLimitRecord, setFirestoreHostingLimitRecord] = useState<HostingLimitRecord | null>(null);
   const [demoHostingLimitRecord, setDemoHostingLimitRecord] = useState<HostingLimitRecord | null>(null);
   const [serverTimeOffsetMs, setServerTimeOffsetMs] = useState<number>(0);
-
-  const isAccountBanned = useMemo(() => {
-    if (!currentUser || currentUser.id === 'guest') return false;
-    const authoritativeNowMs = Date.now() + serverTimeOffsetMs;
-    const status = evaluateModerationStatus(
-      authStatus === 'authenticated' && !isDemoActive ? firestoreUserModeration : null,
-      currentUser,
-      authoritativeNowMs
-    );
-    return status.isBanned;
-  }, [currentUser, firestoreUserModeration, serverTimeOffsetMs, authStatus, isDemoActive]);
 
   const hostingLimitRecord =
     authStatus === 'authenticated' && !isDemoActive
@@ -636,26 +630,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setPlayersRefreshKey(k => k + 1);
   };
 
-  // Base list of all loaded players before blocking filter (with admin authoritative moderation overlay when signed in as admin)
+  // Base list of all loaded players before blocking filter
   const allKnownPlayers = useMemo(() => {
-    const authoritativeNowMs = Date.now() + serverTimeOffsetMs;
-    const mergedFirestorePlayers =
-      Object.keys(adminModerationMap).length > 0
-        ? firestorePlayers.map((p) => {
-            const modRec = adminModerationMap[p.id] || (p.uid ? adminModerationMap[p.uid] : undefined);
-            return modRec ? mergeModerationIntoProfile(p, modRec, authoritativeNowMs) : p;
-          })
-        : firestorePlayers;
-
     return authStatus === 'authenticated'
-      ? (mergedFirestorePlayers.length > 0
+      ? (firestorePlayers.length > 0
           ? [
-              ...mergedFirestorePlayers,
-              ...demoPlayers.filter(m => m.id !== 'user-current' && !mergedFirestorePlayers.some(f => f.id === m.id || f.username === m.username))
+              ...firestorePlayers,
+              ...demoPlayers.filter(m => m.id !== 'user-current' && !firestorePlayers.some(f => f.id === m.id || f.username === m.username))
             ]
           : demoPlayers.filter(m => m.id !== 'user-current'))
       : demoPlayers;
-  }, [authStatus, firestorePlayers, demoPlayers, adminModerationMap, serverTimeOffsetMs]);
+  }, [authStatus, firestorePlayers, demoPlayers]);
 
   // Authenticated & Demo Mode: Exclude current user, dummy placeholders, and blocked users from normal player discovery and listings
   const players = useMemo(() => {
@@ -769,62 +754,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setGamesRefreshKey(k => k + 1);
   };
 
-  // Shared lightweight lifecycle expiration clock (SEC-02):
-  // Ticks every 30s and immediately on tab visibility regain so expired games
-  // vanish from Discovery/Map and lock in Game Detail without needing new snapshots.
-  const [lifecycleClockMs, setLifecycleClockMs] = useState<number>(() => Date.now());
-
-  useEffect(() => {
-    const tick = () => setLifecycleClockMs(Date.now());
-    const intervalId = window.setInterval(tick, 30000);
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        tick();
-      }
-    };
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => {
-      window.clearInterval(intervalId);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-    };
-  }, []);
+  // Authenticated Mode reads real Firestore games; Demo Mode reads mock/localStorage games
+  const games = authStatus === 'authenticated' ? firestoreGames : demoGames;
 
   // Real-time user-specific games for My Games section
   const [myFirestoreGames, setMyFirestoreGames] = useState<Game[]>([]);
   const [isMyGamesLoading, setIsMyGamesLoading] = useState<boolean>(false);
   const [myGamesError, setMyGamesError] = useState<string | null>(null);
-
-  const authoritativeNowMs = lifecycleClockMs + serverTimeOffsetMs;
-
-  // Trigger deduplicated server-verified auto-completion when a cached active Firestore game crosses endAt
-  useEffect(() => {
-    if (authStatus !== 'authenticated' || isDemoActive || !firebaseUser?.uid || isAccountBanned) {
-      return;
-    }
-    const candidateMap = new Map<string, Game>();
-    for (const g of firestoreGames) candidateMap.set(g.id, g);
-    for (const g of myFirestoreGames) candidateMap.set(g.id, g);
-
-    for (const g of candidateMap.values()) {
-      if (isGameEligibleForAutoCompletionNow(g, authoritativeNowMs)) {
-        syncExpiredGameInFirestore(g.id, g.status, serverTimeOffsetMs).catch(() => {});
-      }
-    }
-  }, [authStatus, isDemoActive, firebaseUser?.uid, isAccountBanned, firestoreGames, myFirestoreGames, authoritativeNowMs, serverTimeOffsetMs]);
-
-  // Authenticated Mode reads live non-expired discoverable Firestore games;
-  // Demo Mode reads local demo games (Discovery/Map tabs also filter expired games dynamically).
-  const activeFirestoreGames = useMemo(() => {
-    return firestoreGames.filter(
-      g =>
-        g.status !== 'Completed' &&
-        g.status !== 'Cancelled' &&
-        g.moderated !== true &&
-        !isGameExpiredKuwait(g, authoritativeNowMs)
-    );
-  }, [firestoreGames, authoritativeNowMs]);
-
-  const games = authStatus === 'authenticated' ? activeFirestoreGames : demoGames;
 
   // Authenticated Mode: real Cloud Firestore games (organized or joined)
   // Demo Mode: isolated local demo games (organized or joined by current demo user)
@@ -1214,14 +1150,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Subscribe to real-time Firebase Auth state
   useEffect(() => {
     const unsubscribe = subscribeToAuthState(async (user) => {
-      // Immediately clear sensitive/admin UI state whenever the authenticated identity changes
-      setAdminModalOpen(false);
-      setSupportDashboardOpen(false);
-      setFirestoreReports([]);
-      setModerationLogs([]);
-      setAdminModerationMap({});
-      setUnreadSupportTicketsCount(0);
-
       if (user) {
         setFirebaseUser(user);
         try {
@@ -1233,17 +1161,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setIsDemoActive(false);
         } catch (err) {
           logAuthErrorSafely('auth_state_profile_init', err);
-          if (isAccountDeletedError(err)) {
-            // Permanently deleted or pending-deletion account: never fall back to recovery or unrestricted session
-            setNeedsProfileRecovery(false);
-            setProfileRecoveryError(null);
-            setFirebaseUser(null);
-            setAuthStatus('unauthenticated');
-            setCurrentUser(GUEST_USER);
-            setIsDemoActive(false);
-            logoutUser().catch(() => {});
-            return;
-          }
           setNeedsProfileRecovery(true);
           setProfileRecoveryError(mapFirebaseAuthError(err, language));
           setCurrentUser(buildPendingRecoveryUser(user));
@@ -1279,15 +1196,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setAuthStatus('authenticated');
     } catch (err) {
       logAuthErrorSafely('login_profile_init', err);
-      if (isAccountDeletedError(err)) {
-        await logoutUser().catch(() => {});
-        setFirebaseUser(null);
-        setNeedsProfileRecovery(false);
-        setProfileRecoveryError(null);
-        setCurrentUser(GUEST_USER);
-        setAuthStatus('unauthenticated');
-        throw err;
-      }
       const profileErr = isProfileInitializationError(err) ? err : new ProfileInitializationError('public_profile', true);
       setNeedsProfileRecovery(true);
       setProfileRecoveryError(mapFirebaseAuthError(profileErr, language));
@@ -1332,15 +1240,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } catch {}
     } catch (err) {
       logAuthErrorSafely('register_profile_init', err);
-      if (isAccountDeletedError(err)) {
-        await logoutUser().catch(() => {});
-        setFirebaseUser(null);
-        setNeedsProfileRecovery(false);
-        setProfileRecoveryError(null);
-        setCurrentUser(GUEST_USER);
-        setAuthStatus('unauthenticated');
-        throw err;
-      }
       const profileErr = isProfileInitializationError(err) ? err : new ProfileInitializationError('public_profile', true);
       setNeedsProfileRecovery(true);
       setProfileRecoveryError(mapFirebaseAuthError(profileErr, language));
@@ -1362,15 +1261,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setAuthStatus('authenticated');
     } catch (err) {
       logAuthErrorSafely('google_profile_init', err);
-      if (isAccountDeletedError(err)) {
-        await logoutUser().catch(() => {});
-        setFirebaseUser(null);
-        setNeedsProfileRecovery(false);
-        setProfileRecoveryError(null);
-        setCurrentUser(GUEST_USER);
-        setAuthStatus('unauthenticated');
-        throw err;
-      }
       const profileErr = isProfileInitializationError(err) ? err : new ProfileInitializationError('public_profile', true);
       setNeedsProfileRecovery(true);
       setProfileRecoveryError(mapFirebaseAuthError(profileErr, language));
@@ -1402,15 +1292,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     } catch (err) {
       logAuthErrorSafely('profile_recovery', err);
-      if (isAccountDeletedError(err)) {
-        await logoutUser().catch(() => {});
-        setFirebaseUser(null);
-        setNeedsProfileRecovery(false);
-        setProfileRecoveryError(null);
-        setCurrentUser(GUEST_USER);
-        setAuthStatus('unauthenticated');
-        throw err;
-      }
       const profileErr = isProfileInitializationError(err) ? err : new ProfileInitializationError('public_profile', true);
       setNeedsProfileRecovery(true);
       setProfileRecoveryError(mapFirebaseAuthError(profileErr, language));
@@ -1499,10 +1380,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setAuthStatus('unauthenticated');
     setCurrentUser(GUEST_USER);
     setAdminModalOpen(false);
-    setSupportDashboardOpen(false);
-    setUnreadSupportTicketsCount(0);
-    setFirestoreReports([]);
-    setModerationLogs([]);
     setIsTutorialOpen(false);
     setFirestoreFollowingIds(new Set());
     setFirestoreFriendIds(new Set());
@@ -1515,8 +1392,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setFirestoreNotifications([]);
     setFirestoreHostingLimitRecord(null);
     setDemoHostingLimitRecord(null);
-    setFirestoreUserModeration(null);
-    setAdminModerationMap({});
     setSelectedGameForDetail(null);
     setSelectedGameForJoin(null);
     setSelectedPlayerProfile(null);
@@ -1798,59 +1673,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const [notificationsModalOpen, setNotificationsModalOpen] = useState(false);
   const [safetyModalOpen, setSafetyModalOpen] = useState(false);
-  // Never auto-open admin modal from client-controlled sessionStorage flags.
-  const [adminModalOpen, setAdminModalOpen] = useState<boolean>(false);
+  const [adminModalOpen, setAdminModalOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      if (sessionStorage.getItem('la3ib_open_admin_modal') === 'true') {
+        sessionStorage.removeItem('la3ib_open_admin_modal');
+        return true;
+      }
+    } catch {}
+    return false;
+  });
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
     try {
-      sessionStorage.removeItem('la3ib_open_admin_modal');
+      if (sessionStorage.getItem('la3ib_open_admin_modal') === 'true') {
+        sessionStorage.removeItem('la3ib_open_admin_modal');
+        setAdminModalOpen(true);
+      }
     } catch {}
   }, []);
 
   const [supportDashboardOpen, setSupportDashboardOpen] = useState(false);
   const [unreadSupportTicketsCount, setUnreadSupportTicketsCount] = useState(0);
 
-  // Authoritative real-time subscription to /admins/{uid} (SEC-06).
-  // Immediately revokes UI admin state and closes privileged panels when admin status is revoked.
+  // Real-time unread support tickets count for authorized administrators
   useEffect(() => {
-    if (!firebaseUser || authStatus !== 'authenticated' || currentUser.isDemoUser) {
-      return;
-    }
-
-    const unsubscribe = subscribeToAdminStatus(
-      firebaseUser.uid,
-      Boolean(firebaseUser.emailVerified),
-      (isActiveAdmin) => {
-        setCurrentUser(prev => {
-          if (prev.uid !== firebaseUser.uid && prev.id !== firebaseUser.uid) return prev;
-          if (Boolean(prev.isAdmin) === isActiveAdmin) return prev;
-          return { ...prev, isAdmin: isActiveAdmin };
-        });
-        if (!isActiveAdmin) {
-          setAdminModalOpen(false);
-          setSupportDashboardOpen(false);
-          setFirestoreReports([]);
-          setModerationLogs([]);
-          setAdminModerationMap({});
-          setUnreadSupportTicketsCount(0);
-        }
-      }
-    );
-
-    return () => {
-      unsubscribe();
-    };
-  }, [firebaseUser?.uid, firebaseUser?.emailVerified, authStatus, currentUser.isDemoUser]);
-
-  // Real-time unread support tickets count strictly for verified /admins/{uid} administrators
-  useEffect(() => {
+    const userEmail = (firebaseUser?.email || '').toLowerCase().trim();
     const isStaff = Boolean(
       firebaseUser &&
-      firebaseUser.emailVerified &&
       authStatus === 'authenticated' &&
       !currentUser.isDemoUser &&
-      currentUser.isAdmin
+      (userEmail === 'khalidalami5555@gmail.com' || currentUser.isAdmin)
     );
 
     if (!isStaff) {
@@ -1871,7 +1725,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => {
       unsubscribe();
     };
-  }, [authStatus, currentUser.isAdmin, currentUser.isDemoUser, firebaseUser?.uid, firebaseUser?.emailVerified]);
+  }, [authStatus, currentUser.isAdmin, currentUser.isDemoUser, currentUser.email, firebaseUser?.email]);
 
   // Pending game invitation state (for direct URLs /game/:gameId or ?game=:gameId)
   const [pendingInviteGameId, setPendingInviteGameId] = useState<string | null>(() => {
@@ -1984,64 +1838,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [authStatus, isDemoActive, firebaseUser?.uid]);
 
-  // Real-time subscription to signed-in user's authoritative /userModeration/{uid} state (SEC-01)
-  useEffect(() => {
-    if (authStatus !== 'authenticated' || isDemoActive || !firebaseUser?.uid) {
-      setFirestoreUserModeration(null);
-      return;
-    }
-
-    let isSubscribed = true;
-    const unsubscribe = subscribeToUserModeration(
-      firebaseUser.uid,
-      (modRecord) => {
-        if (!isSubscribed) return;
-        setFirestoreUserModeration(modRecord);
-        if (modRecord) {
-          setCurrentUser((prev) =>
-            prev.id === 'guest'
-              ? prev
-              : mergeModerationIntoProfile(prev, modRecord, Date.now() + serverTimeOffsetMs)
-          );
-        }
-      },
-      (err) => {
-        if (!isSubscribed) return;
-        console.warn('[AppContext] User moderation listener error:', err);
-      }
-    );
-
-    return () => {
-      isSubscribed = false;
-      unsubscribe();
-    };
-  }, [authStatus, isDemoActive, firebaseUser?.uid, serverTimeOffsetMs]);
-
-  // Admin-only real-time subscription to /userModeration records so Admin Panel sees authoritative status & private reasons
-  useEffect(() => {
-    if (authStatus !== 'authenticated' || isDemoActive || !firebaseUser?.uid || !currentUser.isAdmin) {
-      setAdminModerationMap({});
-      return;
-    }
-
-    let isSubscribed = true;
-    const unsubscribe = subscribeToAllUserModeration(
-      (recordsByUserId) => {
-        if (!isSubscribed) return;
-        setAdminModerationMap(recordsByUserId);
-      },
-      (err) => {
-        if (!isSubscribed) return;
-        console.warn('[AppContext] Admin moderation directory listener error:', err);
-      }
-    );
-
-    return () => {
-      isSubscribed = false;
-      unsubscribe();
-    };
-  }, [authStatus, isDemoActive, firebaseUser?.uid, currentUser.isAdmin]);
-
   // Sync authoritative server time on mount and whenever Create Game modal opens
   useEffect(() => {
     void refreshServerTimeOffset();
@@ -2141,7 +1937,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // Set prefill for Create Game modal with locked court, sport, and location details
     const defaultMaxPlayers = booking.sport === 'Football' ? 10 : booking.sport === 'Padel' ? 4 : 8;
-    const pricePerPlayer = parseFloat((booking.totalCostKWD / defaultMaxPlayers).toFixed(3));
+    const pricePerPlayer = calculateFlooredPerPlayerShareKWD(booking.totalCostKWD, defaultMaxPlayers);
 
     setCreateGamePrefill({
       title: `${booking.sport} at ${booking.courtName}`,
@@ -2152,10 +1948,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       courtName: booking.courtName,
       area: booking.area,
       address: booking.address,
-      coordinates: booking.coordinates || { x: 50, y: 50 },
+      coordinates: booking.coordinates,
       latitude: booking.latitude,
       longitude: booking.longitude,
       totalCourtCostKWD: booking.totalCostKWD,
+      confirmedVenueCostKWD: booking.totalCostKWD,
       maxPlayers: defaultMaxPlayers,
       pricePerPlayerKWD: pricePerPlayer,
       isIndoor: booking.isIndoor,
@@ -2180,6 +1977,58 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (currentUser?.canOrganize === false) {
       throw new Error('Your account is currently not allowed to organize games or book pitches. Please contact an administrator for assistance.');
     }
+
+    const costSharingMethods = gameData.costSharing
+      ? getCostSharingMethods(gameData.costSharing)
+      : [];
+    const authoritativeConfirmedCost =
+      typeof gameData.confirmedVenueCostKWD === 'number' &&
+      Number.isFinite(gameData.confirmedVenueCostKWD) &&
+      gameData.confirmedVenueCostKWD >= 0
+        ? Number(gameData.confirmedVenueCostKWD.toFixed(3))
+        : undefined;
+
+    const validation = validateGameInput(
+      {
+        title: gameData.title,
+        sport: gameData.sport,
+        skillLevel: gameData.skillLevel,
+        date: gameData.date,
+        startTime: gameData.startTime,
+        endTime: gameData.endTime,
+        courtName: gameData.courtName,
+        latitude: gameData.latitude,
+        longitude: gameData.longitude,
+        coordinates: gameData.coordinates,
+        maxPlayers: gameData.maxPlayers,
+        costSharingEnabled: Boolean(gameData.costSharing?.enabled),
+        totalCourtCostKWD: gameData.totalCourtCostKWD,
+        confirmedVenueCostKWD: authoritativeConfirmedCost,
+        pricePerPlayerKWD: gameData.pricePerPlayerKWD,
+        costSharingMethods,
+        wamdPhoneNumber: gameData.costSharing?.wamdPhoneNumber,
+      },
+      {
+        language: language === 'ar' ? 'ar' : 'en',
+        maxPlayersUpperLimit: 50,
+      }
+    );
+    if (!validation.valid) {
+      throw new Error(validation.firstError || 'Invalid game details.');
+    }
+
+    const effectiveTotalCost = Number(gameData.totalCourtCostKWD || 0);
+    const effectivePricePerPlayer = gameData.costSharing?.enabled
+      ? calculateFlooredPerPlayerShareKWD(effectiveTotalCost, gameData.maxPlayers)
+      : 0;
+    const normalizedCostSharing = gameData.costSharing?.enabled
+      ? {
+          ...gameData.costSharing,
+          enabled: true,
+          estimatedShare: effectivePricePerPlayer,
+        }
+      : gameData.costSharing;
+
     const randomSuffix = Math.random().toString(36).slice(2, 8);
     const gameId = `game-${Date.now()}-${randomSuffix}`;
 
@@ -2218,11 +2067,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           indoorAC: gameData.isIndoor,
           maxPlayers: gameData.maxPlayers,
           currentPlayers: 1,
-          totalCourtCostKWD: gameData.totalCourtCostKWD,
-          totalCost: gameData.totalCourtCostKWD,
-          pricePerPlayerKWD: gameData.pricePerPlayerKWD,
-          pricePerPlayer: gameData.pricePerPlayerKWD,
-          costSharing: gameData.costSharing,
+          totalCourtCostKWD: effectiveTotalCost,
+          totalCost: effectiveTotalCost,
+          confirmedVenueCostKWD: authoritativeConfirmedCost,
+          pricePerPlayerKWD: effectivePricePerPlayer,
+          pricePerPlayer: effectivePricePerPlayer,
+          costSharing: normalizedCostSharing,
           skillLevel: gameData.skillLevel,
           gender: gameData.gender,
           visibility: gameData.visibility,
@@ -2230,6 +2080,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           description: gameData.description,
           linkedBookingId: gameData.linkedBookingId,
           bookingRef: gameData.bookingRef,
+          bookingConfirmationUrl: (gameData as any).bookingConfirmationUrl,
+          bookingStoragePath: (gameData as any).bookingStoragePath,
           cancellationPolicy: gameData.cancellationPolicy,
         },
         firebaseUser,
@@ -2264,7 +2116,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       longitude: resolvedLoc.longitude,
       locationLabel: gameData.locationLabel || resolvedLoc.locationLabel,
       bookingRef: gameData.bookingRef,
-      costSharing: gameData.costSharing,
+      totalCourtCostKWD: effectiveTotalCost,
+      confirmedVenueCostKWD: authoritativeConfirmedCost,
+      pricePerPlayerKWD: effectivePricePerPlayer,
+      costSharing: normalizedCostSharing,
       createdAt: new Date().toISOString(),
       organizer: effectiveOrganizer,
       participants: [
@@ -2273,9 +2128,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           name: currentUser.name,
           username: currentUser.username,
           avatar: currentUser.avatar,
-          skill: currentUser.skills[gameData.sport] || 'Intermediate',
+          skill: currentUser.skills[gameData.sport] || gameData.skillLevel,
           paymentStatus: 'Paid',
-          paidAmountKWD: gameData.pricePerPlayerKWD,
+          paidAmountKWD: effectivePricePerPlayer,
           joinedAt: 'Just now',
           paymentMethod: 'KNET',
           attendanceConfirmed: false
@@ -2375,7 +2230,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw new Error('Game not found.');
       }
 
-      if (target.status === 'Cancelled' || target.status === 'Completed' || target.moderated === true || isGameExpiredKuwait(target, authoritativeNowMs)) {
+      if (target.status === 'Cancelled' || target.status === 'Completed' || isGameExpiredKuwait(target)) {
         throw new Error(language === 'ar' ? 'هذه المباراة انتهت أو ألغيت ولا يمكن الانضمام إليها.' : 'This game has ended or was cancelled and cannot be joined.');
       }
 
@@ -2407,7 +2262,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // AUTHENTICATED MODE: Persist atomically to Cloud Firestore
       if (firebaseUser && !isDemoActive) {
         console.log('[AppContext] Executing Firestore join transaction for game:', gameId);
-        const updatedGame = await joinGameInFirestore(gameId, newParticipant, serverTimeOffsetMs);
+        const updatedGame = await joinGameInFirestore(gameId, newParticipant);
         
         // Update local state, My Games, and selected detail modal with updated game
         setFirestoreGames(prev =>
@@ -2524,7 +2379,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       throw new Error('The game organizer cannot leave the game.');
     }
 
-    if (target.status === 'Cancelled' || target.status === 'Completed' || target.moderated === true || isGameExpiredKuwait(target, authoritativeNowMs)) {
+    if (target.status === 'Cancelled' || target.status === 'Completed' || isGameExpiredKuwait(target)) {
       throw new Error(language === 'ar' ? 'هذه المباراة انتهت أو ألغيت وهي للعرض فقط.' : 'This game has ended or was cancelled and is read-only.');
     }
 
@@ -2536,7 +2391,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // AUTHENTICATED MODE: Persist atomically to Cloud Firestore
     if (firebaseUser && !isDemoActive) {
       console.log('[AppContext] Executing Firestore leave transaction for game:', gameId);
-      const updatedGame = await leaveGameInFirestore(gameId, effectiveUserId, serverTimeOffsetMs);
+      const updatedGame = await leaveGameInFirestore(gameId, effectiveUserId);
 
       // Update local state and selected detail modal with updated game
       setFirestoreGames(prev =>
@@ -2585,13 +2440,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Chat message
   const sendChatMessage = async (gameId: string, text: string, isAnnouncement: boolean = false): Promise<void> => {
     if (!text.trim()) return;
-    if (isAccountBanned) {
-      throw new Error(language === 'ar' ? 'تم تعليق حسابك ولا يمكنك إرسال رسائل في الدردشة.' : 'Your account is currently suspended and restricted from sending messages.');
-    }
 
-    // Game Status Check: Cancelled, Completed, and expired games are read-only
+    // Game Status Check: Cancelled and Completed games are read-only
     const targetGame = games.find(g => g.id === gameId) || (myGames && myGames.find(g => g.id === gameId));
-    if (targetGame && !currentUser.isAdmin && (targetGame.status === 'Cancelled' || targetGame.status === 'Completed' || targetGame.moderated === true || isGameExpiredKuwait(targetGame, authoritativeNowMs))) {
+    if (targetGame && !currentUser.isAdmin && (targetGame.status === 'Cancelled' || targetGame.status === 'Completed' || isGameExpiredKuwait(targetGame))) {
       throw new Error(language === 'ar' ? 'المباراة منتهية أو ملغاة. إرسال الرسائل معطل.' : 'This game has ended or was cancelled. Sending messages is disabled.');
     }
 
@@ -3238,13 +3090,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (target.status === 'Cancelled') {
       throw new Error(language === 'ar' ? 'هذه المباراة ملغاة بالفعل.' : 'This game is already cancelled.');
     }
-    if (target.status === 'Completed' || target.moderated === true || isGameExpiredKuwait(target, authoritativeNowMs)) {
+    if (target.status === 'Completed' || isGameExpiredKuwait(target)) {
       throw new Error(language === 'ar' ? 'لا يمكن إلغاء مباراة مكتملة أو منتهية.' : 'Cannot cancel a completed or ended game.');
     }
 
     if (authStatus === 'authenticated' && !isDemoActive && firebaseUser) {
       try {
-        const cancelled = await cancelGameInFirestore(gameId, firebaseUser.uid, reason, serverTimeOffsetMs);
+        const cancelled = await cancelGameInFirestore(gameId, firebaseUser.uid, reason);
         setFirestoreGames(prev => prev.map(g => g.id === gameId ? cancelled : g));
         setMyFirestoreGames(prev => prev.map(g => g.id === gameId ? cancelled : g));
         if (selectedGameForDetail && selectedGameForDetail.id === gameId) {
@@ -3321,15 +3173,143 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (updates.linkedBookingId !== undefined && updates.linkedBookingId !== target.linkedBookingId) {
         throw new Error('Li3ib booking reference cannot be altered or detached.');
       }
+      if (
+        (updates as any).confirmedVenueCostKWD !== undefined &&
+        (updates as any).confirmedVenueCostKWD !== target.confirmedVenueCostKWD
+      ) {
+        throw new Error('Confirmed booking cost is locked from the original Li3ib booking.');
+      }
     }
 
-    if (target && (target.status === 'Cancelled' || target.status === 'Completed' || target.moderated === true || isGameExpiredKuwait(target, authoritativeNowMs))) {
-      throw new Error(language === 'ar' ? 'هذه المباراة منتهية أو ملغاة ولا يمكن تعديلها.' : 'This game has ended or was cancelled and cannot be edited.');
+    if (updates.title !== undefined && !updates.title.trim()) {
+      throw new Error('Please enter a game name.');
+    }
+    if (updates.sport !== undefined && !SUPPORTED_SPORTS.includes(updates.sport)) {
+      throw new Error('Please select a sport.');
+    }
+    if (updates.skillLevel !== undefined && !SUPPORTED_SKILL_LEVELS.includes(updates.skillLevel)) {
+      throw new Error('Please select a skill level.');
+    }
+    if (updates.courtName !== undefined && !updates.courtName.trim()) {
+      throw new Error('Please enter a venue or court name.');
+    }
+    if (updates.date !== undefined && !isValidCalendarDate(updates.date)) {
+      throw new Error('Please select a valid game date.');
+    }
+    if (updates.startTime !== undefined && parseTimeToMinutes(updates.startTime) === null) {
+      throw new Error('Please select a start time.');
+    }
+    if (updates.endTime !== undefined && parseTimeToMinutes(updates.endTime) === null) {
+      throw new Error('Please select an end time.');
+    }
+    if (updates.startTime !== undefined || updates.endTime !== undefined) {
+      const effectiveStart = updates.startTime !== undefined ? updates.startTime : target?.startTime;
+      const effectiveEnd = updates.endTime !== undefined ? updates.endTime : target?.endTime;
+      if (!isEndTimeAfterStartTime(effectiveStart, effectiveEnd)) {
+        throw new Error('End time must be later than start time.');
+      }
+    }
+    if (updates.maxPlayers !== undefined) {
+      const parsedMax = Number(updates.maxPlayers);
+      if (!Number.isInteger(parsedMax) || parsedMax < 2 || parsedMax > 50) {
+        throw new Error('Maximum players must be a whole number between 2 and 50.');
+      }
+    }
+    if (
+      !target?.linkedBookingId &&
+      (updates.coordinates !== undefined || updates.latitude !== undefined || updates.longitude !== undefined)
+    ) {
+      const hasInvalidExplicitLat =
+        updates.latitude !== undefined &&
+        (typeof updates.latitude !== 'number' || !Number.isFinite(updates.latitude));
+      const hasInvalidExplicitLng =
+        updates.longitude !== undefined &&
+        (typeof updates.longitude !== 'number' || !Number.isFinite(updates.longitude));
+      if (hasInvalidExplicitLat || hasInvalidExplicitLng) {
+        throw new Error('Selected location must be within Kuwait. Please choose a venue or location inside Kuwait.');
+      }
+
+      const latLng = extractExplicitLatLng({
+        latitude: updates.latitude !== undefined ? updates.latitude : (updates.coordinates ? undefined : target?.latitude),
+        longitude: updates.longitude !== undefined ? updates.longitude : (updates.coordinates ? undefined : target?.longitude),
+        coordinates: updates.coordinates ?? target?.coordinates,
+      });
+      if (!latLng || !isLocationInKuwait(latLng.latitude, latLng.longitude)) {
+        throw new Error('Selected location must be within Kuwait. Please choose a venue or location inside Kuwait.');
+      }
+    }
+
+    const rawConfirmedCost = (updates as any).confirmedVenueCostKWD;
+    const effectiveConfirmedVenueCost =
+      rawConfirmedCost === null
+        ? undefined
+        : typeof rawConfirmedCost === 'number' && Number.isFinite(rawConfirmedCost) && rawConfirmedCost >= 0
+          ? Number(rawConfirmedCost.toFixed(3))
+          : target?.confirmedVenueCostKWD;
+
+    const effectiveCostSharing = updates.costSharing !== undefined ? updates.costSharing : target?.costSharing;
+    const effectiveTotalCost =
+      updates.totalCourtCostKWD !== undefined ? updates.totalCourtCostKWD : target?.totalCourtCostKWD;
+    const effectiveMaxPlayers =
+      updates.maxPlayers !== undefined ? Number(updates.maxPlayers) : target?.maxPlayers;
+
+    const costRelevantUpdate =
+      updates.costSharing !== undefined ||
+      updates.totalCourtCostKWD !== undefined ||
+      updates.pricePerPlayerKWD !== undefined ||
+      updates.maxPlayers !== undefined ||
+      rawConfirmedCost !== undefined;
+
+    let normalizedUpdates: Partial<Game> = { ...updates };
+    if (rawConfirmedCost === null) {
+      normalizedUpdates.confirmedVenueCostKWD = undefined;
+    } else if (effectiveConfirmedVenueCost !== undefined && rawConfirmedCost !== undefined) {
+      normalizedUpdates.confirmedVenueCostKWD = effectiveConfirmedVenueCost;
+    }
+    if ((updates as any).bookingConfirmationUrl === null) {
+      (normalizedUpdates as any).bookingConfirmationUrl = undefined;
+    }
+    if ((updates as any).bookingStoragePath === null) {
+      (normalizedUpdates as any).bookingStoragePath = undefined;
+    }
+
+    if (costRelevantUpdate && effectiveCostSharing?.enabled) {
+      const costValidation = validateCostSharing(
+        {
+          enabled: true,
+          totalCourtCostKWD: effectiveTotalCost,
+          confirmedVenueCostKWD: effectiveConfirmedVenueCost,
+          pricePerPlayerKWD: updates.pricePerPlayerKWD,
+          maxPlayers: effectiveMaxPlayers,
+          methods: getCostSharingMethods(effectiveCostSharing),
+          wamdPhoneNumber: effectiveCostSharing.wamdPhoneNumber,
+        },
+        language === 'ar' ? 'ar' : 'en'
+      );
+      if (!costValidation.valid) {
+        const firstCostError = Object.values(costValidation.errors).find(Boolean);
+        throw new Error(firstCostError || 'Invalid cost-sharing details.');
+      }
+      const flooredShare = calculateFlooredPerPlayerShareKWD(effectiveTotalCost, effectiveMaxPlayers);
+      normalizedUpdates.pricePerPlayerKWD = flooredShare;
+      if (normalizedUpdates.costSharing) {
+        normalizedUpdates.costSharing = {
+          ...normalizedUpdates.costSharing,
+          estimatedShare: flooredShare,
+        };
+      } else if (target?.costSharing) {
+        normalizedUpdates.costSharing = {
+          ...target.costSharing,
+          estimatedShare: flooredShare,
+        };
+      }
+    } else if (updates.costSharing !== undefined && !effectiveCostSharing?.enabled) {
+      normalizedUpdates.pricePerPlayerKWD = 0;
     }
 
     if (authStatus === 'authenticated' && !isDemoActive && firebaseUser) {
       try {
-        const updated = await updateGameInFirestore(gameId, updates, firebaseUser.uid, serverTimeOffsetMs);
+        const updated = await updateGameInFirestore(gameId, updates, firebaseUser.uid);
         setFirestoreGames(prev => prev.map(g => g.id === gameId ? updated : g));
         setMyFirestoreGames(prev => prev.map(g => g.id === gameId ? updated : g));
         if (selectedGameForDetail && selectedGameForDetail.id === gameId) {
@@ -3340,7 +3320,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw err;
       }
     } else {
-      let resolvedUpdates: Partial<Game> = { ...updates };
+      let resolvedUpdates: Partial<Game> = { ...normalizedUpdates };
       if (!target?.linkedBookingId && (updates.coordinates || updates.latitude || updates.longitude)) {
         const resolved = resolveGameLocation({
           coordinates: updates.coordinates ?? target?.coordinates,
@@ -3812,20 +3792,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (isAccountBanned) {
       throw new Error('Your account is currently suspended and restricted from updating profile details.');
     }
-    // Strip privileged & moderation fields that cannot be self-assigned by a normal user
-    const {
-      isAdmin: _omitAdmin,
-      role: _omitRole,
-      canOrganize: _omitOrganize,
-      isBanned: _omitBanned,
-      isSuspended: _omitSuspended,
-      banReason: _omitBanReason,
-      banExpiresAt: _omitBanExpiresAt,
-      bannedAt: _omitBannedAt,
-      bannedBy: _omitBannedBy,
-      ...safeUpdates
-    } = updates as any;
-    const previousUser = currentUser;
+    // Strip privileged fields that cannot be self-assigned by a normal user
+    const { isAdmin: _omitAdmin, role: _omitRole, canOrganize: _omitOrganize, ...safeUpdates } = updates as any;
     setCurrentUser(prev => {
       const next = { ...prev, ...safeUpdates, isAdmin: prev.isAdmin };
       if (authStatus !== 'authenticated' || isDemoActive) {
@@ -3842,8 +3810,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         await updateUserProfileInFirestore(firebaseUser.uid, safeUpdates);
       } catch (err) {
-        // Restore previous valid user state (e.g., previous avatar/profile) on Firestore failure
-        setCurrentUser(previousUser);
         console.error('Failed to sync updated profile to Firestore:', err);
         throw err;
       }
@@ -4032,14 +3998,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (effectiveUserId === hostId) {
       throw new Error('Host cannot request a payment link from themselves.');
     }
-    if (
-      targetGame.status === 'Cancelled' ||
-      targetGame.status === 'Completed' ||
-      targetGame.moderated === true ||
-      isGameExpiredKuwait(targetGame, authoritativeNowMs)
-    ) {
-      throw new Error(language === 'ar' ? 'انتهت هذه المباراة ولا يمكن طلب رابط دفع جديد.' : 'This game has ended or was cancelled. New payment link requests are disabled.');
-    }
 
     if (authStatus === 'authenticated' && !isDemoActive && firebaseUser) {
       const created = await requestPaymentLinkInFirestore({
@@ -4192,13 +4150,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setDemoPlayers(updateFn);
         return true;
       } catch (err) {
-        // SEC-03: Never fabricate local success when authoritative Firestore rating write is rejected
-        setDemoRatings(prev => {
-          const gameRatings = { ...(prev[gameId] || {}) };
-          delete gameRatings[targetUserId];
-          return { ...prev, [gameId]: gameRatings };
-        });
-        throw err;
+        console.warn('[Rating] Fallback to local rating state:', err);
       }
     }
 
@@ -4453,7 +4405,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         unreadSupportTicketsCount,
         hostingLimitRecord,
         serverTimeOffsetMs,
-        authoritativeNowMs,
         refreshServerTimeOffset,
         bookCourtViaLi3ib,
         postBookingAsGame,

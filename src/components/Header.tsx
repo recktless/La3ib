@@ -24,7 +24,7 @@ import {
   Users,
   Trophy
 } from 'lucide-react';
-import { resolvePlayerAvatar } from '../types';
+import { resolvePlayerAvatar, handleAvatarImageError } from '../types';
 import { La3ibLogo } from './La3ibLogo';
 
 export const Header: React.FC = () => {
@@ -514,6 +514,7 @@ export const Header: React.FC = () => {
                 <img
                   src={resolvePlayerAvatar(currentUser)}
                   alt={currentUser.name}
+                  onError={handleAvatarImageError}
                   className="w-8.5 h-8.5 rounded-full object-cover ring-1 ring-[#B9C9E0]/80 dark:ring-[#1F3590]"
                 />
               </button>
@@ -529,6 +530,7 @@ export const Header: React.FC = () => {
                       <img
                         src={resolvePlayerAvatar(currentUser)}
                         alt={currentUser.name}
+                        onError={handleAvatarImageError}
                         className="w-9 h-9 rounded-full object-cover ring-1 ring-[#3A60AA]"
                       />
                       <div className="min-w-0 flex-1">

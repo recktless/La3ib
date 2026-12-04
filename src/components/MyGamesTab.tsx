@@ -20,7 +20,7 @@ import {
   Star,
   Check
 } from 'lucide-react';
-import { Game, SportType, getSportLabel, getKuwaitAreaLabel, formatPlayerRating, resolvePlayerAvatar, formatTimeRange12Hour } from '../types';
+import { Game, SportType, getSportLabel, getKuwaitAreaLabel, formatPlayerRating, resolveLivePlayerAvatar, handleAvatarImageError, formatTimeRange12Hour } from '../types';
 import { isGameExpiredKuwait } from '../lib/gameLifecycle';
 import { shareGame } from '../lib/sharing';
 
@@ -29,6 +29,7 @@ export const MyGamesTab: React.FC<{ defaultSubTab?: 'upcoming' | 'past' | 'booki
 }) => {
   const { 
     currentUser, 
+    players,
     myGames,
     isMyGamesLoading,
     myGamesError,
@@ -464,7 +465,7 @@ export const MyGamesTab: React.FC<{ defaultSubTab?: 'upcoming' | 'past' | 'booki
                           userId: orgId,
                           name: game.organizer.name,
                           username: game.organizer.username,
-                          avatar: resolvePlayerAvatar(game.organizer)
+                          avatar: resolveLivePlayerAvatar(game.organizer, players, currentUser)
                         });
                       }
                       if (Array.isArray(game.participants)) {
@@ -474,7 +475,7 @@ export const MyGamesTab: React.FC<{ defaultSubTab?: 'upcoming' | 'past' | 'booki
                               userId: p.userId,
                               name: p.name,
                               username: p.username,
-                              avatar: resolvePlayerAvatar(p as any)
+                              avatar: resolveLivePlayerAvatar(p as any, players, currentUser)
                             });
                           }
                         });
@@ -512,6 +513,7 @@ export const MyGamesTab: React.FC<{ defaultSubTab?: 'upcoming' | 'past' | 'booki
                                     <img 
                                       src={target.avatar} 
                                       alt={target.name}
+                                      onError={handleAvatarImageError}
                                       className="w-6 h-6 rounded-full object-cover shrink-0 ring-1 ring-[#B9C9E0] dark:ring-[#1F3590]" 
                                     />
                                     <div className="min-w-0 truncate">

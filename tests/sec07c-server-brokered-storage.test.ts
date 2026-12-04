@@ -466,7 +466,7 @@ describe('Option A — Server-Brokered Cloudflare D1 Storage & Full Deny-All Sto
       expect(sql).toContain('ON DELETE CASCADE');
 
       const fsRules = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
-      expect(fsRules).toContain('^/api/storage/public/users/[A-Za-z0-9_\\\\-]+/[A-Za-z0-9._\\\\-]+$');
+      expect(fsRules).toContain('^/api/storage/public/(users|venues)/[a-zA-Z0-9_\\\\-]+/[a-zA-Z0-9_\\\\-.]+\\\\.(jpg|jpeg|png|webp|gif)$');
       expect(fsRules).toContain('^/api/storage/download\\\\?path=supportAttachments%2F');
     });
 

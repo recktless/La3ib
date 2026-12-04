@@ -185,9 +185,9 @@ describe('Critical Account Creation Fix & Profile Recovery Verification Suite', 
       expect(writtenPublic).toBeDefined();
       expect(writtenPrivate).toBeDefined();
 
-      // Strict check: photoURL must be omitted (not undefined), avatar uses DEFAULT_GUEST_AVATAR
+      // Strict check: photoURL must be omitted (not undefined), persisted avatar must be '' (no data: URI in Firestore), UI returns DEFAULT_GUEST_AVATAR
       expect(Object.prototype.hasOwnProperty.call(writtenPublic, 'photoURL')).toBe(false);
-      expect(writtenPublic!.avatar).toBe(DEFAULT_GUEST_AVATAR);
+      expect(writtenPublic!.avatar).toBe('');
       expect(profile.avatar).toBe(DEFAULT_GUEST_AVATAR);
       expect(profile.photoURL).toBeUndefined();
 
@@ -415,7 +415,7 @@ describe('Critical Account Creation Fix & Profile Recovery Verification Suite', 
 
       expect(profile.avatar).toBe(DEFAULT_GUEST_AVATAR);
       expect(profile.photoURL).toBeUndefined();
-      expect(writtenPublic!.avatar).toBe(DEFAULT_GUEST_AVATAR);
+      expect(writtenPublic!.avatar).toBe('');
       expect(Object.prototype.hasOwnProperty.call(writtenPublic, 'photoURL')).toBe(false);
     });
   });

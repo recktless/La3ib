@@ -13,6 +13,9 @@
  * Strictly pure & side-effect-free for unit testing and dry-run planning.
  */
 
+import { parseModerationExpiryMs } from './userModeration';
+import { hasLegacyModerationFlags } from './moderationMigration';
+
 export const SENSITIVE_PUBLIC_USER_FIELDS = [
   'email',
   'phone',
@@ -72,18 +75,22 @@ export interface UserPrivacyMigrationPlan {
   steps: UserPrivacyMigrationStep[];
 }
 
-function isValidAge(val: unknown): val is number {
+export interface PrivacyMigrationPlanOptions {
+  /**
+   * When true (`--audit-public-only`), `/users/{uid}/private/account` was intentionally
+   * not fetched (Starter Tier admin ID token cannot read owner-only `/private/account`).
+   * Avoids synthesizing `privateAccountMerge` writes so `usersNeedingMigration`,
+   * `usersAlreadyClean`, and `publicScrubs` accurately reflect public-surface leaks only.
+   */
+  auditPublicOnly?: boolean;
+}
+
+export function isValidAge(val: unknown): val is number {
   return typeof val === 'number' && Number.isInteger(val) && val >= 10 && val <= 99;
 }
 
-function hasAnyLegacyModerationFields(doc: Record<string, any>): boolean {
-  return (
-    doc.isBanned === true ||
-    doc.isSuspended === true ||
-    doc.canOrganize === false ||
-    Boolean(doc.banReason) ||
-    Boolean(doc.hostingRestrictionReason)
-  );
+export function hasAnyLegacyModerationFields(doc: Record<string, any>): boolean {
+  return hasLegacyModerationFlags(doc);
 }
 
 /**
@@ -93,9 +100,12 @@ function hasAnyLegacyModerationFields(doc: Record<string, any>): boolean {
  */
 export function planSingleUserPrivacyMigration(
   snapshot: LegacyUserPrivacySnapshot,
-  nowIso = new Date().toISOString()
+  nowIso = new Date().toISOString(),
+  actorUid = 'migration-sec14',
+  options: PrivacyMigrationPlanOptions = {}
 ): UserPrivacyMigrationStep {
   const { uid, publicDoc, privateAccountDoc, profileDetailsDoc, moderationDoc } = snapshot;
+  const auditPublicOnly = Boolean(options.auditPublicOnly);
   const anomalies: string[] = [];
 
   if (!uid || !/^[A-Za-z0-9_-]{1,128}$/.test(uid)) {
@@ -143,13 +153,25 @@ export function planSingleUserPrivacyMigration(
         ? rawPubPrivacy.isPrivateProfile
         : false;
 
-  // 1. Build `/users/{uid}/private/account` merge payload
+  // 1. Build `/users/{uid}/private/account` merge payload (strictly matching firestore.rules isValidPrivateAccountDoc)
   const privateMerge: Record<string, any> = {};
   if (typeof publicDoc.email === 'string' && publicDoc.email.trim() && !existingPrivate.email) {
-    privateMerge.email = publicDoc.email.trim();
+    const trimmedEmail = publicDoc.email.trim();
+    if (trimmedEmail.length > 160) {
+      anomalies.push(`Legacy email exceeded 160 chars (${trimmedEmail.length}); truncated to match Firestore rules.`);
+      privateMerge.email = trimmedEmail.slice(0, 160);
+    } else {
+      privateMerge.email = trimmedEmail;
+    }
   }
   if (typeof publicDoc.phone === 'string' && publicDoc.phone.trim() && !existingPrivate.phone) {
-    privateMerge.phone = publicDoc.phone.trim();
+    const trimmedPhone = publicDoc.phone.trim();
+    if (trimmedPhone.length > 30) {
+      anomalies.push(`Legacy phone exceeded 30 chars (${trimmedPhone.length}); truncated to match Firestore rules.`);
+      privateMerge.phone = trimmedPhone.slice(0, 30);
+    } else {
+      privateMerge.phone = trimmedPhone;
+    }
   }
   if (isValidAge(publicDoc.age) && !isValidAge(existingPrivate.age)) {
     privateMerge.age = publicDoc.age;
@@ -174,11 +196,15 @@ export function planSingleUserPrivacyMigration(
   }
 
   let privateAccountMerge: Record<string, any> | null = null;
-  if (Object.keys(privateMerge).length > 0) {
+  if (!auditPublicOnly && Object.keys(privateMerge).length > 0) {
+    const safeCreatedAt =
+      typeof publicDoc.createdAt === 'string' && publicDoc.createdAt.trim()
+        ? publicDoc.createdAt.trim().slice(0, 64)
+        : nowIso;
     privateAccountMerge = {
       uid,
       ...privateMerge,
-      ...(existingPrivate.createdAt ? {} : { createdAt: publicDoc.createdAt || nowIso }),
+      ...(existingPrivate.createdAt ? {} : { createdAt: safeCreatedAt }),
       updatedAt: nowIso
     };
   }
@@ -186,18 +212,30 @@ export function planSingleUserPrivacyMigration(
   // 2. Build `/users/{uid}/profileDetails/details` merge payload when extended fields exist
   const detailsMerge: Record<string, any> = {};
   if (typeof publicDoc.bio === 'string' && publicDoc.bio.trim() && !existingDetails.bio) {
-    detailsMerge.bio = publicDoc.bio.trim().slice(0, 300);
+    const trimmedBio = publicDoc.bio.trim();
+    if (trimmedBio.length > 300) {
+      anomalies.push(`Legacy bio exceeded 300 chars (${trimmedBio.length}); truncated to match Firestore rules.`);
+    }
+    detailsMerge.bio = trimmedBio.slice(0, 300);
   }
   if (
     Array.isArray(publicDoc.favoriteSports) &&
     publicDoc.favoriteSports.length > 0 &&
     (!Array.isArray(existingDetails.favoriteSports) || existingDetails.favoriteSports.length === 0)
   ) {
-    detailsMerge.favoriteSports = publicDoc.favoriteSports;
+    if (publicDoc.favoriteSports.length > 10) {
+      anomalies.push(
+        `Legacy favoriteSports had ${publicDoc.favoriteSports.length} entries (>10); truncated to match Firestore rules.`
+      );
+      detailsMerge.favoriteSports = publicDoc.favoriteSports.slice(0, 10);
+    } else {
+      detailsMerge.favoriteSports = publicDoc.favoriteSports;
+    }
   }
   if (
     publicDoc.skills &&
     typeof publicDoc.skills === 'object' &&
+    !Array.isArray(publicDoc.skills) &&
     Object.keys(publicDoc.skills).length > 0 &&
     (!existingDetails.skills || Object.keys(existingDetails.skills).length === 0)
   ) {
@@ -206,41 +244,79 @@ export function planSingleUserPrivacyMigration(
 
   let profileDetailsMerge: Record<string, any> | null = null;
   if (Object.keys(detailsMerge).length > 0 || (isPrivateProfile && !profileDetailsDoc)) {
+    const existingSports = Array.isArray(existingDetails.favoriteSports)
+      ? existingDetails.favoriteSports.slice(0, 10)
+      : [];
     profileDetailsMerge = {
       uid,
-      bio: detailsMerge.bio ?? (typeof existingDetails.bio === 'string' ? existingDetails.bio : ''),
-      favoriteSports:
-        detailsMerge.favoriteSports ??
-        (Array.isArray(existingDetails.favoriteSports) ? existingDetails.favoriteSports : []),
+      bio: (detailsMerge.bio ?? (typeof existingDetails.bio === 'string' ? existingDetails.bio : '')).slice(0, 300),
+      favoriteSports: detailsMerge.favoriteSports ?? existingSports,
       skills:
         detailsMerge.skills ??
-        (existingDetails.skills && typeof existingDetails.skills === 'object' ? existingDetails.skills : {}),
+        (existingDetails.skills && typeof existingDetails.skills === 'object' && !Array.isArray(existingDetails.skills)
+          ? existingDetails.skills
+          : {}),
       updatedAt: nowIso
     };
   }
 
-  // 3. Preserve existing `/userModeration/{uid}`; only backfill if legacy public moderation data exists without it
+  // 3. Preserve existing `/userModeration/{uid}`; only backfill if legacy public moderation data exists without it.
+  // Computes Firestore Timestamp Date fields (`banExpiresAtTs`, `hostingRestrictionExpiresAtTs`) so temporary
+  // restrictions remain strictly enforceable by Firestore Security Rules and backend checks.
   let moderationBackfill: Record<string, any> | null = null;
   if (!moderationDoc && hasAnyLegacyModerationFields(publicDoc)) {
+    const legacyIsBanned = publicDoc.isBanned === true || publicDoc.isSuspended === true;
+    const parsedBanExpMs = legacyIsBanned
+      ? parseModerationExpiryMs(publicDoc.banExpiresAtTs, publicDoc.banExpiresAt)
+      : null;
+    const validBanExpDate =
+      parsedBanExpMs !== null && Number.isFinite(parsedBanExpMs) ? new Date(parsedBanExpMs) : null;
+    const normalizedBanExpIso = validBanExpDate
+      ? validBanExpDate.toISOString()
+      : typeof publicDoc.banExpiresAt === 'string' && publicDoc.banExpiresAt.trim()
+        ? publicDoc.banExpiresAt.trim()
+        : null;
+
+    const parsedHostExpMs = parseModerationExpiryMs(
+      publicDoc.hostingRestrictionExpiresAtTs,
+      publicDoc.hostingRestrictionExpiresAt
+    );
+    const validHostExpDate =
+      parsedHostExpMs !== null && Number.isFinite(parsedHostExpMs) ? new Date(parsedHostExpMs) : null;
+    const normalizedHostExpIso = validHostExpDate
+      ? validHostExpDate.toISOString()
+      : typeof publicDoc.hostingRestrictionExpiresAt === 'string' && publicDoc.hostingRestrictionExpiresAt.trim()
+        ? publicDoc.hostingRestrictionExpiresAt.trim()
+        : null;
+
+    const rawBanReason =
+      typeof publicDoc.banReason === 'string' && publicDoc.banReason.trim() ? publicDoc.banReason.trim() : null;
+    const rawHostReason =
+      typeof publicDoc.hostingRestrictionReason === 'string' && publicDoc.hostingRestrictionReason.trim()
+        ? publicDoc.hostingRestrictionReason.trim()
+        : null;
+
     moderationBackfill = {
       userId: uid,
-      isBanned: publicDoc.isBanned === true,
-      isSuspended: publicDoc.isSuspended === true || publicDoc.isBanned === true,
-      banReason: typeof publicDoc.banReason === 'string' ? publicDoc.banReason : null,
-      bannedAt: typeof publicDoc.bannedAt === 'string' ? publicDoc.bannedAt : null,
-      banExpiresAt: typeof publicDoc.banExpiresAt === 'string' ? publicDoc.banExpiresAt : null,
+      isBanned: legacyIsBanned,
+      isSuspended: publicDoc.isSuspended === true || legacyIsBanned,
+      banReason: rawBanReason ? rawBanReason.slice(0, 1000) : null,
+      bannedAt: typeof publicDoc.bannedAt === 'string' ? publicDoc.bannedAt : legacyIsBanned ? nowIso : null,
+      banExpiresAt: normalizedBanExpIso,
+      banExpiresAtTs: validBanExpDate,
       bannedBy: typeof publicDoc.bannedBy === 'string' ? publicDoc.bannedBy : null,
-      canOrganize: publicDoc.canOrganize !== false && publicDoc.isBanned !== true,
-      hostingRestrictionReason:
-        typeof publicDoc.hostingRestrictionReason === 'string' ? publicDoc.hostingRestrictionReason : null,
+      unbannedAt: typeof publicDoc.unbannedAt === 'string' ? publicDoc.unbannedAt : null,
+      unbannedBy: typeof publicDoc.unbannedBy === 'string' ? publicDoc.unbannedBy : null,
+      canOrganize: publicDoc.canOrganize !== false && !legacyIsBanned,
+      hostingRestrictionReason: rawHostReason ? rawHostReason.slice(0, 1000) : null,
       hostingRestrictedAt:
         typeof publicDoc.hostingRestrictedAt === 'string' ? publicDoc.hostingRestrictedAt : null,
-      hostingRestrictionExpiresAt:
-        typeof publicDoc.hostingRestrictionExpiresAt === 'string' ? publicDoc.hostingRestrictionExpiresAt : null,
+      hostingRestrictionExpiresAt: normalizedHostExpIso,
+      hostingRestrictionExpiresAtTs: validHostExpDate,
       hostingRestrictedBy:
         typeof publicDoc.hostingRestrictedBy === 'string' ? publicDoc.hostingRestrictedBy : null,
       updatedAt: nowIso,
-      updatedBy: 'migration-sec14',
+      updatedBy: actorUid,
       migratedFromLegacyUserDoc: true
     };
   }
@@ -270,12 +346,37 @@ export function planSingleUserPrivacyMigration(
     }
   }
 
-  // Normalize public privacy object (strip `showPhone` from public doc)
-  const needsPublicPrivacyNormalize =
-    Object.prototype.hasOwnProperty.call(rawPubPrivacy, 'showPhone') ||
-    rawPubPrivacy.showAge !== showAge ||
-    rawPubPrivacy.allowDirectInvites !== allowDirectInvites ||
-    rawPubPrivacy.isPrivateProfile !== isPrivateProfile;
+  // Normalize public privacy object ONLY when:
+  // 1. `publicDoc.privacy` is present and malformed, contains `showPhone`, has unexpected keys,
+  //    or disagrees with canonical `(showAge, allowDirectInvites, isPrivateProfile)`; OR
+  // 2. `publicDoc.privacy` is omitted while an existing `/private/account` specifies non-default
+  //    privacy (e.g. `isPrivateProfile: true`, `showAge: false`, or `allowDirectInvites: false`)
+  //    so `firestore.rules` (`isTargetProfilePublic`) enforces those flags on public `/users/{uid}`.
+  // A clean `/users/{uid}` doc that omits optional `privacy` with default settings is valid per
+  // `firestore.rules:623` and must NOT trigger a false-positive public scrub.
+  const hasPublicPrivacy =
+    Object.prototype.hasOwnProperty.call(publicDoc, 'privacy') && publicDoc.privacy !== undefined;
+  const isPublicPrivacyPlainObject =
+    hasPublicPrivacy && publicDoc.privacy !== null && typeof publicDoc.privacy === 'object' && !Array.isArray(publicDoc.privacy);
+  const allowedPublicPrivacyKeys = new Set(['showAge', 'allowDirectInvites', 'isPrivateProfile']);
+  const hasUnexpectedPublicPrivacyKey =
+    isPublicPrivacyPlainObject &&
+    Object.keys(rawPubPrivacy).some((k) => !allowedPublicPrivacyKeys.has(k));
+
+  const hasPrivatePrivacy =
+    !auditPublicOnly &&
+    Boolean(privateAccountDoc && typeof privateAccountDoc === 'object' && privateAccountDoc.privacy && typeof privateAccountDoc.privacy === 'object');
+  const hasNonDefaultPrivatePrivacy =
+    hasPrivatePrivacy && (showAge !== true || allowDirectInvites !== true || isPrivateProfile !== false);
+
+  const needsPublicPrivacyNormalize = hasPublicPrivacy
+    ? !isPublicPrivacyPlainObject ||
+      Object.prototype.hasOwnProperty.call(rawPubPrivacy, 'showPhone') ||
+      hasUnexpectedPublicPrivacyKey ||
+      rawPubPrivacy.showAge !== showAge ||
+      rawPubPrivacy.allowDirectInvites !== allowDirectInvites ||
+      rawPubPrivacy.isPrivateProfile !== isPrivateProfile
+    : hasNonDefaultPrivatePrivacy;
 
   const publicPrivacyNormalized = needsPublicPrivacyNormalize
     ? { showAge, allowDirectInvites, isPrivateProfile }
@@ -302,9 +403,11 @@ export function planSingleUserPrivacyMigration(
 
 export function planUserPrivacyMigration(
   snapshots: LegacyUserPrivacySnapshot[],
-  nowIso = new Date().toISOString()
+  nowIso = new Date().toISOString(),
+  actorUid = 'migration-sec14',
+  options: PrivacyMigrationPlanOptions = {}
 ): UserPrivacyMigrationPlan {
-  const steps = snapshots.map((s) => planSingleUserPrivacyMigration(s, nowIso));
+  const steps = snapshots.map((s) => planSingleUserPrivacyMigration(s, nowIso, actorUid, options));
   const anomalies: Array<{ uid: string; message: string }> = [];
 
   let usersNeedingMigration = 0;

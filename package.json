@@ -10,16 +10,9 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "vitest run --exclude '**/*.emulator.test.ts'",
-    "test:rules:sec01": "vitest run tests/security/firestore-rules-sec01.emulator.test.ts",
-    "test:rules:sec02": "vitest run tests/security/firestore-rules-sec02.emulator.test.ts",
-    "test:rules:sec03": "vitest run tests/security/firestore-rules-sec03.emulator.test.ts",
-    "test:rules:sec04": "vitest run tests/security/firestore-rules-sec04-task4.emulator.test.ts",
-    "test:rules:sec05": "vitest run tests/security/firestore-rules-sec05-task5.emulator.test.ts",
-    "test:rules:sec08a": "vitest run tests/security/firestore-rules-sec08a.emulator.test.ts",
-    "test:storage-rules": "vitest run tests/security/storage-rules-sec05-task5.emulator.test.ts",
-    "test:emulators:auth": "vitest run tests/security/auth-lifecycle.emulator.test.ts",
-    "test:rules": "vitest run --no-file-parallelism tests/security/firestore-rules-sec01.emulator.test.ts tests/security/firestore-rules-sec02.emulator.test.ts tests/security/firestore-rules-sec03.emulator.test.ts tests/security/firestore-rules-sec04-task4.emulator.test.ts tests/security/firestore-rules-sec05-task5.emulator.test.ts tests/security/firestore-rules-sec08a.emulator.test.ts"
+    "test": "vitest run",
+    "test:rules": "vitest run --no-file-parallelism tests/security/firestore-rules-*.emulator.test.ts",
+    "test:storage-rules": "vitest run tests/security/storage-rules-*.emulator.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
@@ -40,13 +33,15 @@
     "vite": "^8.3.0"
   },
   "devDependencies": {
-    "@firebase/rules-unit-testing": "^6.0.0",
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@types/express": "^4.17.21",
     "@types/google.maps": "^3.66.7",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
+    "eslint": "^10.16.0",
+    "jsdom": "^31.0.1",
     "sharp": "^0.35.5",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",

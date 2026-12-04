@@ -42,9 +42,15 @@ import {
 } from 'lucide-react';
 import { MapLocationPicker, MapLocationValue } from './MapLocationPicker';
 import { resolveGameLocation, getNearestKuwaitLocation } from '../lib/location';
-import { uploadBookingConfirmation, deleteBookingConfirmation, fetchPrivateBookingConfirmationBlob } from '../lib/firebase';
-import { validateUploadFile, isSafeBookingPreviewUrl, isValidBookingStoragePath } from '../lib/storageSecurity';
+import { uploadBookingConfirmation, deleteBookingConfirmation } from '../lib/firebase';
 import { isLocationInKuwait } from '../lib/kuwaitGeo';
+import {
+  calculateFlooredPerPlayerShareKWD,
+  GameFieldErrors,
+  hasExplicitLocationCoordinates,
+  validateCostSharing,
+  validateGameInput
+} from '../lib/gameValidation';
 import {
   evaluateHostingLimitStatus,
   getCooldownCountdownText,
@@ -86,13 +92,47 @@ export const CreateGameModal: React.FC = () => {
   const isRestricted = currentUser?.canOrganize === false;
   const isPrivilegeLoading = authStatus === 'loading';
 
+  const resolveInitialMapLocation = (prefill: typeof createGamePrefill): MapLocationValue | null => {
+    if (!prefill || !hasExplicitLocationCoordinates(prefill)) {
+      return null;
+    }
+    const res = resolveGameLocation(prefill);
+    return {
+      coordinates: res.coordinates,
+      latitude: res.latitude,
+      longitude: res.longitude,
+      locationLabel: res.locationLabel,
+      area: prefill.area || getNearestKuwaitLocation(res.coordinates).area
+    };
+  };
+
+  const resolveInitialConfirmedCost = (prefill: typeof createGamePrefill): number | undefined => {
+    if (!prefill) return undefined;
+    if (
+      typeof prefill.confirmedVenueCostKWD === 'number' &&
+      Number.isFinite(prefill.confirmedVenueCostKWD) &&
+      prefill.confirmedVenueCostKWD >= 0
+    ) {
+      return Number(prefill.confirmedVenueCostKWD.toFixed(3));
+    }
+    if (
+      prefill.linkedBookingId &&
+      typeof prefill.totalCourtCostKWD === 'number' &&
+      Number.isFinite(prefill.totalCourtCostKWD) &&
+      prefill.totalCourtCostKWD >= 0
+    ) {
+      return Number(prefill.totalCourtCostKWD.toFixed(3));
+    }
+    return undefined;
+  };
+
   const [title, setTitle] = useState(() => createGamePrefill?.title || '');
-  const [sport, setSport] = useState<SportType>(() => createGamePrefill?.sport || 'Football');
-  const [date, setDate] = useState<string>(() => createGamePrefill?.date || getTodayLocalDate());
-  const [startTime, setStartTime] = useState(() => createGamePrefill?.startTime || '20:00');
-  const [endTime, setEndTime] = useState(() => createGamePrefill?.endTime || '21:30');
-  const [courtName, setCourtName] = useState(() => createGamePrefill?.courtName || 'Mishref Youth Center Stadium');
-  const [area, setArea] = useState<KuwaitArea>(() => (createGamePrefill?.area as KuwaitArea) || 'Mishref');
+  const [sport, setSport] = useState<SportType | ''>(() => createGamePrefill?.sport || '');
+  const [date, setDate] = useState<string>(() => createGamePrefill?.date || '');
+  const [startTime, setStartTime] = useState(() => createGamePrefill?.startTime || '');
+  const [endTime, setEndTime] = useState(() => createGamePrefill?.endTime || '');
+  const [courtName, setCourtName] = useState(() => createGamePrefill?.courtName || '');
+  const [area, setArea] = useState<KuwaitArea | ''>(() => (createGamePrefill?.area as KuwaitArea) || '');
   const [address, setAddress] = useState(() => createGamePrefill?.address || '');
 
   // Collapsible Accordion sections state (Only Booking and Cost Sharing start collapsed)
@@ -112,20 +152,25 @@ export const CreateGameModal: React.FC = () => {
       [key]: !prev[key]
     }));
   };
-  const [mapLocation, setMapLocation] = useState<MapLocationValue>(() => {
-    const res = resolveGameLocation(createGamePrefill || { coordinates: { x: 55, y: 52 } });
-    return {
-      coordinates: res.coordinates,
-      latitude: res.latitude,
-      longitude: res.longitude,
-      locationLabel: res.locationLabel,
-      area: createGamePrefill?.area || 'Mishref'
-    };
-  });
+  const [mapLocation, setMapLocation] = useState<MapLocationValue | null>(() => resolveInitialMapLocation(createGamePrefill));
   const [isIndoor, setIsIndoor] = useState(() => createGamePrefill?.isIndoor ?? false);
-  const [maxPlayers, setMaxPlayers] = useState(() => createGamePrefill?.maxPlayers || 10);
-  const [totalCourtCostKWD, setTotalCourtCostKWD] = useState(() => createGamePrefill?.totalCourtCostKWD ?? 15.000);
-  const [skillLevel, setSkillLevel] = useState<SkillLevel>(() => createGamePrefill?.skillLevel || 'Intermediate');
+  const [maxPlayers, setMaxPlayers] = useState<number | ''>(() =>
+    typeof createGamePrefill?.maxPlayers === 'number' && Number.isFinite(createGamePrefill.maxPlayers)
+      ? createGamePrefill.maxPlayers
+      : ''
+  );
+  const [totalCourtCostKWD, setTotalCourtCostKWD] = useState<number | ''>(() =>
+    typeof createGamePrefill?.totalCourtCostKWD === 'number' && Number.isFinite(createGamePrefill.totalCourtCostKWD)
+      ? createGamePrefill.totalCourtCostKWD
+      : ''
+  );
+  const [confirmedVenueCostKWD, setConfirmedVenueCostKWD] = useState<number | undefined>(() =>
+    resolveInitialConfirmedCost(createGamePrefill)
+  );
+  const [serverVerifiedBookingCostKWD, setServerVerifiedBookingCostKWD] = useState<number | undefined>(() =>
+    resolveInitialConfirmedCost(createGamePrefill)
+  );
+  const [skillLevel, setSkillLevel] = useState<SkillLevel | ''>(() => createGamePrefill?.skillLevel || '');
   const [gender, setGender] = useState<GenderPreference>(() => createGamePrefill?.gender || 'Everyone');
   const [visibility, setVisibility] = useState<GameVisibility>(() => createGamePrefill?.visibility || 'Public');
   const [description, setDescription] = useState(() => createGamePrefill?.description || '');
@@ -139,13 +184,12 @@ export const CreateGameModal: React.FC = () => {
   const [isLinkedLi3ibBooking, setIsLinkedLi3ibBooking] = useState(() => Boolean(createGamePrefill?.linkedBookingId));
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<GameFieldErrors>({});
+  const [hasAttemptedSubmit, setHasAttemptedSubmit] = useState<boolean>(false);
 
-  // Universal Booking Confirmation Upload states (SEC-05: private storagePath + ephemeral blob: previews only)
+  // Universal Booking Confirmation Upload states
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
-  const [hasStoredBookingAttachment, setHasStoredBookingAttachment] = useState<boolean>(() =>
-    Boolean(createGamePrefill?.bookingStoragePath)
-  );
+  const [previewUrl, setPreviewUrl] = useState<string | null>(() => (createGamePrefill as any)?.bookingConfirmationUrl || null);
   const [isExtracting, setIsExtracting] = useState<boolean>(false);
   const [extractionError, setExtractionError] = useState<string | null>(null);
   const [extractedData, setExtractedData] = useState<ExtractedBookingData | null>(null);
@@ -162,39 +206,11 @@ export const CreateGameModal: React.FC = () => {
     endsAtMs: number;
   } | null>(null);
 
-  const previewObjectUrlRef = useRef<string | null>(null);
-  const setManagedPreviewUrl = (nextUrl: string | null) => {
-    if (previewObjectUrlRef.current && previewObjectUrlRef.current !== nextUrl) {
-      if (previewObjectUrlRef.current.startsWith('blob:')) {
-        try {
-          URL.revokeObjectURL(previewObjectUrlRef.current);
-        } catch {
-          // Ignore revoke errors
-        }
-      }
-    }
-    previewObjectUrlRef.current = nextUrl;
-    setPreviewUrl(nextUrl && isSafeBookingPreviewUrl(nextUrl) ? nextUrl : null);
-  };
-
-  useEffect(() => {
-    return () => {
-      if (previewObjectUrlRef.current?.startsWith('blob:')) {
-        try {
-          URL.revokeObjectURL(previewObjectUrlRef.current);
-        } catch {
-          // Ignore cleanup errors
-        }
-        previewObjectUrlRef.current = null;
-      }
-    };
-  }, []);
-
   // Centralized confirmed booking lock: strictly and permanently locks Date, Start Time, and End Time
   const hasAttachedConfirmedBooking = !attachedBookingRemoved && Boolean(
     isLinkedLi3ibBooking || 
     confirmedBookingData || 
-    (createGamePrefill && (createGamePrefill.linkedBookingId || createGamePrefill.bookingStoragePath || (createGamePrefill as any).bookingConfirmationUrl))
+    (createGamePrefill && (createGamePrefill.linkedBookingId || (createGamePrefill as any).bookingConfirmationUrl))
   );
   const isDateTimeLocked = hasAttachedConfirmedBooking;
 
@@ -209,37 +225,42 @@ export const CreateGameModal: React.FC = () => {
       return;
     }
 
+    setErrorMessage(null);
+    setFieldErrors({});
+    setHasAttemptedSubmit(false);
+
     if (createGamePrefill) {
       setAttachedBookingRemoved(false);
-      if (createGamePrefill.title) setTitle(createGamePrefill.title);
-      if (createGamePrefill.sport) setSport(createGamePrefill.sport);
-      setDate(createGamePrefill.date || getTodayLocalDate());
-      if (createGamePrefill.startTime) setStartTime(createGamePrefill.startTime);
-      if (createGamePrefill.endTime) setEndTime(createGamePrefill.endTime);
-      if (createGamePrefill.courtName) setCourtName(createGamePrefill.courtName);
-      if (createGamePrefill.area) setArea(createGamePrefill.area as KuwaitArea);
-      if (createGamePrefill.address) setAddress(createGamePrefill.address);
-      if (createGamePrefill.isIndoor !== undefined) setIsIndoor(createGamePrefill.isIndoor);
-      if (createGamePrefill.maxPlayers) setMaxPlayers(createGamePrefill.maxPlayers);
-      if (createGamePrefill.totalCourtCostKWD) setTotalCourtCostKWD(createGamePrefill.totalCourtCostKWD);
-      if (createGamePrefill.skillLevel) setSkillLevel(createGamePrefill.skillLevel);
-      if (createGamePrefill.description) setDescription(createGamePrefill.description);
-      if (createGamePrefill.gender) setGender(createGamePrefill.gender);
-      if (createGamePrefill.visibility) setVisibility(createGamePrefill.visibility);
+      setTitle(createGamePrefill.title || '');
+      setSport(createGamePrefill.sport || '');
+      setDate(createGamePrefill.date || '');
+      setStartTime(createGamePrefill.startTime || '');
+      setEndTime(createGamePrefill.endTime || '');
+      setCourtName(createGamePrefill.courtName || '');
+      setArea((createGamePrefill.area as KuwaitArea) || '');
+      setAddress(createGamePrefill.address || '');
+      setIsIndoor(createGamePrefill.isIndoor ?? false);
+      setMaxPlayers(
+        typeof createGamePrefill.maxPlayers === 'number' && Number.isFinite(createGamePrefill.maxPlayers)
+          ? createGamePrefill.maxPlayers
+          : ''
+      );
+      setTotalCourtCostKWD(
+        typeof createGamePrefill.totalCourtCostKWD === 'number' && Number.isFinite(createGamePrefill.totalCourtCostKWD)
+          ? createGamePrefill.totalCourtCostKWD
+          : ''
+      );
+      const initialConfirmedCost = resolveInitialConfirmedCost(createGamePrefill);
+      setConfirmedVenueCostKWD(initialConfirmedCost);
+      setServerVerifiedBookingCostKWD(initialConfirmedCost);
+      setSkillLevel(createGamePrefill.skillLevel || '');
+      setDescription(createGamePrefill.description || '');
+      setGender(createGamePrefill.gender || 'Everyone');
+      setVisibility(createGamePrefill.visibility || 'Public');
       setIsLinkedLi3ibBooking(!!createGamePrefill.linkedBookingId);
 
-      const existingStoragePath = createGamePrefill.bookingStoragePath;
-      setHasStoredBookingAttachment(Boolean(existingStoragePath && isValidBookingStoragePath(existingStoragePath)));
-      setManagedPreviewUrl(null);
-
-      const resolved = resolveGameLocation(createGamePrefill);
-      setMapLocation({
-        coordinates: resolved.coordinates,
-        latitude: resolved.latitude,
-        longitude: resolved.longitude,
-        locationLabel: resolved.locationLabel,
-        area: createGamePrefill.area || getNearestKuwaitLocation(resolved.coordinates).area
-      });
+      setPreviewUrl((createGamePrefill as any).bookingConfirmationUrl || null);
+      setMapLocation(resolveInitialMapLocation(createGamePrefill));
 
       // Preserve existing game cost-sharing settings if editing/prefilling, otherwise default OFF
       if (createGamePrefill.costSharing !== undefined) {
@@ -255,25 +276,20 @@ export const CreateGameModal: React.FC = () => {
       }
     } else {
       setTitle('');
-      setSport('Football');
-      setDate(getTodayLocalDate());
-      setStartTime('20:00');
-      setEndTime('21:30');
-      setCourtName('Mishref Youth Center Stadium');
-      setArea('Mishref');
+      setSport('');
+      setDate('');
+      setStartTime('');
+      setEndTime('');
+      setCourtName('');
+      setArea('');
       setAddress('');
-      const defaultResolved = resolveGameLocation({ coordinates: { x: 55, y: 52 }, courtName: 'Mishref Youth Center Stadium', area: 'Mishref' });
-      setMapLocation({
-        coordinates: defaultResolved.coordinates,
-        latitude: defaultResolved.latitude,
-        longitude: defaultResolved.longitude,
-        locationLabel: defaultResolved.locationLabel,
-        area: 'Mishref'
-      });
+      setMapLocation(null);
       setIsIndoor(false);
-      setMaxPlayers(10);
-      setTotalCourtCostKWD(15.000);
-      setSkillLevel('Intermediate');
+      setMaxPlayers('');
+      setTotalCourtCostKWD('');
+      setConfirmedVenueCostKWD(undefined);
+      setServerVerifiedBookingCostKWD(undefined);
+      setSkillLevel('');
       setGender('Everyone');
       setVisibility('Public');
       setDescription('');
@@ -285,8 +301,7 @@ export const CreateGameModal: React.FC = () => {
 
       // Reset booking confirmation states
       setUploadedFile(null);
-      setHasStoredBookingAttachment(false);
-      setManagedPreviewUrl(null);
+      setPreviewUrl(null);
       setIsExtracting(false);
       setExtractionError(null);
       setExtractedData(null);
@@ -308,53 +323,12 @@ export const CreateGameModal: React.FC = () => {
     });
   }, [createGamePrefill, createGameModalOpen]);
 
-  // Clear transient server rejection block & revoke ephemeral preview URL when modal closes
+  // Clear transient server rejection block when modal closes or live Firestore limit record updates
   useEffect(() => {
     if (!createGameModalOpen) {
       setServerLimitBlock(null);
-      setManagedPreviewUrl(null);
     }
   }, [createGameModalOpen]);
-
-  // SEC-05: Load private booking confirmation preview via authenticated Storage getBlob() when editing
-  useEffect(() => {
-    const storedPath = createGamePrefill?.bookingStoragePath;
-    if (
-      !createGameModalOpen ||
-      !storedPath ||
-      attachedBookingRemoved ||
-      uploadedFile ||
-      authStatus !== 'authenticated' ||
-      !firebaseUser ||
-      !isValidBookingStoragePath(storedPath)
-    ) {
-      return;
-    }
-
-    let cancelled = false;
-    fetchPrivateBookingConfirmationBlob(storedPath)
-      .then((res) => {
-        if (cancelled) {
-          res.revoke();
-          return;
-        }
-        if (res.blob.type.startsWith('image/') && isSafeBookingPreviewUrl(res.objectUrl)) {
-          setManagedPreviewUrl(res.objectUrl);
-        } else {
-          res.revoke();
-          setManagedPreviewUrl(null);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setManagedPreviewUrl(null);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [createGameModalOpen, createGamePrefill?.bookingStoragePath, attachedBookingRemoved, uploadedFile, authStatus, firebaseUser]);
 
   useEffect(() => {
     if (hostingLimitRecord) {
@@ -409,10 +383,66 @@ export const CreateGameModal: React.FC = () => {
 
   if (!createGameModalOpen) return null;
 
-  // Real-time automatic split calculation: Total court cost ÷ number of players = player's share
-  const pricePerPlayer = maxPlayers > 0 
-    ? parseFloat((totalCourtCostKWD / maxPlayers).toFixed(3))
-    : 0;
+  // Real-time automatic floored split calculation: floor((Total court cost ÷ max players) to 3 decimals)
+  const numericMaxPlayers =
+    typeof maxPlayers === 'number'
+      ? maxPlayers
+      : maxPlayers === ''
+        ? 0
+        : parseInt(String(maxPlayers), 10);
+  const numericTotalCourtCost =
+    totalCourtCostKWD === '' || totalCourtCostKWD === null || totalCourtCostKWD === undefined
+      ? 0
+      : Number(totalCourtCostKWD);
+  const safeTotalCost = Number.isFinite(numericTotalCourtCost) && numericTotalCourtCost >= 0 ? numericTotalCourtCost : 0;
+  const pricePerPlayer = calculateFlooredPerPlayerShareKWD(safeTotalCost, numericMaxPlayers);
+
+  // Live validation state (recalculates dynamically as maxPlayers, cost, or booking changes)
+  const buildValidationSnapshot = () =>
+    validateGameInput(
+      {
+        title,
+        sport,
+        skillLevel,
+        date,
+        startTime,
+        endTime,
+        courtName,
+        latitude: mapLocation?.latitude,
+        longitude: mapLocation?.longitude,
+        coordinates: mapLocation?.coordinates,
+        maxPlayers,
+        costSharingEnabled,
+        totalCourtCostKWD,
+        confirmedVenueCostKWD,
+        pricePerPlayerKWD: costSharingEnabled ? pricePerPlayer : 0,
+        costSharingMethods: selectedCostSharingMethods,
+        wamdPhoneNumber
+      },
+      { language: effectiveLanguage, maxPlayersUpperLimit: 30 }
+    );
+
+  const liveCostValidation = validateCostSharing(
+    {
+      enabled: costSharingEnabled,
+      totalCourtCostKWD,
+      confirmedVenueCostKWD,
+      pricePerPlayerKWD: costSharingEnabled ? pricePerPlayer : 0,
+      maxPlayers: numericMaxPlayers,
+      methods: selectedCostSharingMethods,
+      wamdPhoneNumber
+    },
+    effectiveLanguage
+  );
+
+  const liveAllValidation = hasAttemptedSubmit ? buildValidationSnapshot() : null;
+  const displayedErrors: GameFieldErrors = {
+    ...(hasAttemptedSubmit ? (liveAllValidation?.errors || fieldErrors) : {}),
+    // Always display cost-sharing ceiling/input errors immediately when cost sharing is enabled
+    ...(costSharingEnabled && liveCostValidation.errors.totalCourtCostKWD
+      ? { totalCourtCostKWD: liveCostValidation.errors.totalCourtCostKWD }
+      : {}),
+  };
 
   const toggleFriend = (id: string) => {
     setSelectedFriendIds(prev => 
@@ -448,12 +478,13 @@ export const CreateGameModal: React.FC = () => {
   // Handle booking file selection and call AI extraction endpoint
   const handleFileSelect = async (file: File) => {
     if (!file) return;
-    const validation = validateUploadFile(file, 'booking');
-    if (!validation.valid) {
-      setExtractionError(t(
-        validation.error || 'Unsupported format. Please upload JPG, PNG, WebP, or PDF.',
-        validation.errorAr || 'صيغة غير مدعومة. يرجى رفع ملف JPG أو PNG أو WebP أو PDF.'
-      ));
+    const validMimes = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
+    if (!validMimes.includes(file.type)) {
+      setExtractionError(t('Unsupported format. Please upload JPG, PNG, WebP, or PDF.', 'صيغة غير مدعومة. يرجى رفع ملف JPG أو PNG أو WebP أو PDF.'));
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setExtractionError(t('File size exceeds 10MB limit.', 'حجم الملف يتجاوز الحد الأقصى 10 ميجابايت.'));
       return;
     }
 
@@ -465,9 +496,8 @@ export const CreateGameModal: React.FC = () => {
     }
 
     setUploadedFile(file);
-    setHasStoredBookingAttachment(false);
     const objectUrl = file.type.startsWith('image/') ? URL.createObjectURL(file) : null;
-    setManagedPreviewUrl(objectUrl);
+    setPreviewUrl(objectUrl);
     setExtractionError(null);
     setIsExtracting(true);
 
@@ -485,25 +515,18 @@ export const CreateGameModal: React.FC = () => {
       
       if (!res.ok) {
         const errorResult = await res.json().catch(() => null);
-        if (res.status === 429) {
-          const retryAfter = Number(res.headers.get('Retry-After') || errorResult?.retryAfterSeconds || 60);
-          throw new Error(
-            t(
-              errorResult?.error || `Too many extraction requests. Please wait ${retryAfter} seconds or enter details manually.`,
-              errorResult?.errorAr || `طلبات تحليل كثيرة جداً. يرجى الانتظار ${retryAfter} ثانية أو إدخال التفاصيل يدوياً.`
-            )
-          );
-        }
-        throw new Error(
-          t(
-            errorResult?.error || 'Could not extract details automatically. You can enter them manually.',
-            errorResult?.errorAr || 'تعذر استخراج التفاصيل تلقائياً. يمكنك إدخالها يدوياً.'
-          )
-        );
+        throw new Error(errorResult?.error || `Extraction failed: ${res.statusText}`);
       }
       const result = await res.json();
       const extracted = result.extraction || result.data;
       if (result?.success && extracted) {
+        const verifiedCost =
+          typeof extracted.totalPriceKWD === 'number' &&
+          Number.isFinite(extracted.totalPriceKWD) &&
+          extracted.totalPriceKWD >= 0
+            ? Number(extracted.totalPriceKWD.toFixed(3))
+            : undefined;
+        setServerVerifiedBookingCostKWD(verifiedCost);
         setExtractedData(extracted);
         setReviewFormData({ ...extracted });
         setShowReviewDialog(true);
@@ -511,6 +534,7 @@ export const CreateGameModal: React.FC = () => {
         setExtractionError(result?.error || t('Could not extract details automatically. You can enter them manually.', 'تعذر استخراج التفاصيل تلقائياً. يمكنك إدخالها يدوياً.'));
       }
     } catch (err: any) {
+      console.error('Booking extraction error:', err);
       setExtractionError(err?.message || t('Automatic extraction was unable to read this document. You can still create your game manually.', 'تعذر قراءة المستند تلقائياً. لا يزال بإمكانك إنشاء المباراة يدوياً.'));
     } finally {
       setIsExtracting(false);
@@ -539,8 +563,15 @@ export const CreateGameModal: React.FC = () => {
     if (d.endTime) {
       setEndTime(d.endTime);
     }
+
+    // Never trust client-edited values as confirmed venue cost: preserve only server-verified extraction cost
+    const authoritativeVenueCost = serverVerifiedBookingCostKWD;
+    setConfirmedVenueCostKWD(authoritativeVenueCost);
+
     if (typeof d.totalPriceKWD === 'number' && !isNaN(d.totalPriceKWD) && d.totalPriceKWD >= 0) {
       setTotalCourtCostKWD(d.totalPriceKWD);
+    } else if (authoritativeVenueCost !== undefined) {
+      setTotalCourtCostKWD(authoritativeVenueCost);
     }
     if (d.address) {
       setAddress(d.address);
@@ -549,33 +580,14 @@ export const CreateGameModal: React.FC = () => {
       setArea(d.area as KuwaitArea);
     }
 
-    const resolved = resolveGameLocation({
-      courtName: d.courtName || d.venueName || courtName,
-      area: (d.area as KuwaitArea) || area,
-      address: d.address || address
-    });
-    let validLat = resolved.latitude;
-    let validLng = resolved.longitude;
-    if (!isLocationInKuwait(validLat, validLng)) {
-      validLat = 29.3759;
-      validLng = 47.9774;
-    }
-    setMapLocation({
-      coordinates: resolved.coordinates,
-      latitude: validLat,
-      longitude: validLng,
-      locationLabel: resolved.locationLabel,
-      area: (d.area as KuwaitArea) || area
-    });
-
     setConfirmedBookingData(d);
     setAttachedBookingRemoved(false);
 
-    // Apply subtle locks to non-date-time extracted fields (sport, court, price)
+    // Apply subtle locks to non-date-time extracted fields (sport, court, verified price)
     const newLocks: Record<string, boolean> = {};
     if (d.courtName || d.venueName) newLocks.courtName = true;
     if (d.sport) newLocks.sport = true;
-    if (d.totalPriceKWD !== undefined && d.totalPriceKWD !== null) newLocks.totalCourtCostKWD = true;
+    if (authoritativeVenueCost !== undefined) newLocks.totalCourtCostKWD = true;
     setLockedFields(newLocks);
 
     setShowReviewDialog(false);
@@ -583,20 +595,20 @@ export const CreateGameModal: React.FC = () => {
 
   // Remove uploaded booking confirmation and unlock fields
   const handleRemoveBooking = async () => {
-    const pathToDelete = confirmedBookingData?.storagePath || createGamePrefill?.bookingStoragePath;
-    if (pathToDelete && isValidBookingStoragePath(pathToDelete)) {
+    if (confirmedBookingData?.storagePath) {
       try {
-        await deleteBookingConfirmation(pathToDelete);
+        await deleteBookingConfirmation(confirmedBookingData.storagePath);
       } catch (e) {
         console.warn('Storage delete warning:', e);
       }
     }
     setAttachedBookingRemoved(true);
-    setHasStoredBookingAttachment(false);
     setUploadedFile(null);
-    setManagedPreviewUrl(null);
+    setPreviewUrl(null);
     setExtractedData(null);
     setConfirmedBookingData(null);
+    setConfirmedVenueCostKWD(undefined);
+    setServerVerifiedBookingCostKWD(undefined);
     setReviewFormData(null);
     setLockedFields({});
     setIsLinkedLi3ibBooking(false);
@@ -605,9 +617,10 @@ export const CreateGameModal: React.FC = () => {
     }
     if (createGamePrefill) {
       (createGamePrefill as any).bookingConfirmationUrl = undefined;
-      createGamePrefill.bookingStoragePath = undefined;
+      (createGamePrefill as any).bookingStoragePath = undefined;
       createGamePrefill.linkedBookingId = undefined;
       createGamePrefill.bookingRef = undefined;
+      createGamePrefill.confirmedVenueCostKWD = undefined;
     }
   };
 
@@ -633,24 +646,29 @@ export const CreateGameModal: React.FC = () => {
     if (isHostingLimitBlocked) {
       return;
     }
-    if (!title.trim()) {
-      setErrorMessage(t('Please enter a game title.', 'يرجى إدخال اسم المباراة.'));
-      return;
-    }
-    if (!date) {
-      setErrorMessage(t('Please select a game date.', 'يرجى تحديد تاريخ المباراة.'));
-      return;
-    }
-    if (!startTime) {
-      setErrorMessage(t('Please select a start time.', 'يرجى تحديد وقت البدء.'));
-      return;
-    }
-    if (!courtName.trim()) {
-      setErrorMessage(t('Please provide a venue or court name.', 'يرجى إدخال اسم الملعب.'));
-      return;
-    }
-    if (!maxPlayers || maxPlayers < 2) {
-      setErrorMessage(t('Max players must be at least 2.', 'الحد الأدنى لعدد اللاعبين هو 2.'));
+
+    setHasAttemptedSubmit(true);
+    const validation = buildValidationSnapshot();
+    setFieldErrors(validation.errors);
+
+    if (!validation.valid) {
+      // Auto-expand any collapsed section that contains validation errors
+      setExpandedSections(prev => ({
+        ...prev,
+        basics: prev.basics || Boolean(validation.errors.title || validation.errors.sport || validation.errors.skillLevel),
+        datetime: prev.datetime || Boolean(validation.errors.date || validation.errors.startTime || validation.errors.endTime),
+        location: prev.location || Boolean(validation.errors.courtName || validation.errors.mapLocation),
+        players: prev.players || Boolean(validation.errors.maxPlayers),
+        costSharing: prev.costSharing || Boolean(
+          validation.errors.totalCourtCostKWD ||
+          validation.errors.costSharingMethods ||
+          validation.errors.wamdPhoneNumber
+        )
+      }));
+      setErrorMessage(
+        validation.firstError ||
+        t('Please complete all required fields correctly.', 'يرجى استكمال جميع الحقول المطلوبة بشكل صحيح.')
+      );
       return;
     }
 
@@ -658,21 +676,6 @@ export const CreateGameModal: React.FC = () => {
       setErrorMessage(t('Please sign in to your account to publish a game.', 'يرجى تسجيل الدخول لنشر المباراة.'));
       setAuthModalMode('login');
       setAuthModalOpen(true);
-      return;
-    }
-
-    if (
-      !mapLocation || 
-      typeof mapLocation.latitude !== 'number' || 
-      typeof mapLocation.longitude !== 'number' || 
-      isNaN(mapLocation.latitude) || 
-      isNaN(mapLocation.longitude) ||
-      !isLocationInKuwait(mapLocation.latitude, mapLocation.longitude)
-    ) {
-      setErrorMessage(t(
-        'Selected location must be within Kuwait. Please choose a venue or location inside Kuwait.',
-        'يجب أن يكون الموقع المختار داخل دولة الكويت. يرجى اختيار ملعب أو موقع داخل الكويت.'
-      ));
       return;
     }
 
@@ -730,7 +733,7 @@ export const CreateGameModal: React.FC = () => {
           ));
           return;
         }
-      } else if (createGamePrefill && (createGamePrefill.linkedBookingId || createGamePrefill.bookingStoragePath || (createGamePrefill as any).bookingConfirmationUrl)) {
+      } else if (createGamePrefill && (createGamePrefill.linkedBookingId || (createGamePrefill as any).bookingConfirmationUrl)) {
         if (createGamePrefill.date && date !== createGamePrefill.date) {
           setErrorMessage(t(
             'Submission rejected: Game date does not match the attached booking date.',
@@ -759,55 +762,67 @@ export const CreateGameModal: React.FC = () => {
     setSubmitting(true);
     console.log('[CreateGame Diagnostic] Starting game submission, submitting set to true');
 
-    let newlyUploadedStoragePath: string | null = null;
     try {
-      // SEC-05: Upload private booking confirmation and persist ONLY the validated Storage path (never a public download URL)
-      let finalStoragePath: string | undefined = attachedBookingRemoved
-        ? undefined
-        : (createGamePrefill?.bookingStoragePath || confirmedBookingData?.storagePath || undefined);
+      // Upload booking confirmation file if present and user has an identity
+      let finalBookingUrl = (createGamePrefill as any)?.bookingConfirmationUrl || (confirmedBookingData?.storagePath ? previewUrl : undefined);
+      let finalStoragePath = (createGamePrefill as any)?.bookingStoragePath || confirmedBookingData?.storagePath;
 
       if (uploadedFile) {
         const targetUid = firebaseUser?.uid || currentUser?.id;
         if (targetUid && targetUid !== 'guest') {
           try {
             const uploadRes = await uploadBookingConfirmation(uploadedFile, targetUid);
+            finalBookingUrl = uploadRes.downloadUrl;
             finalStoragePath = uploadRes.storagePath;
-            newlyUploadedStoragePath = uploadRes.storagePath;
           } catch (uploadErr) {
             console.warn('Booking file storage upload warning:', uploadErr);
           }
         }
       }
 
+      const validatedSport = sport as SportType;
+      const validatedSkillLevel = skillLevel as SkillLevel;
+      const validatedMaxPlayers = Number(maxPlayers);
+      const validatedTotalCost = safeTotalCost;
+      const validatedPricePerPlayer = costSharingEnabled ? pricePerPlayer : 0;
+      const selectedLocation = mapLocation!;
+      const resolvedArea = (selectedLocation.area as KuwaitArea) || area || getNearestKuwaitLocation({
+        latitude: selectedLocation.latitude,
+        longitude: selectedLocation.longitude
+      }).area;
+
       if (createGamePrefill?.id) {
         await updateGame(createGamePrefill.id, {
           title: title.trim(),
-          sport,
+          sport: validatedSport,
           date,
           startTime,
           endTime,
           courtName: courtName.trim(),
-          area: (mapLocation.area as KuwaitArea) || area,
+          area: resolvedArea,
           address: address.trim(),
-          coordinates: mapLocation.coordinates,
-          latitude: mapLocation.latitude,
-          longitude: mapLocation.longitude,
-          locationLabel: mapLocation.locationLabel,
+          coordinates: selectedLocation.coordinates,
+          latitude: selectedLocation.latitude,
+          longitude: selectedLocation.longitude,
+          locationLabel: selectedLocation.locationLabel,
           isIndoor,
-          maxPlayers: Number(maxPlayers),
-          totalCourtCostKWD: Number(totalCourtCostKWD),
-          pricePerPlayerKWD: pricePerPlayer,
-          skillLevel,
+          maxPlayers: validatedMaxPlayers,
+          totalCourtCostKWD: validatedTotalCost,
+          confirmedVenueCostKWD: (attachedBookingRemoved && confirmedVenueCostKWD === undefined
+            ? null
+            : confirmedVenueCostKWD) as number | undefined,
+          pricePerPlayerKWD: validatedPricePerPlayer,
+          skillLevel: validatedSkillLevel,
           gender,
           visibility,
           description: description.trim() || undefined,
-          bookingConfirmationUrl: undefined,
-          bookingStoragePath: finalStoragePath,
+          bookingConfirmationUrl: attachedBookingRemoved ? (null as unknown as string) : finalBookingUrl,
+          bookingStoragePath: attachedBookingRemoved ? (null as unknown as string) : finalStoragePath,
           costSharing: {
             enabled: costSharingEnabled,
             methods: costSharingEnabled ? selectedCostSharingMethods : undefined,
             method: costSharingEnabled && selectedCostSharingMethods.length > 0 ? selectedCostSharingMethods[0] : undefined,
-            estimatedShare: costSharingEnabled ? pricePerPlayer : undefined,
+            estimatedShare: costSharingEnabled ? validatedPricePerPlayer : undefined,
             wamdPhoneNumber: formattedWamd
           }
         });
@@ -815,36 +830,37 @@ export const CreateGameModal: React.FC = () => {
       } else {
         await createGame({
           title: title.trim(),
-          sport,
+          sport: validatedSport,
           date,
           startTime,
           endTime,
           courtName: courtName.trim(),
-          area: (mapLocation.area as KuwaitArea) || area,
+          area: resolvedArea,
           address: address.trim(),
-          coordinates: mapLocation.coordinates,
-          latitude: mapLocation.latitude,
-          longitude: mapLocation.longitude,
-          locationLabel: mapLocation.locationLabel,
+          coordinates: selectedLocation.coordinates,
+          latitude: selectedLocation.latitude,
+          longitude: selectedLocation.longitude,
+          locationLabel: selectedLocation.locationLabel,
           isIndoor,
-          maxPlayers: Number(maxPlayers),
-          totalCourtCostKWD: Number(totalCourtCostKWD),
-          pricePerPlayerKWD: pricePerPlayer,
-          skillLevel,
+          maxPlayers: validatedMaxPlayers,
+          totalCourtCostKWD: validatedTotalCost,
+          confirmedVenueCostKWD,
+          pricePerPlayerKWD: validatedPricePerPlayer,
+          skillLevel: validatedSkillLevel,
           gender,
           visibility,
           status: 'Open',
           description: description.trim() || undefined,
           linkedBookingId: createGamePrefill?.linkedBookingId,
           bookingRef: createGamePrefill?.bookingRef,
-          bookingConfirmationUrl: undefined,
+          bookingConfirmationUrl: finalBookingUrl,
           bookingStoragePath: finalStoragePath,
           cancellationPolicy: 'Free cancellation up to 4 hours before kickoff.',
           costSharing: {
             enabled: costSharingEnabled,
             methods: costSharingEnabled ? selectedCostSharingMethods : undefined,
             method: costSharingEnabled && selectedCostSharingMethods.length > 0 ? selectedCostSharingMethods[0] : undefined,
-            estimatedShare: costSharingEnabled ? pricePerPlayer : undefined,
+            estimatedShare: costSharingEnabled ? validatedPricePerPlayer : undefined,
             wamdPhoneNumber: formattedWamd
           }
         });
@@ -854,10 +870,6 @@ export const CreateGameModal: React.FC = () => {
       setCreateGamePrefill(null);
       setCreateGameModalOpen(false);
     } catch (err: any) {
-      if (newlyUploadedStoragePath) {
-        // Clean up orphaned private booking file when game creation/update fails or is rejected
-        await deleteBookingConfirmation(newlyUploadedStoragePath).catch(() => {});
-      }
       if (isHostingLimitError(err)) {
         const nowSyncMs = Date.now() + (Number.isFinite(serverTimeOffsetMs) ? serverTimeOffsetMs : 0);
         setServerLimitBlock({
@@ -933,7 +945,7 @@ export const CreateGameModal: React.FC = () => {
         </div>
 
         {/* Form Body */}
-        <form onSubmit={handleSubmit} className="p-3.5 sm:p-6 overflow-y-auto space-y-4 sm:space-y-5">
+        <form onSubmit={handleSubmit} noValidate className="p-3.5 sm:p-6 overflow-y-auto space-y-4 sm:space-y-5">
           {/* Prominent Restriction Warning Banner */}
           {isRestricted && (
             <div 
@@ -996,26 +1008,38 @@ export const CreateGameModal: React.FC = () => {
             >
               {/* Game Title */}
               <div>
-                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
-                  {t('Game Name', 'اسم المباراة')} *
+                <label htmlFor="game-form-title" className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
+                  {t('Game Name', 'اسم المباراة')} <span className="text-rose-500">*</span>
                 </label>
                 <input 
                   id="game-form-title"
                   type="text"
                   required
+                  aria-invalid={Boolean(displayedErrors.title)}
+                  aria-describedby={displayedErrors.title ? 'game-form-error-title' : undefined}
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
                   placeholder={t('e.g. Friday Football Match', 'مثال: مباراة كرة قدم الجمعة')}
-                  className="w-full bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-[#22304E] focus:border-[#3A60AA] dark:focus:border-[#B9C9E0] rounded-xl px-4 py-2.5 text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none transition-colors"
+                  className={`w-full bg-slate-50 dark:bg-[#0B1120] border rounded-xl px-4 py-2.5 text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none transition-colors ${
+                    displayedErrors.title
+                      ? 'border-rose-400 dark:border-rose-600 focus:border-rose-500'
+                      : 'border-slate-200 dark:border-[#22304E] focus:border-[#3A60AA] dark:focus:border-[#B9C9E0]'
+                  }`}
                 />
+                {displayedErrors.title && (
+                  <p id="game-form-error-title" role="alert" className="mt-1 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{displayedErrors.title}</span>
+                  </p>
+                )}
               </div>
 
               {/* Sport & Skill Level */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
-                    <label className="text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
-                      {t('Sport', 'الرياضة')}
+                    <label htmlFor="game-form-sport" className="text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
+                      {t('Sport', 'الرياضة')} <span className="text-rose-500">*</span>
                     </label>
                     {lockedFields.sport && !isLinkedLi3ibBooking && (
                       <button
@@ -1029,15 +1053,22 @@ export const CreateGameModal: React.FC = () => {
                     )}
                   </div>
                   <select
+                    id="game-form-sport"
                     value={sport}
+                    required
+                    aria-invalid={Boolean(displayedErrors.sport)}
+                    aria-describedby={displayedErrors.sport ? 'game-form-error-sport' : undefined}
                     disabled={isLinkedLi3ibBooking || lockedFields.sport}
-                    onChange={(e) => setSport(e.target.value as SportType)}
+                    onChange={(e) => setSport(e.target.value as SportType | '')}
                     className={`w-full border rounded-xl px-3.5 py-2.5 text-sm focus:outline-none transition-colors ${
                       isLinkedLi3ibBooking || lockedFields.sport
                         ? 'bg-slate-100 dark:bg-[#1B253D] border-slate-200 dark:border-[#22304E] text-slate-500 cursor-not-allowed select-none'
-                        : 'bg-slate-50 dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] focus:border-[#3A60AA] dark:focus:border-[#B9C9E0] text-slate-900 dark:text-white'
+                        : displayedErrors.sport
+                          ? 'bg-slate-50 dark:bg-[#0B1120] border-rose-400 dark:border-rose-600 focus:border-rose-500 text-slate-900 dark:text-white'
+                          : 'bg-slate-50 dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] focus:border-[#3A60AA] dark:focus:border-[#B9C9E0] text-slate-900 dark:text-white'
                     }`}
                   >
+                    <option value="">{t('Select sport', 'اختر الرياضة')}</option>
                     <option value="Football">{t('Football', 'كرة القدم')}</option>
                     <option value="Padel">{t('Padel', 'بادل')}</option>
                     <option value="Basketball">{t('Basketball', 'كرة السلة')}</option>
@@ -1046,17 +1077,32 @@ export const CreateGameModal: React.FC = () => {
                     <option value="Badminton">{t('Badminton', 'ريشة طائرة')}</option>
                     <option value="Other">{t('Other', 'أخرى')}</option>
                   </select>
+                  {displayedErrors.sport && (
+                    <p id="game-form-error-sport" role="alert" className="mt-1 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{displayedErrors.sport}</span>
+                    </p>
+                  )}
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
-                    {t('Skill Level', 'المستوى الرياضي')}
+                  <label htmlFor="game-form-skill-level" className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
+                    {t('Skill Level', 'المستوى الرياضي')} <span className="text-rose-500">*</span>
                   </label>
                   <select
+                    id="game-form-skill-level"
                     value={skillLevel}
-                    onChange={(e) => setSkillLevel(e.target.value as SkillLevel)}
-                    className="w-full bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-[#22304E] focus:border-[#3A60AA] dark:focus:border-[#B9C9E0] rounded-xl px-3.5 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-none transition-colors"
+                    required
+                    aria-invalid={Boolean(displayedErrors.skillLevel)}
+                    aria-describedby={displayedErrors.skillLevel ? 'game-form-error-skillLevel' : undefined}
+                    onChange={(e) => setSkillLevel(e.target.value as SkillLevel | '')}
+                    className={`w-full bg-slate-50 dark:bg-[#0B1120] border rounded-xl px-3.5 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-none transition-colors ${
+                      displayedErrors.skillLevel
+                        ? 'border-rose-400 dark:border-rose-600 focus:border-rose-500'
+                        : 'border-slate-200 dark:border-[#22304E] focus:border-[#3A60AA] dark:focus:border-[#B9C9E0]'
+                    }`}
                   >
+                    <option value="">{t('Select skill level', 'اختر المستوى')}</option>
                     <option value="Beginner">{t('Beginner', 'مبتدئ')}</option>
                     <option value="Casual">{t('Casual', 'ودي / ترويحي')}</option>
                     <option value="Intermediate">{t('Intermediate', 'متوسط')}</option>
@@ -1064,6 +1110,12 @@ export const CreateGameModal: React.FC = () => {
                     <option value="Competitive">{t('Competitive', 'تنافسي عالي')}</option>
                     <option value="Any level">{t('Any level', 'جميع المستويات')}</option>
                   </select>
+                  {displayedErrors.skillLevel && (
+                    <p id="game-form-error-skillLevel" role="alert" className="mt-1 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{displayedErrors.skillLevel}</span>
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -1125,8 +1177,8 @@ export const CreateGameModal: React.FC = () => {
                 {/* Date Selector */}
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <label className="text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
-                      {t('Date', 'التاريخ')} *
+                    <label htmlFor="game-form-date" className="text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
+                      {t('Date', 'التاريخ')} <span className="text-rose-500">*</span>
                     </label>
                   </div>
 
@@ -1139,7 +1191,9 @@ export const CreateGameModal: React.FC = () => {
                     className={`h-11 flex items-center justify-between gap-2 px-3 rounded-xl border transition-colors ${
                       isDateTimeLocked
                         ? 'bg-slate-100 dark:bg-[#1B253D] border-slate-200 dark:border-[#22304E] text-slate-500 cursor-not-allowed select-none'
-                        : 'bg-slate-50 dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] hover:border-[#3A60AA] focus-within:border-[#3A60AA] cursor-pointer'
+                        : displayedErrors.date
+                          ? 'bg-slate-50 dark:bg-[#0B1120] border-rose-400 dark:border-rose-600 focus-within:border-rose-500 cursor-pointer'
+                          : 'bg-slate-50 dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] hover:border-[#3A60AA] focus-within:border-[#3A60AA] cursor-pointer'
                     }`}
                   >
                     <input 
@@ -1147,6 +1201,8 @@ export const CreateGameModal: React.FC = () => {
                       ref={dateInputRef}
                       type="date"
                       required
+                      aria-invalid={Boolean(displayedErrors.date)}
+                      aria-describedby={displayedErrors.date ? 'game-form-error-date' : undefined}
                       value={date}
                       disabled={isDateTimeLocked}
                       onChange={(e) => {
@@ -1174,6 +1230,12 @@ export const CreateGameModal: React.FC = () => {
                       <Calendar className="w-4 h-4 text-[#3A60AA] dark:text-[#B9C9E0]" />
                     </button>
                   </div>
+                  {displayedErrors.date && (
+                    <p id="game-form-error-date" role="alert" className="mt-1 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{displayedErrors.date}</span>
+                    </p>
+                  )}
                 </div>
 
                 {/* Side-by-side Start & End Times */}
@@ -1182,7 +1244,7 @@ export const CreateGameModal: React.FC = () => {
                   <div>
                     <div className="flex items-center justify-between mb-1">
                       <label className="text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
-                        {t('Start Time', 'البداية')} *
+                        {t('Start Time', 'البداية')} <span className="text-rose-500">*</span>
                       </label>
                     </div>
 
@@ -1195,12 +1257,18 @@ export const CreateGameModal: React.FC = () => {
                       className={`h-11 flex items-center justify-between gap-1.5 px-3 rounded-xl border transition-colors ${
                         isDateTimeLocked
                           ? 'bg-slate-100 dark:bg-[#1B253D] border-slate-200 dark:border-[#22304E] text-slate-500 cursor-not-allowed select-none'
-                          : 'bg-slate-50 dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] hover:border-[#3A60AA] focus-within:border-[#3A60AA] cursor-pointer'
+                          : displayedErrors.startTime
+                            ? 'bg-slate-50 dark:bg-[#0B1120] border-rose-400 dark:border-rose-600 focus-within:border-rose-500 cursor-pointer'
+                            : 'bg-slate-50 dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] hover:border-[#3A60AA] focus-within:border-[#3A60AA] cursor-pointer'
                       }`}
                     >
                       <div className="flex flex-col min-w-0 flex-1">
-                        <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
-                          {formatTime12Hour(startTime, language)}
+                        <span className={`text-xs sm:text-sm truncate ${
+                          startTime
+                            ? 'font-bold text-slate-900 dark:text-white'
+                            : 'font-medium text-slate-400 dark:text-slate-500'
+                        }`}>
+                          {startTime ? formatTime12Hour(startTime, language) : t('Select start time', 'اختر وقت البدء')}
                         </span>
                         {!isDateTimeLocked && (
                           <span className="text-[10px] text-slate-400 dark:text-slate-500 font-normal truncate">
@@ -1208,6 +1276,7 @@ export const CreateGameModal: React.FC = () => {
                           </span>
                         )}
                         <input 
+                          id="game-form-start-time"
                           ref={startTimeInputRef}
                           type="time"
                           required
@@ -1235,13 +1304,19 @@ export const CreateGameModal: React.FC = () => {
                         <Clock className="w-4 h-4 text-[#3A60AA] dark:text-[#B9C9E0]" />
                       </button>
                     </div>
+                    {displayedErrors.startTime && (
+                      <p id="game-form-error-startTime" role="alert" className="mt-1 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                        <span>{displayedErrors.startTime}</span>
+                      </p>
+                    )}
                   </div>
 
                   {/* End Time */}
                   <div>
                     <div className="flex items-center justify-between mb-1">
                       <label className="text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
-                        {t('End Time', 'النهاية')} *
+                        {t('End Time', 'النهاية')} <span className="text-rose-500">*</span>
                       </label>
                     </div>
 
@@ -1254,12 +1329,18 @@ export const CreateGameModal: React.FC = () => {
                       className={`h-11 flex items-center justify-between gap-1.5 px-3 rounded-xl border transition-colors ${
                         isDateTimeLocked
                           ? 'bg-slate-100 dark:bg-[#1B253D] border-slate-200 dark:border-[#22304E] text-slate-500 cursor-not-allowed select-none'
-                          : 'bg-slate-50 dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] hover:border-[#3A60AA] focus-within:border-[#3A60AA] cursor-pointer'
+                          : displayedErrors.endTime
+                            ? 'bg-slate-50 dark:bg-[#0B1120] border-rose-400 dark:border-rose-600 focus-within:border-rose-500 cursor-pointer'
+                            : 'bg-slate-50 dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] hover:border-[#3A60AA] focus-within:border-[#3A60AA] cursor-pointer'
                       }`}
                     >
                       <div className="flex flex-col min-w-0 flex-1">
-                        <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
-                          {formatTime12Hour(endTime, language)}
+                        <span className={`text-xs sm:text-sm truncate ${
+                          endTime
+                            ? 'font-bold text-slate-900 dark:text-white'
+                            : 'font-medium text-slate-400 dark:text-slate-500'
+                        }`}>
+                          {endTime ? formatTime12Hour(endTime, language) : t('Select end time', 'اختر وقت النهاية')}
                         </span>
                         {!isDateTimeLocked && (
                           <span className="text-[10px] text-slate-400 dark:text-slate-500 font-normal truncate">
@@ -1267,6 +1348,7 @@ export const CreateGameModal: React.FC = () => {
                           </span>
                         )}
                         <input 
+                          id="game-form-end-time"
                           ref={endTimeInputRef}
                           type="time"
                           required
@@ -1294,6 +1376,12 @@ export const CreateGameModal: React.FC = () => {
                         <Clock className="w-4 h-4 text-[#3A60AA] dark:text-[#B9C9E0]" />
                       </button>
                     </div>
+                    {displayedErrors.endTime && (
+                      <p id="game-form-error-endTime" role="alert" className="mt-1 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                        <span>{displayedErrors.endTime}</span>
+                      </p>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1338,8 +1426,8 @@ export const CreateGameModal: React.FC = () => {
             >
               <div>
                 <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
-                    {t('Court / Venue', 'اسم الملعب / المرفق')} *
+                  <label htmlFor="game-form-court-name" className="text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
+                    {t('Court / Venue', 'اسم الملعب / المرفق')} <span className="text-rose-500">*</span>
                   </label>
                   {lockedFields.courtName && !isLinkedLi3ibBooking && (
                     <button
@@ -1356,6 +1444,8 @@ export const CreateGameModal: React.FC = () => {
                   id="game-form-court-name"
                   type="text"
                   required
+                  aria-invalid={Boolean(displayedErrors.courtName)}
+                  aria-describedby={displayedErrors.courtName ? 'game-form-error-courtName' : undefined}
                   disabled={isLinkedLi3ibBooking || lockedFields.courtName}
                   value={courtName}
                   onChange={(e) => setCourtName(e.target.value)}
@@ -1363,21 +1453,33 @@ export const CreateGameModal: React.FC = () => {
                   className={`w-full border rounded-xl px-4 py-2.5 text-sm focus:outline-none transition-colors ${
                     isLinkedLi3ibBooking || lockedFields.courtName
                       ? 'bg-slate-100 dark:bg-[#1B253D] border-slate-200 dark:border-[#22304E] text-slate-500 cursor-not-allowed select-none'
-                      : 'bg-slate-50 dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] text-slate-900 dark:text-white focus:border-[#3A60AA] dark:focus:border-[#B9C9E0]'
+                      : displayedErrors.courtName
+                        ? 'bg-slate-50 dark:bg-[#0B1120] border-rose-400 dark:border-rose-600 focus:border-rose-500 text-slate-900 dark:text-white'
+                        : 'bg-slate-50 dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] text-slate-900 dark:text-white focus:border-[#3A60AA] dark:focus:border-[#B9C9E0]'
                   }`}
                 />
+                {displayedErrors.courtName && (
+                  <p id="game-form-error-courtName" role="alert" className="mt-1 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{displayedErrors.courtName}</span>
+                  </p>
+                )}
               </div>
 
               {/* Interactive Google Map Location Picker */}
               <MapLocationPicker
-                value={{
-                  coordinates: mapLocation.coordinates,
-                  latitude: mapLocation.latitude,
-                  longitude: mapLocation.longitude,
-                  area: mapLocation.area,
-                  address: address,
-                  locationLabel: mapLocation.locationLabel
-                }}
+                value={
+                  mapLocation
+                    ? {
+                        coordinates: mapLocation.coordinates,
+                        latitude: mapLocation.latitude,
+                        longitude: mapLocation.longitude,
+                        area: mapLocation.area,
+                        address: address,
+                        locationLabel: mapLocation.locationLabel
+                      }
+                    : null
+                }
                 onChange={(newLoc) => {
                   if (!isLinkedLi3ibBooking) {
                     setMapLocation(newLoc);
@@ -1386,6 +1488,7 @@ export const CreateGameModal: React.FC = () => {
                 }}
                 isLocked={isLinkedLi3ibBooking}
                 venueName={courtName}
+                error={displayedErrors.mapLocation}
               />
 
               {/* Street Address / Landmark (Optional, starts empty for new games) */}
@@ -1449,18 +1552,40 @@ export const CreateGameModal: React.FC = () => {
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
                 {/* Max Players */}
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
-                    {t('Max Players', 'العدد الأقصى للاعبين')}
+                  <label htmlFor="game-form-max-players" className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
+                    {t('Max Players', 'العدد الأقصى للاعبين')} <span className="text-rose-500">*</span>
                   </label>
                   <input 
                     id="game-form-max-players"
                     type="number"
                     min="2"
                     max="30"
+                    required
+                    aria-invalid={Boolean(displayedErrors.maxPlayers)}
+                    aria-describedby={displayedErrors.maxPlayers ? 'game-form-error-maxPlayers' : undefined}
                     value={maxPlayers}
-                    onChange={(e) => setMaxPlayers(parseInt(e.target.value) || 2)}
-                    className="w-full bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-[#22304E] rounded-xl px-3.5 py-2.5 text-sm font-bold text-slate-900 dark:text-white focus:outline-none focus:border-[#3A60AA] dark:focus:border-[#B9C9E0]"
+                    placeholder={t('Select players (2-30)', 'اختر العدد (2-30)')}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      if (raw === '') {
+                        setMaxPlayers('');
+                      } else {
+                        const parsed = parseInt(raw, 10);
+                        setMaxPlayers(Number.isNaN(parsed) ? '' : parsed);
+                      }
+                    }}
+                    className={`w-full bg-slate-50 dark:bg-[#0B1120] border rounded-xl px-3.5 py-2.5 text-sm font-bold text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none ${
+                      displayedErrors.maxPlayers
+                        ? 'border-rose-400 dark:border-rose-600 focus:border-rose-500'
+                        : 'border-slate-200 dark:border-[#22304E] focus:border-[#3A60AA] dark:focus:border-[#B9C9E0]'
+                    }`}
                   />
+                  {displayedErrors.maxPlayers && (
+                    <p id="game-form-error-maxPlayers" role="alert" className="mt-1 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{displayedErrors.maxPlayers}</span>
+                    </p>
+                  )}
                 </div>
 
                 {/* Gender Preference */}
@@ -1630,7 +1755,7 @@ export const CreateGameModal: React.FC = () => {
                 />
 
                 {/* Upload Zone / Button */}
-                {!uploadedFile && !previewUrl && !hasStoredBookingAttachment && !isExtracting && (
+                {!uploadedFile && !previewUrl && !isExtracting && (
                   <div
                     onClick={() => fileInputRef.current?.click()}
                     onDragOver={(e) => e.preventDefault()}
@@ -1651,7 +1776,7 @@ export const CreateGameModal: React.FC = () => {
                       {t('Click or drag booking confirmation here', 'انقر أو اسحب تأكيد الحجز هنا')}
                     </p>
                     <p className="text-[10px] text-slate-500 dark:text-[#B9C9E0]/70">
-                      {t('JPG, PNG, WebP or PDF (Max 5MB)', 'JPG, PNG, WebP أو PDF (الحد الأقصى 5 ميجابايت)')}
+                      {t('JPG, PNG, WebP or PDF (Max 10MB)', 'JPG, PNG, WebP أو PDF (الحد الأقصى 10 ميجابايت)')}
                     </p>
                   </div>
                 )}
@@ -1672,10 +1797,10 @@ export const CreateGameModal: React.FC = () => {
                 )}
 
                 {/* Uploaded Confirmation Preview & Controls */}
-                {(uploadedFile || previewUrl || hasStoredBookingAttachment) && !isExtracting && (
+                {(uploadedFile || previewUrl) && !isExtracting && (
                   <div className="p-3 rounded-xl bg-white dark:bg-[#06135B] border border-[#B9C9E0] dark:border-[#1F3590] flex items-center justify-between gap-3">
                     <div className="flex items-center gap-2.5 min-w-0">
-                      {previewUrl && isSafeBookingPreviewUrl(previewUrl) ? (
+                      {previewUrl ? (
                         <img
                           src={previewUrl}
                           alt="Booking Confirmation Preview"
@@ -1798,9 +1923,40 @@ export const CreateGameModal: React.FC = () => {
                   </div>
                 </div>
 
+                {/* Confirmed Venue Cost Banner or Manual Cost Notice */}
+                {confirmedVenueCostKWD !== undefined ? (
+                  <div
+                    data-testid="confirmed-venue-cost-banner"
+                    className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/80 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="flex items-center gap-1.5 text-emerald-800 dark:text-emerald-200 font-semibold">
+                      <ShieldCheck className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                      <span>
+                        {t('Confirmed Venue Cost (Max Limit):', 'تكلفة الملعب المؤكدة (الحد الأقصى):')}
+                      </span>
+                    </div>
+                    <span className="font-bold text-emerald-900 dark:text-emerald-100 shrink-0">
+                      {confirmedVenueCostKWD.toFixed(3)} {t('KWD', 'د.ك')}
+                    </span>
+                  </div>
+                ) : (
+                  <div
+                    data-testid="no-confirmed-venue-cost-notice"
+                    className="p-2.5 rounded-xl bg-slate-100 dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E] flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300"
+                  >
+                    <Info className="w-3.5 h-3.5 shrink-0 text-[#3A60AA] dark:text-[#B9C9E0]" />
+                    <span>
+                      {t(
+                        'No confirmed venue cost available. Enter the agreed total court cost if splitting with players.',
+                        'لا توجد تكلفة ملعب مؤكدة متاحة. أدخل التكلفة المتفق عليها إذا أردت تقاسمها مع اللاعبين.'
+                      )}
+                    </span>
+                  </div>
+                )}
+
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    <label htmlFor="game-form-total-cost" className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
                       {t('Total Court Cost (KWD)', 'إجمالي تكلفة الملعب (د.ك)')}
                     </label>
                     {lockedFields.totalCourtCostKWD && !isLinkedLi3ibBooking && (
@@ -1815,18 +1971,38 @@ export const CreateGameModal: React.FC = () => {
                     )}
                   </div>
                   <input 
+                    id="game-form-total-cost"
                     type="number"
                     step="0.500"
                     min="0"
+                    aria-invalid={Boolean(displayedErrors.totalCourtCostKWD)}
+                    aria-describedby={displayedErrors.totalCourtCostKWD ? 'game-form-error-totalCourtCostKWD' : undefined}
                     disabled={isLinkedLi3ibBooking || lockedFields.totalCourtCostKWD}
                     value={totalCourtCostKWD}
-                    onChange={(e) => setTotalCourtCostKWD(parseFloat(e.target.value) || 0)}
+                    placeholder="0.000"
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      if (raw === '') {
+                        setTotalCourtCostKWD('');
+                      } else {
+                        const parsed = parseFloat(raw);
+                        setTotalCourtCostKWD(Number.isNaN(parsed) ? '' : parsed);
+                      }
+                    }}
                     className={`w-full rounded-xl px-3 py-2 text-sm font-bold focus:outline-none ${
                       isLinkedLi3ibBooking || lockedFields.totalCourtCostKWD
                         ? 'bg-slate-100 dark:bg-[#1B253D] border border-slate-200 dark:border-[#22304E] text-slate-500 cursor-not-allowed select-none'
-                        : 'bg-white dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E] text-slate-900 dark:text-white focus:outline-none focus:border-[#3A60AA] dark:focus:border-[#B9C9E0]'
+                        : displayedErrors.totalCourtCostKWD
+                          ? 'bg-white dark:bg-[#131C31] border border-rose-400 dark:border-rose-600 text-slate-900 dark:text-white focus:border-rose-500'
+                          : 'bg-white dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E] text-slate-900 dark:text-white focus:outline-none focus:border-[#3A60AA] dark:focus:border-[#B9C9E0]'
                     }`}
                   />
+                  {displayedErrors.totalCourtCostKWD && (
+                    <p id="game-form-error-totalCourtCostKWD" role="alert" className="mt-1.5 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{displayedErrors.totalCourtCostKWD}</span>
+                    </p>
+                  )}
                 </div>
 
                 {/* Split the cost with players Toggle */}
@@ -1968,11 +2144,23 @@ export const CreateGameModal: React.FC = () => {
                           <input
                             id="game-form-wamd-phone"
                             type="tel"
+                            aria-invalid={Boolean(displayedErrors.wamdPhoneNumber)}
+                            aria-describedby={displayedErrors.wamdPhoneNumber ? 'game-form-error-wamdPhoneNumber' : undefined}
                             value={wamdPhoneNumber}
                             onChange={(e) => setWamdPhoneNumber(e.target.value)}
                             placeholder={t('+965 XXXXXXXX or 8-digit mobile', '+965 XXXXXXXX أو رقم من 8 خانات')}
-                            className="w-full bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-[#22304E] rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-[#3A60AA] dark:focus:border-[#B9C9E0]"
+                            className={`w-full bg-slate-50 dark:bg-[#0B1120] border rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none ${
+                              displayedErrors.wamdPhoneNumber
+                                ? 'border-rose-400 dark:border-rose-600 focus:border-rose-500'
+                                : 'border-slate-200 dark:border-[#22304E] focus:border-[#3A60AA] dark:focus:border-[#B9C9E0]'
+                            }`}
                           />
+                          {displayedErrors.wamdPhoneNumber && (
+                            <p id="game-form-error-wamdPhoneNumber" role="alert" className="text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                              <span>{displayedErrors.wamdPhoneNumber}</span>
+                            </p>
+                          )}
                           <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-snug">
                             {t(
                               'Enter the Kuwait mobile number linked to your bank account for receiving WAMD transfers. Visible only to joined participants.',
@@ -1982,25 +2170,32 @@ export const CreateGameModal: React.FC = () => {
                         </div>
                       )}
 
-                      {selectedCostSharingMethods.length === 0 && (
-                        <p className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold flex items-center gap-1 mt-1">
+                      {(selectedCostSharingMethods.length === 0 || displayedErrors.costSharingMethods) && (
+                        <p id="game-form-error-costSharingMethods" role="alert" className="text-[11px] text-rose-600 dark:text-rose-400 font-semibold flex items-center gap-1 mt-1">
                           <ShieldAlert className="w-3.5 h-3.5" />
-                          {t('Please select at least one method.', 'يرجى اختيار طريقة دفع واحدة على الأقل.')}
+                          {displayedErrors.costSharingMethods || t('Please select at least one method.', 'يرجى اختيار طريقة دفع واحدة على الأقل.')}
                         </p>
                       )}
 
-                      {/* Estimated Share per player clearly labelled as estimate */}
-                      <div className="bg-slate-100 dark:bg-[#1B253D] border border-slate-200 dark:border-[#22304E] rounded-xl p-3 flex items-center justify-between">
+                      {/* Estimated Share per player clearly labelled as estimate (floored) */}
+                      <div className="bg-slate-100 dark:bg-[#1B253D] border border-slate-200 dark:border-[#22304E] rounded-xl p-3 flex items-center justify-between gap-2">
                         <div>
                           <span className="text-[10px] uppercase font-bold text-[#3A60AA] dark:text-[#B9C9E0] block">
                             {t('Estimated Share per Player (Estimate)', 'الحصة التقديرية لكل لاعب (تقديري)')}
                           </span>
-                          <span className="text-[10px] text-slate-500 dark:text-slate-400">
-                            {t('Formula:', 'المعادلة:')} {totalCourtCostKWD.toFixed(3)} {t('KWD', 'د.ك')} ÷ {maxPlayers} {t('players', 'لاعبين')}
+                          <span className="text-[10px] text-slate-500 dark:text-slate-400 block">
+                            {numericMaxPlayers > 0
+                              ? `${t('Formula:', 'المعادلة:')} ${safeTotalCost.toFixed(3)} ${t('KWD', 'د.ك')} ÷ ${numericMaxPlayers} ${t('players', 'لاعبين')}`
+                              : t('Select Max Players to calculate share', 'حدد العدد الأقصى للاعبين لحساب الحصة')}
                           </span>
+                          {numericMaxPlayers > 0 && (
+                            <span className="text-[10px] text-slate-500 dark:text-slate-400 block">
+                              {t('Max collected:', 'إجمالي المحصل بحد أقصى:')} {(pricePerPlayer * numericMaxPlayers).toFixed(3)} {t('KWD', 'د.ك')}
+                            </span>
+                          )}
                         </div>
-                        <div className="flex items-baseline gap-1 text-end">
-                          <span className="text-lg font-bold text-slate-900 dark:text-white">{pricePerPlayer.toFixed(3)}</span>
+                        <div className="flex items-baseline gap-1 text-end shrink-0">
+                          <span data-testid="estimated-share-value" className="text-lg font-bold text-slate-900 dark:text-white">{pricePerPlayer.toFixed(3)}</span>
                           <span className="text-xs font-bold text-[#3A60AA] dark:text-[#B9C9E0]">{t('KWD', 'د.ك')}</span>
                         </div>
                       </div>
@@ -2163,10 +2358,11 @@ export const CreateGameModal: React.FC = () => {
                   {t('Sport', 'الرياضة')}
                 </label>
                 <select
-                  value={reviewFormData.sport || 'Football'}
-                  onChange={(e) => setReviewFormData({ ...reviewFormData, sport: e.target.value as SportType })}
+                  value={reviewFormData.sport || ''}
+                  onChange={(e) => setReviewFormData({ ...reviewFormData, sport: (e.target.value || null) as SportType | null })}
                   className="w-full bg-slate-50 dark:bg-[#0B1120] border border-[#B9C9E0] dark:border-[#1F3590] rounded-lg px-3 py-2 text-slate-900 dark:text-white focus:outline-none"
                 >
+                  <option value="">{t('Select sport', 'اختر الرياضة')}</option>
                   <option value="Football">{t('Football', 'كرة القدم')}</option>
                   <option value="Padel">{t('Padel', 'بادل')}</option>
                   <option value="Basketball">{t('Basketball', 'كرة السلة')}</option>
@@ -2241,16 +2437,29 @@ export const CreateGameModal: React.FC = () => {
                   />
                 </div>
                 <div>
-                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                    {t('Court Cost (KWD)', 'التكلفة (د.ك)')}
-                  </label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block font-bold text-slate-700 dark:text-slate-300">
+                      {t('Court Cost (KWD)', 'التكلفة (د.ك)')}
+                    </label>
+                    {serverVerifiedBookingCostKWD !== undefined && (
+                      <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                        {t('Verified:', 'مؤكد:')} {serverVerifiedBookingCostKWD.toFixed(3)}
+                      </span>
+                    )}
+                  </div>
                   <input
                     type="number"
                     step="0.500"
                     min="0"
                     value={reviewFormData.totalPriceKWD ?? ''}
-                    onChange={(e) => setReviewFormData({ ...reviewFormData, totalPriceKWD: parseFloat(e.target.value) || 0 })}
-                    placeholder="15.000"
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setReviewFormData({
+                        ...reviewFormData,
+                        totalPriceKWD: raw === '' ? null : (Number.isNaN(parseFloat(raw)) ? null : parseFloat(raw))
+                      });
+                    }}
+                    placeholder="0.000"
                     className="w-full bg-slate-50 dark:bg-[#0B1120] border border-[#B9C9E0] dark:border-[#1F3590] rounded-lg px-3 py-2 text-slate-900 dark:text-white focus:outline-none"
                   />
                 </div>

@@ -535,3 +535,15 @@ export function sanitizeRenderableImageUrl(
   }
   return isSafeVenueImageUrl(rawUrl) ? String(rawUrl).trim() : fallback;
 }
+
+/**
+ * Sanitizes an avatar URL before persisting to Firestore documents.
+ * firestore.rules rejects `data:` URIs (including DEFAULT_GUEST_AVATAR) on `/users/{uid}`.
+ * Returns `''` for empty, DEFAULT_GUEST_AVATAR, `data:`, or unsafe URLs; otherwise returns the trimmed URL.
+ */
+export function sanitizePersistedAvatarUrl(rawUrl: unknown): string {
+  if (typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed === DEFAULT_GUEST_AVATAR || /^data:/i.test(trimmed)) return '';
+  return isSafeProfileImageUrl(trimmed) ? trimmed : '';
+}

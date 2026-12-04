@@ -576,6 +576,8 @@ describe('SEC-01: Client Lifecycle & Admin Moderation Integration', () => {
           courtName: 'Salmiya Court 1',
           area: 'Salmiya',
           address: 'Salmiya Block 4',
+          latitude: 29.3333,
+          longitude: 48.0772,
           isIndoor: true,
           maxPlayers: 4,
           totalCourtCostKWD: 12,
@@ -620,7 +622,7 @@ describe('SEC-01: Client Lifecycle & Admin Moderation Integration', () => {
         privacy: { showAge: true, showPhone: false, allowDirectInvites: true }
       },
       {
-        userId: 'u1',
+        uid: 'u1',
         isBanned: true,
         banReason: 'Admin note',
         canOrganize: false,

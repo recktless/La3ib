@@ -313,6 +313,9 @@ describe('SEC-02: Client Service Guards & Atomic Idempotent Auto-Completion', ()
 
     const baseGameInput = {
       address: 'Salmiya Block 4',
+      latitude: 29.3333,
+      longitude: 48.0772,
+      coordinates: { x: 68, y: 44 },
       isIndoor: false,
       totalCourtCostKWD: 20,
       pricePerPlayerKWD: 2,

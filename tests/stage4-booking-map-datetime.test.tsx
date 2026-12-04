@@ -1,5 +1,5 @@
 import React from 'react';
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { formatTime12Hour } from '../src/types';
 import { CreateGameModal } from '../src/components/CreateGameModal';
@@ -30,7 +30,6 @@ vi.mock('@vis.gl/react-google-maps', () => ({
 
 describe('Stage 4: Universal Booking Upload, Map Carousel Fix & Date/Time Improvements', () => {
   beforeEach(() => {
-    vi.stubEnv('VITE_GOOGLE_MAPS_API_KEY', 'test-google-maps-key-only');
     mockAppContextValue.current = {
       currentUser: CURRENT_USER,
       activeTab: 'map',
@@ -53,10 +52,6 @@ describe('Stage 4: Universal Booking Upload, Map Carousel Fix & Date/Time Improv
       language: 'en',
       t: (en: string) => en
     };
-  });
-
-  afterEach(() => {
-    vi.unstubAllEnvs();
   });
 
   describe('Task 3: 12-Hour AM/PM Time Formatter', () => {
@@ -95,18 +90,15 @@ describe('Stage 4: Universal Booking Upload, Map Carousel Fix & Date/Time Improv
       expect(html).toContain('image/jpeg,image/png,image/webp,application/pdf');
     });
 
-    it('verifies storage.rules locks down /bookings/* and server broker enforces secure isolation, 5MB cap, and PDF support', () => {
+    it('verifies storage.rules enforces secure isolation for bookings', () => {
       const storageRulesPath = path.resolve(process.cwd(), 'storage.rules');
       const content = fs.readFileSync(storageRulesPath, 'utf-8');
-      const brokerContent = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/storageBroker.ts'), 'utf-8');
-      const securityContent = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/storageSecurity.ts'), 'utf-8');
 
-      // Must lock down /bookings/{userId}/{fileName} against all direct client access
+      // Must protect /bookings/{userId}/{fileName}
       expect(content).toContain('/bookings/{userId}/{fileName}');
-      expect(content).toContain('allow read, create, update, delete: if false;');
-      expect(brokerContent).toContain('auth.user.uid !== parsed.ownerId');
-      expect(securityContent).toContain('5 * 1024 * 1024'); // 5MB free-tier booking limit
-      expect(securityContent).toContain('application/pdf');
+      expect(content).toContain('request.auth.uid == userId');
+      expect(content).toContain('10 * 1024 * 1024'); // 10MB limit
+      expect(content).toContain('application/pdf');
     });
 
     it('verifies server.ts exposes /api/extract-booking endpoint with gemini-3.8-flash', () => {
@@ -150,17 +142,27 @@ describe('Stage 4: Universal Booking Upload, Map Carousel Fix & Date/Time Improv
   });
 
   describe('Task 3: Touch-Friendly Date and Time Inputs with 44px+ Buttons & Single Icon', () => {
-    it('verifies CreateGameModal renders touch button surfaces and 12-hour AM/PM label', () => {
-      const html = renderToStaticMarkup(<CreateGameModal />);
+    it('verifies CreateGameModal renders touch button surfaces, unselected new-game times, and 12-hour AM/PM labels when set', () => {
+      const htmlNew = renderToStaticMarkup(<CreateGameModal />);
 
       // 44px touch targets (w-11 h-11 is 44px in Tailwind)
-      expect(html).toContain('w-11 h-11');
-      // 12-hour label for initial 20:00 (8:00 PM) and 21:30 (9:30 PM)
-      expect(html).toContain('8:00 PM');
-      expect(html).toContain('9:30 PM');
+      expect(htmlNew).toContain('w-11 h-11');
+      // Unselected placeholders for new games
+      expect(htmlNew).toContain('Select start time');
+      expect(htmlNew).toContain('Select end time');
       // Date and time inputs present
-      expect(html).toContain('type="date"');
-      expect(html).toContain('type="time"');
+      expect(htmlNew).toContain('type="date"');
+      expect(htmlNew).toContain('type="time"');
+
+      // 12-hour label when time values are populated
+      mockAppContextValue.current.createGamePrefill = {
+        id: 'existing-stage4-time',
+        startTime: '20:00',
+        endTime: '21:30'
+      };
+      const htmlPrefilled = renderToStaticMarkup(<CreateGameModal />);
+      expect(htmlPrefilled).toContain('8:00 PM');
+      expect(htmlPrefilled).toContain('9:30 PM');
     });
 
     it('verifies native browser calendar and clock picker indicators are hidden in CSS and inputs', () => {

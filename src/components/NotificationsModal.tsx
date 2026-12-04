@@ -15,7 +15,7 @@ import {
   Mail, 
   AlertCircle 
 } from 'lucide-react';
-import { AppNotification } from '../types';
+import { AppNotification, handleAvatarImageError } from '../types';
 import { getGameFromFirestore } from '../lib/firebase';
 
 const missingGamesCache = new Set<string>();
@@ -213,9 +213,7 @@ export const NotificationsModal: React.FC = () => {
                       <img 
                         src={notif.actorPhotoURL} 
                         alt={notif.actorName || t('Former Athlete', 'لاعب سابق')}
-                        onError={(e) => {
-                          (e.target as HTMLElement).style.display = 'none';
-                        }}
+                        onError={handleAvatarImageError}
                         className="w-10 h-10 rounded-full object-cover ring-1 ring-slate-200 dark:ring-slate-700"
                       />
                     ) : (

@@ -69,7 +69,7 @@ describe('Game Lifecycle Restrictions, Discovery Cleanup & Admin Username Editin
     vi.clearAllMocks();
     _setTestDbInstance({} as any);
     _setTestAuthInstance({
-      currentUser: { uid: 'admin-123', email: 'khalidalami5555@gmail.com' }
+      currentUser: { uid: 'admin-123', email: 'khalidalami5555@gmail.com', emailVerified: true }
     } as any);
   });
 
@@ -108,7 +108,7 @@ describe('Game Lifecycle Restrictions, Discovery Cleanup & Admin Username Editin
 
     it('identifies future games as not expired', () => {
       const futureGame = {
-        date: '2026-12-01',
+        date: '2099-12-01',
         startTime: '18:00',
         endTime: '20:00',
         status: 'Open'
@@ -118,7 +118,7 @@ describe('Game Lifecycle Restrictions, Discovery Cleanup & Admin Username Editin
 
     it('considers Completed or Cancelled games as expired for discovery purposes', () => {
       const completedGame = {
-        date: '2026-12-01',
+        date: '2099-12-01',
         startTime: '18:00',
         endTime: '20:00',
         status: 'Completed'
@@ -126,7 +126,7 @@ describe('Game Lifecycle Restrictions, Discovery Cleanup & Admin Username Editin
       expect(isGameExpiredKuwait(completedGame)).toBe(true);
 
       const cancelledGame = {
-        date: '2026-12-01',
+        date: '2099-12-01',
         startTime: '18:00',
         endTime: '20:00',
         status: 'Cancelled'
@@ -521,7 +521,7 @@ describe('Game Lifecycle Restrictions, Discovery Cleanup & Admin Username Editin
         exists: () => true,
         data: () => ({
           status: 'Open',
-          date: '2026-12-15',
+          date: '2099-12-15',
           startTime: '19:00',
           endTime: '21:00',
           participants: [],

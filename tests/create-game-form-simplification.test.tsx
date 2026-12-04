@@ -145,26 +145,40 @@ describe('La3ib — Create a Game Form Simplification', () => {
   });
 
   describe('3. Compact Date & Time Layout', () => {
-    it('uses responsive grid layout and preserves 12-hour format and 44px touch targets', () => {
+    it('uses responsive grid layout, leaves new game times unselected, and preserves 12-hour format when set', () => {
       mockAppContextValue.current.createGamePrefill = null;
-      const html = renderToStaticMarkup(<CreateGameModal />);
+      const htmlNew = renderToStaticMarkup(<CreateGameModal />);
 
-      const sectionDateTime = html.substring(
-        html.indexOf('id="section-datetime-content"'),
-        html.indexOf('id="section-location-content"')
+      const sectionDateTimeNew = htmlNew.substring(
+        htmlNew.indexOf('id="section-datetime-content"'),
+        htmlNew.indexOf('id="section-location-content"')
       );
 
       // Side-by-side grid container
-      expect(sectionDateTime).toContain('grid grid-cols-1 md:grid-cols-2 gap-3');
-      // 12-hour formatted labels
-      expect(sectionDateTime).toContain('8:00 PM');
-      expect(sectionDateTime).toContain('9:30 PM');
+      expect(sectionDateTimeNew).toContain('grid grid-cols-1 md:grid-cols-2 gap-3');
+      // Unselected placeholders on new games (no automatic defaults)
+      expect(sectionDateTimeNew).toContain('Select start time');
+      expect(sectionDateTimeNew).toContain('Select end time');
       // 44px+ touch targets
-      expect(sectionDateTime).toContain('w-11 h-11');
+      expect(sectionDateTimeNew).toContain('w-11 h-11');
       // Clock and Calendar picker buttons with accessibility labels
-      expect(sectionDateTime).toContain('Open date picker');
-      expect(sectionDateTime).toContain('Open start time picker');
-      expect(sectionDateTime).toContain('Open end time picker');
+      expect(sectionDateTimeNew).toContain('Open date picker');
+      expect(sectionDateTimeNew).toContain('Open start time picker');
+      expect(sectionDateTimeNew).toContain('Open end time picker');
+
+      // 12-hour formatted labels when existing game / prefill has times
+      mockAppContextValue.current.createGamePrefill = {
+        id: 'existing-time-1',
+        startTime: '20:00',
+        endTime: '21:30'
+      };
+      const htmlPrefilled = renderToStaticMarkup(<CreateGameModal />);
+      const sectionDateTimePrefilled = htmlPrefilled.substring(
+        htmlPrefilled.indexOf('id="section-datetime-content"'),
+        htmlPrefilled.indexOf('id="section-location-content"')
+      );
+      expect(sectionDateTimePrefilled).toContain('8:00 PM');
+      expect(sectionDateTimePrefilled).toContain('9:30 PM');
     });
   });
 

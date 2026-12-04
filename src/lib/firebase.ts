@@ -46,13 +46,16 @@ import {
 } from 'firebase/firestore';
 import { 
   getStorage, 
+  ref, 
+  uploadBytes, 
+  getDownloadURL,
+  deleteObject,
   type FirebaseStorage 
 } from 'firebase/storage';
 import rawAppletConfig from '../../firebase-applet-config.json';
 import type { 
   UserProfile, 
   PrivateAccountData,
-  UserProfileDetailsData,
   Game, 
   SportType, 
   KuwaitArea, 
@@ -84,8 +87,7 @@ import type {
   PaymentLinkRequest,
   PaymentLinkRequestStatus,
   AdminGameEditInput,
-  AdminProfileModerationInput,
-  UserModerationRecord
+  AdminProfileModerationInput
 } from '../types';
 import {
   DEFAULT_GUEST_AVATAR,
@@ -95,38 +97,19 @@ import {
   formatKuwaitMobile
 } from '../types';
 import { resolveGameLocation } from './location';
+import { isLocationInKuwait } from './kuwaitGeo';
+import {
+  SUPPORTED_SPORTS,
+  SUPPORTED_SKILL_LEVELS,
+  calculateFlooredPerPlayerShareKWD,
+  extractExplicitLatLng,
+  isEndTimeAfterStartTime,
+  isValidCalendarDate,
+  parseTimeToMinutes,
+  validateCostSharing,
+  validateGameInput
+} from './gameValidation';
 import { moderateText, checkRateLimitAndSpam } from './contentModeration';
-import {
-  evaluateModerationStatus,
-  mergeModerationIntoProfile
-} from './userModeration';
-import {
-  normalizeUsername as normalizeUsernameCanonical,
-  validateUsernameFormat,
-  buildUsernameCandidates,
-  isUsernameReservationOwnedBy
-} from './usernameService';
-import {
-  UPLOAD_LIMITS_BYTES,
-  validateUploadFile,
-  isValidBookingStoragePath,
-  isValidSupportAttachmentStoragePath,
-  isValidStorageResourceId,
-  sanitizeDisplayFileName,
-  extractLa3ibStoragePathFromUrl,
-  isSafeProfileImageUrl,
-  isSafeBannerImageUrl,
-  isSafeVenueImageUrl,
-  sanitizeRenderableImageUrl,
-  type UploadAssetCategory
-} from './storageSecurity';
-import {
-  isAdminRegistryRecordActive,
-  evaluateAccountLifecycle,
-  validateNewPasswordPolicy,
-  getTrustedActionCodeBaseUrl,
-  type AccountLifecycleRecord
-} from './accountLifecycle';
 import {
   HostingLimitRecord,
   HostingLimitError,
@@ -136,42 +119,6 @@ import {
   fetchAuthoritativeServerTimeOffset,
   formatCooldownCountdown
 } from '../config/hostingLimits';
-import {
-  isValidIsoDateString,
-  isValidTime24String,
-  normalizeGameEndTime,
-  parseFirestoreTimestampMs,
-  computeCanonicalGameEndAtDate,
-  hasConsistentCanonicalEndAt,
-  getKuwaitGameEndTimestamp,
-  isGameExpiredKuwait,
-  isGameActionableNow,
-  isGameEligibleForAutoCompletionNow,
-  computeExpectedActiveGameStatus
-} from './gameLifecycle';
-import {
-  isGameLockedForPaymentMutations,
-  isValidPaymentLinkUrl
-} from './paymentSecurity';
-import {
-  ALLOWED_SUPPORT_IMAGE_MIMES,
-  MAX_SUPPORT_ATTACHMENT_BYTES,
-  isSafeSupportImageDataUri,
-  validateSupportAttachment
-} from './supportSecurity';
-import type { SupportTicketAttachment } from '../types';
-
-export {
-  getKuwaitGameEndTimestamp,
-  isGameExpiredKuwait,
-  computeCanonicalGameEndAtDate,
-  normalizeGameEndTime,
-  hasConsistentCanonicalEndAt,
-  isGameActionableNow,
-  isGameEligibleForAutoCompletionNow,
-  computeExpectedActiveGameStatus,
-  parseFirestoreTimestampMs
-};
 
 // Structured Firestore error interface required by Firebase guidelines
 export enum OperationType {
@@ -405,40 +352,6 @@ export function isProfileInitializationError(err: unknown): err is ProfileInitia
   );
 }
 
-// Custom typed error to block resurrection of administratively or voluntarily deleted accounts (SEC-11 / SEC-19)
-export class AccountDeletedError extends Error {
-  public readonly code: 'account/deleted-by-admin' | 'account/deleted-by-user' | 'account/deletion-pending';
-  public readonly lifecycleState: 'deleted_by_admin' | 'deleted_by_user' | 'deletion_pending';
-
-  constructor(state: 'deleted_by_admin' | 'deleted_by_user' | 'deletion_pending') {
-    super(
-      state === 'deleted_by_admin'
-        ? 'This account has been permanently removed by an administrator and can no longer be accessed.'
-        : state === 'deletion_pending'
-          ? 'Your account deletion was interrupted before finishing. Please complete deletion or contact support.'
-          : 'This account has been deleted and can no longer be accessed.'
-    );
-    this.name = 'AccountDeletedError';
-    this.lifecycleState = state;
-    this.code =
-      state === 'deleted_by_admin'
-        ? 'account/deleted-by-admin'
-        : state === 'deletion_pending'
-          ? 'account/deletion-pending'
-          : 'account/deleted-by-user';
-  }
-}
-
-export function isAccountDeletedError(err: unknown): err is AccountDeletedError {
-  const code = typeof (err as any)?.code === 'string' ? (err as any).code : '';
-  return (
-    err instanceof AccountDeletedError ||
-    code === 'account/deleted-by-admin' ||
-    code === 'account/deleted-by-user' ||
-    code === 'account/deletion-pending'
-  );
-}
-
 /**
  * Recursively removes `undefined` fields from plain objects and arrays before Firestore writes.
  * Preserves `null`, primitives, `Date`, and Firestore sentinel objects (e.g. serverTimestamp(), deleteField()).
@@ -495,24 +408,6 @@ export function mapFirebaseAuthError(err: unknown, lang: 'en' | 'ar' = 'en'): st
       : "We couldn't complete your account setup. Please try again.";
   }
 
-  if (code === 'account/deleted-by-admin') {
-    return isAr
-      ? 'تم حذف هذا الحساب نهائياً من قِبل الإدارة ولا يمكن الوصول إليه مجدداً.'
-      : 'This account has been permanently removed by an administrator and can no longer be accessed.';
-  }
-
-  if (code === 'account/deleted-by-user') {
-    return isAr
-      ? 'تم حذف هذا الحساب ولا يمكن إعادة تنشيطه.'
-      : 'This account has been deleted and can no longer be accessed.';
-  }
-
-  if (code === 'account/deletion-pending') {
-    return isAr
-      ? 'عملية حذف حسابك لم تكتمل سابقاً. يرجى إعادة محاولة حذف الحساب من الإعدادات أو التواصل مع الدعم.'
-      : 'Your previous account deletion did not finish. Please retry deletion or contact support.';
-  }
-
   switch (code) {
     case 'auth/invalid-email':
       return isAr ? 'البريد الإلكتروني غير صالح.' : 'Invalid email address format.';
@@ -522,12 +417,10 @@ export function mapFirebaseAuthError(err: unknown, lang: 'en' | 'ar' = 'en'): st
       return isAr ? 'البريد الإلكتروني أو كلمة المرور غير صحيحة.' : 'Invalid email or password. Please try again.';
     case 'auth/email-already-in-use':
       return isAr
-        ? 'تعذر إنشاء الحساب بهذا البريد الإلكتروني. يرجى تسجيل الدخول إذا كان لديك حساب بالفعل.'
-        : 'Unable to register with this email. If you already have an account, please sign in instead.';
+        ? 'هذا البريد الإلكتروني مسجل بالفعل. يرجى تسجيل الدخول للمتابعة أو إكمال إعداد حسابك.'
+        : 'This email is already registered. Please sign in instead to continue or complete your account setup.';
     case 'auth/weak-password':
-      return isAr
-        ? 'كلمة المرور ضعيفة جداً. يجب أن تتكون من 8 أحرف على الأقل وتتضمن حرفاً ورقماً.'
-        : 'Password is too weak. Must be at least 8 characters with at least one letter and one number.';
+      return isAr ? 'كلمة المرور ضعيفة جداً. يجب أن تتكون من 6 أحرف على الأقل.' : 'Password is too weak. Must be at least 6 characters.';
     case 'auth/too-many-requests':
       return isAr ? 'تم حظر الطلبات مؤقتاً لكثرة المحاولات. يرجى الانتظار بضع دقائق والمحاولة مجدداً.' : 'Too many failed attempts. Please wait a few minutes before trying again.';
     case 'auth/popup-closed-by-user':
@@ -577,12 +470,6 @@ export async function registerWithEmailPassword(email: string, pass: string, dis
   if (!authInstance) throw new Error('Firebase Auth is not configured.');
   const cleanEmail = email.trim();
   const cleanName = displayName.trim();
-  const policyCheck = validateNewPasswordPolicy(pass);
-  if (!policyCheck.valid) {
-    const err = new Error(policyCheck.errorEn || 'Password does not meet security requirements.');
-    (err as any).code = 'auth/weak-password';
-    throw err;
-  }
   const cred = await createUserWithEmailAndPassword(authInstance, cleanEmail, pass);
   if (cred.user && cleanName) {
     try {
@@ -634,12 +521,13 @@ export function subscribeToAuthState(callback: (user: FirebaseUser | null) => vo
 }
 
 /**
- * Resolves a validated, trusted application base URL for ActionCodeSettings redirect.
- * Prevents untrusted or spoofed origins from being passed into Firebase Auth action links.
+ * Resolves current application base URL for ActionCodeSettings redirect.
  */
 export function getAppBaseUrl(): string {
-  const candidate = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : undefined;
-  return getTrustedActionCodeBaseUrl(candidate);
+  if (typeof window !== 'undefined' && window.location.origin) {
+    return window.location.origin;
+  }
+  return 'http://localhost:3000';
 }
 
 /**
@@ -710,13 +598,14 @@ export async function verifyResetCode(code: string): Promise<string> {
     if (errorCode === 'auth/expired-action-code') {
       throw new Error('The password reset link has expired. Please request a new one.');
     }
-    // Suppress account existence / disabled status enumeration on reset links
-    if (
-      errorCode === 'auth/invalid-action-code' ||
-      errorCode === 'auth/user-disabled' ||
-      errorCode === 'auth/user-not-found'
-    ) {
+    if (errorCode === 'auth/invalid-action-code') {
       throw new Error('This password reset link is invalid or has already been used. Please request a new one.');
+    }
+    if (errorCode === 'auth/user-disabled') {
+      throw new Error('This user account has been disabled.');
+    }
+    if (errorCode === 'auth/user-not-found') {
+      throw new Error('No user found associated with this reset link.');
     }
     throw err;
   }
@@ -724,7 +613,6 @@ export async function verifyResetCode(code: string): Promise<string> {
 
 /**
  * Completes the password reset process by applying the new password with the action code.
- * Enforces stronger password policy (8+ chars with letter & number) for new passwords.
  */
 export async function confirmResetPassword(code: string, newPassword: string): Promise<void> {
   if (!authInstance) throw new Error('Firebase Auth is not configured.');
@@ -732,9 +620,8 @@ export async function confirmResetPassword(code: string, newPassword: string): P
   if (!trimmedCode) {
     throw new Error('Password reset code is missing or empty.');
   }
-  const policyCheck = validateNewPasswordPolicy(newPassword);
-  if (!policyCheck.valid) {
-    throw new Error(policyCheck.errorEn || 'Password must be at least 8 characters and include a letter and number.');
+  if (!newPassword || newPassword.length < 6) {
+    throw new Error('Password must be at least 6 characters long.');
   }
 
   try {
@@ -748,7 +635,7 @@ export async function confirmResetPassword(code: string, newPassword: string): P
       throw new Error('This password reset link is invalid or has already been used. Please request a new one.');
     }
     if (errorCode === 'auth/weak-password') {
-      throw new Error('Password is too weak. Must be at least 8 characters with a letter and a number.');
+      throw new Error('Password is too weak. Must be at least 6 characters.');
     }
     throw err;
   }
@@ -834,31 +721,8 @@ export async function reauthenticateCurrentUser(password?: string): Promise<void
 }
 
 /**
- * Fetches `/accountLifecycle/{uid}` to verify whether an account is active, deletion_pending,
- * deleted_by_user, or deleted_by_admin.
- */
-export async function fetchAccountLifecycleRecord(uid: string): Promise<AccountLifecycleRecord | null> {
-  if (!dbInstance || !uid) return null;
-  try {
-    const snap = await getDoc(doc(dbInstance, 'accountLifecycle', uid));
-    if (!snap.exists()) return null;
-    return snap.data() as AccountLifecycleRecord;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Deletes the currently authenticated user account with idempotent lifecycle tracking (SEC-11 / SEC-19).
- * 1. Mandatory fresh re-authentication.
- * 2. SEC-01 moderation restriction check (banned/suspended/hosting-restricted users cannot self-delete).
- * 3. Writes `/accountLifecycle/{uid}` = `deletion_pending` BEFORE destructive cleanup so interrupted
- *    deletions cannot silently resurrect an account and can be safely retried.
- * 4. Verifies ownership of `/usernames/{norm}` BEFORE deleting it.
- * 5. Atomically deletes `/users/{uid}` and `/users/{uid}/private/account` (preserving `/userModeration`,
- *    `/moderationLogs`, and historical game data).
- * 6. Cleans up reciprocal social links & user subcollections.
- * 7. Marks `/accountLifecycle/{uid}` = `deleted_by_user` and deletes the Firebase Auth user.
+ * Deletes the currently authenticated user account and safely cleans up user-owned records.
+ * Preserves shared/transactional data (past match history, game chat logs, payment audit documents).
  */
 export async function deleteCurrentUserAccount(reauthPassword?: string): Promise<void> {
   if (!authInstance || !dbInstance) throw new Error('Firebase is not initialized.');
@@ -868,7 +732,7 @@ export async function deleteCurrentUserAccount(reauthPassword?: string): Promise
   }
 
   const uid = user.uid;
-  const isGoogle = user.providerData.some((p) => p.providerId === 'google.com');
+  const isGoogle = user.providerData.some(p => p.providerId === 'google.com');
 
   // 1. Mandatory re-authentication before deleting any Firestore data
   if (isGoogle) {
@@ -877,7 +741,7 @@ export async function deleteCurrentUserAccount(reauthPassword?: string): Promise
       provider.setCustomParameters({ prompt: 'select_account' });
       await reauthenticateWithPopup(user, provider);
     } catch (googleErr) {
-      logAuthErrorSafely('account_delete_google_reauth', googleErr);
+      console.error('[Account Deletion] Google re-authentication failed:', googleErr);
       throw googleErr;
     }
   } else if (reauthPassword && user.email) {
@@ -885,143 +749,91 @@ export async function deleteCurrentUserAccount(reauthPassword?: string): Promise
       const cred = EmailAuthProvider.credential(user.email, reauthPassword);
       await reauthenticateWithCredential(user, cred);
     } catch (reauthErr) {
-      logAuthErrorSafely('account_delete_password_reauth', reauthErr);
+      console.error('[Account Deletion] Re-authentication failed:', reauthErr);
       throw reauthErr;
     }
   } else {
     throw new Error('Please enter your password to confirm account deletion.');
   }
 
-  // 1b. SEC-01: Verify user has no active ban, suspension, or hosting restriction before account deletion.
-  const [modRecordForDelete, userSnapForDelete, existingLifecycle] = await Promise.all([
-    fetchUserModerationRecord(uid),
-    getDoc(doc(dbInstance, 'users', uid)).catch(() => null),
-    fetchAccountLifecycleRecord(uid)
-  ]);
-
-  if (existingLifecycle?.state === 'deleted_by_admin') {
-    throw new AccountDeletedError('deleted_by_admin');
-  }
-
-  const legacyUserDataForDelete = userSnapForDelete && userSnapForDelete.exists() ? userSnapForDelete.data() : null;
-  const serverOffsetForDelete = await fetchAuthoritativeServerTimeOffset().catch(() => 0);
-  const deleteModStatus = evaluateModerationStatus(
-    modRecordForDelete,
-    legacyUserDataForDelete,
-    Date.now() + serverOffsetForDelete
-  );
-  if (deleteModStatus.isBanned || deleteModStatus.isHostingRestricted) {
-    throw new Error(
-      'Account deletion is unavailable while an active moderation restriction or suspension is in effect. Please contact support for assistance.'
-    );
-  }
-
-  const nowISO = new Date().toISOString();
-  const lifecycleRef = doc(dbInstance, 'accountLifecycle', uid);
-
-  // 2. Record `deletion_pending` tombstone BEFORE any destructive cleanup (idempotent on retry)
-  if (!existingLifecycle) {
-    await setDoc(
-      lifecycleRef,
-      sanitizeFirestoreData({
-        uid,
-        state: 'deletion_pending',
-        deletionType: 'voluntary',
-        authCleanupStatus: 'pending',
-        initiatedBy: uid,
-        initiatedAt: nowISO,
-        cleanupSteps: {
-          profileDeleted: false,
-          privateDeleted: false,
-          usernameReleased: false,
-          authHandled: false
-        },
-        updatedAt: nowISO,
-        version: 1
-      })
-    );
-  }
-
-  // 3. Fetch current username and verify strict ownership BEFORE deleting reservation
-  const currentUsername: string | null = legacyUserDataForDelete?.username || null;
-  let ownedUsernameNorm: string | null = null;
-  if (currentUsername) {
-    const norm = normalizeUsername(currentUsername);
-    if (norm) {
-      try {
-        const usernameSnap = await getDoc(doc(dbInstance, 'usernames', norm));
-        if (usernameSnap.exists() && isUsernameReservationOwnedBy(usernameSnap.data(), uid)) {
-          ownedUsernameNorm = norm;
-        }
-      } catch (err) {
-        logAuthErrorSafely('account_delete_username_verify', err);
-      }
+  // 2. Fetch user's current username to release the username reservation
+  let currentUsername: string | null = null;
+  try {
+    const userSnap = await getDoc(doc(dbInstance, 'users', uid));
+    if (userSnap.exists()) {
+      currentUsername = userSnap.data()?.username || null;
     }
+  } catch (err) {
+    console.warn('[Account Deletion] Could not fetch username for release:', err);
   }
 
-  // 4. Atomic core cleanup: public profile, private account, profileDetails, and owned username ONLY
-  let coreCleanupSucceeded = false;
+  // 3. Safe cleanup of user-owned collections & subcollections
   try {
     const batch = writeBatch(dbInstance);
-    if (userSnapForDelete && userSnapForDelete.exists()) {
-      batch.delete(doc(dbInstance, 'users', uid));
-    }
+
+    // Delete user profile doc: users/{uid}
+    batch.delete(doc(dbInstance, 'users', uid));
+
+    // Delete private account doc: users/{uid}/private/account
     batch.delete(doc(dbInstance, 'users', uid, 'private', 'account'));
-    batch.delete(doc(dbInstance, 'users', uid, 'profileDetails', 'details'));
-    if (ownedUsernameNorm) {
-      batch.delete(doc(dbInstance, 'usernames', ownedUsernameNorm));
+
+    // Release username reservation if exists
+    if (currentUsername) {
+      const norm = normalizeUsername(currentUsername);
+      batch.delete(doc(dbInstance, 'usernames', norm));
     }
+
     await batch.commit();
-    coreCleanupSucceeded = true;
   } catch (cleanupErr) {
-    logAuthErrorSafely('account_delete_core_batch', cleanupErr);
-    throw new Error(
-      'Unable to complete account data removal right now. No partial resurrection will occur—please retry account deletion.'
-    );
+    console.warn('[Account Deletion] Batch deletion of user profile notice:', cleanupErr);
   }
 
-  // 5. Reciprocal cleanup of external follower/friendship relationships & invites (atomic per target for SEC-03 rules)
+  // 3b. Reciprocal cleanup of external follower and friendship relationships
   try {
     const followingSnap = await getDocs(collection(dbInstance, 'users', uid, 'following'));
     for (const d of followingSnap.docs) {
       const targetUserId = d.id;
       try {
+        const targetFollowerRef = doc(dbInstance, 'users', targetUserId, 'followers', uid);
+        await deleteDoc(targetFollowerRef);
+        // Atomically update followerCount with non-negative protection
         const targetUserRef = doc(dbInstance, 'users', targetUserId);
         const tSnap = await getDoc(targetUserRef);
-        const targetBatch = writeBatch(dbInstance);
-        targetBatch.delete(doc(dbInstance, 'users', targetUserId, 'followers', uid));
         if (tSnap.exists()) {
           const curCount = Math.max(0, typeof tSnap.data().followerCount === 'number' ? tSnap.data().followerCount : 1);
-          targetBatch.update(targetUserRef, {
+          await updateDoc(targetUserRef, {
             followerCount: Math.max(0, curCount - 1),
             updatedAt: new Date().toISOString()
           });
         }
-        await targetBatch.commit();
-      } catch {}
+      } catch (e) {
+        console.warn(`[Account Deletion] Could not clean follower on ${targetUserId}:`, e);
+      }
     }
-  } catch {}
+  } catch (e) {}
 
   try {
     const friendsSnap = await getDocs(collection(dbInstance, 'users', uid, 'friends'));
     for (const d of friendsSnap.docs) {
       const friendUserId = d.id;
       try {
+        const otherFriendRef = doc(dbInstance, 'users', friendUserId, 'friends', uid);
+        await deleteDoc(otherFriendRef);
+        // Atomically update friendCount with non-negative protection
         const otherUserRef = doc(dbInstance, 'users', friendUserId);
         const oSnap = await getDoc(otherUserRef);
-        const friendBatch = writeBatch(dbInstance);
-        friendBatch.delete(doc(dbInstance, 'users', friendUserId, 'friends', uid));
         if (oSnap.exists()) {
           const curCount = Math.max(0, typeof oSnap.data().friendCount === 'number' ? oSnap.data().friendCount : 1);
-          friendBatch.update(otherUserRef, {
+          await updateDoc(otherUserRef, {
             friendCount: Math.max(0, curCount - 1),
             updatedAt: new Date().toISOString()
           });
         }
-        await friendBatch.commit();
-      } catch {}
+      } catch (e) {
+        console.warn(`[Account Deletion] Could not clean friendship on ${friendUserId}:`, e);
+      }
     }
-  } catch {}
+  } catch (e) {}
 
   try {
     const outgoingReqsSnap = await getDocs(
@@ -1030,20 +842,24 @@ export async function deleteCurrentUserAccount(reauthPassword?: string): Promise
     for (const d of outgoingReqsSnap.docs) {
       try {
         await deleteDoc(d.ref);
-      } catch {}
+      } catch (e) {}
     }
-  } catch {}
+  } catch (e) {}
 
+  // 3c. Cancel or clean pending incoming and outgoing game invites for this deleted user
   try {
     const pendingInvitesSnap = await getDocs(
       query(collectionGroup(dbInstance, 'invites'), where('inviteeId', '==', uid), where('status', '==', 'pending'))
     );
     for (const d of pendingInvitesSnap.docs) {
       try {
-        await updateDoc(d.ref, { status: 'declined', respondedAt: new Date().toISOString() });
-      } catch {}
+        await updateDoc(d.ref, {
+          status: 'declined',
+          respondedAt: new Date().toISOString()
+        });
+      } catch (e) {}
     }
-  } catch {}
+  } catch (e) {}
 
   try {
     const outgoingInvitesSnap = await getDocs(
@@ -1051,12 +867,15 @@ export async function deleteCurrentUserAccount(reauthPassword?: string): Promise
     );
     for (const d of outgoingInvitesSnap.docs) {
       try {
-        await updateDoc(d.ref, { status: 'cancelled', respondedAt: new Date().toISOString() });
-      } catch {}
+        await updateDoc(d.ref, {
+          status: 'cancelled',
+          respondedAt: new Date().toISOString()
+        });
+      } catch (e) {}
     }
-  } catch {}
+  } catch (e) {}
 
-  // 6. Clean up user subcollections
+  // 4. Clean up subcollections (notifications, friendRequests, blocked, following, followers, friends)
   const subcollections = ['notifications', 'friendRequests', 'blocked', 'following', 'followers', 'friends'];
   for (const sub of subcollections) {
     try {
@@ -1064,49 +883,22 @@ export async function deleteCurrentUserAccount(reauthPassword?: string): Promise
       const snap = await getDocs(colRef);
       if (!snap.empty) {
         const subBatch = writeBatch(dbInstance);
-        snap.docs.forEach((d) => subBatch.delete(d.ref));
+        snap.docs.forEach(d => subBatch.delete(d.ref));
         await subBatch.commit();
       }
-    } catch {}
+    } catch (subErr) {
+      console.warn(`[Account Deletion] Error clearing subcollection ${sub}:`, subErr);
+    }
   }
 
-  // 7. Mark lifecycle record as deleted_by_user before deleting Firebase Auth user
-  // (Once deleteUser succeeds, the client no longer holds Auth credentials to update Firestore.)
-  try {
-    await updateDoc(
-      lifecycleRef,
-      sanitizeFirestoreData({
-        state: 'deleted_by_user',
-        authCleanupStatus: 'pending',
-        cleanupSteps: {
-          profileDeleted: coreCleanupSucceeded,
-          privateDeleted: coreCleanupSucceeded,
-          usernameReleased: true,
-          authHandled: false
-        },
-        completedAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        version: 2
-      })
-    );
-  } catch (lifecycleUpdateErr) {
-    logAuthErrorSafely('account_delete_lifecycle_finalize', lifecycleUpdateErr);
-  }
-
-  // 8. Delete Firebase Auth user (final authoritative step)
+  // 5. Delete Firebase Auth user
   try {
     await deleteUser(user);
+    console.log(`[Account Deletion] Successfully deleted Firebase Auth account for UID: ${uid}`);
   } catch (authErr: any) {
-    logAuthErrorSafely('account_delete_auth_user', authErr);
+    console.error('[Account Deletion] deleteUser failed:', authErr);
     throw authErr;
   }
-}
-
-/**
- * Retries completion of an interrupted voluntary account deletion (`deletion_pending`).
- */
-export async function retryIncompleteAccountDeletion(reauthPassword?: string): Promise<void> {
-  return deleteCurrentUserAccount(reauthPassword);
 }
 
 /**
@@ -1123,20 +915,32 @@ export async function sendVerificationEmailToCurrentUser(): Promise<void> {
 // =====================================================================
 
 export function normalizeUsername(raw: string): string {
-  return normalizeUsernameCanonical(raw);
+  return raw.trim().toLowerCase();
 }
 
 export function validateUsername(username: string): { valid: boolean; error?: string } {
-  const res = validateUsernameFormat(username);
-  return { valid: res.valid, error: res.errorEn };
+  const trimmed = username.trim();
+  if (!trimmed) {
+    return { valid: false, error: 'Username cannot be empty.' };
+  }
+  if (trimmed.length < 3) {
+    return { valid: false, error: 'Username must be at least 3 characters.' };
+  }
+  if (trimmed.length > 25) {
+    return { valid: false, error: 'Username cannot exceed 25 characters.' };
+  }
+  if (!/^[a-zA-Z0-9_]+$/.test(trimmed)) {
+    return { valid: false, error: 'Username can only contain letters, numbers, and underscores.' };
+  }
+  return { valid: true };
 }
 
 export async function checkUsernameAvailability(username: string, currentUid?: string): Promise<{ available: boolean; error?: string }> {
   if (!dbInstance) return { available: false, error: 'Database not initialized.' };
-  const validation = validateUsernameFormat(username);
-  if (!validation.valid) return { available: false, error: validation.errorEn };
+  const validation = validateUsername(username);
+  if (!validation.valid) return { available: false, error: validation.error };
 
-  const norm = validation.normalized;
+  const norm = normalizeUsername(username);
   try {
     const snap = await getDoc(doc(dbInstance, 'usernames', norm));
     if (!snap.exists()) {
@@ -1148,100 +952,65 @@ export async function checkUsernameAvailability(username: string, currentUid?: s
     }
     return { available: false, error: 'Username is already taken.' };
   } catch (err: any) {
-    logAuthErrorSafely('username_availability_check', err);
+    console.error('Error checking username availability:', err);
     return { available: false, error: 'Could not verify username availability.' };
   }
 }
 
-/**
- * Atomically reserves or swaps a username reservation AND updates `/users/{uid}`
- * in a single Firestore transaction (SEC-17).
- * - Prevents concurrent claims of the same normalized handle.
- * - Verifies ownership before releasing the old reservation.
- * - Supports optional atomic merging of extra public profile updates in the same transaction.
- */
 export async function reserveOrUpdateUsername(
   uid: string,
   newUsername: string,
-  oldUsername?: string,
-  extraProfileUpdates?: Record<string, any>
-): Promise<{ success: boolean; normalized: string; displayUsername: string }> {
+  oldUsername?: string
+): Promise<{ success: boolean; normalized: string }> {
   if (!dbInstance) throw new Error('Firestore is not initialized.');
-  const db = dbInstance;
-  const validation = validateUsernameFormat(newUsername);
+  const validation = validateUsername(newUsername);
   if (!validation.valid) {
-    throw new Error(validation.errorEn || 'Invalid username format.');
+    throw new Error(validation.error);
   }
 
-  const displayUsername = validation.displayUsername;
-  const newNorm = validation.normalized;
+  const newNorm = normalizeUsername(newUsername);
   const oldNorm = oldUsername ? normalizeUsername(oldUsername) : null;
 
-  const newUsernameRef = doc(db, 'usernames', newNorm);
-  const oldUsernameRef = oldNorm && oldNorm !== newNorm ? doc(db, 'usernames', oldNorm) : null;
-  const userDocRef = doc(db, 'users', uid);
+  if (oldNorm === newNorm) {
+    return { success: true, normalized: newNorm };
+  }
+
+  const newUsernameRef = doc(dbInstance, 'usernames', newNorm);
+  const oldUsernameRef = oldNorm ? doc(dbInstance, 'usernames', oldNorm) : null;
+  const userDocRef = doc(dbInstance, 'users', uid);
   const nowISO = new Date().toISOString();
 
-  await runTransaction(db, async (tx) => {
-    const [newSnap, userSnap] = await Promise.all([
-      tx.get(newUsernameRef),
-      tx.get(userDocRef)
-    ]);
-
-    const currentProfileUsername = userSnap.exists() ? userSnap.data()?.username : oldUsername;
-    const derivedOldNorm = currentProfileUsername ? normalizeUsername(currentProfileUsername) : oldNorm;
-    const effectiveOldRef =
-      derivedOldNorm && derivedOldNorm !== newNorm
-        ? doc(db, 'usernames', derivedOldNorm)
-        : oldUsernameRef;
-
-    const oldSnap = effectiveOldRef ? await tx.get(effectiveOldRef) : null;
-
+  await runTransaction(dbInstance, async (tx) => {
+    const newSnap = await tx.get(newUsernameRef);
     if (newSnap.exists()) {
       const data = newSnap.data();
       if (data.uid !== uid) {
-        throw new Error(`Username "@${displayUsername}" is already taken by another athlete.`);
+        throw new Error(`Username "@${newUsername}" is already taken by another athlete.`);
       }
-      // Same owner: update display casing/updatedAt only (uid remains immutable)
-      tx.set(
-        newUsernameRef,
-        sanitizeFirestoreData({
-          uid,
-          username: displayUsername,
-          normalized: newNorm,
-          createdAt: data.createdAt || nowISO,
-          updatedAt: nowISO
-        })
-      );
-    } else {
-      tx.set(
-        newUsernameRef,
-        sanitizeFirestoreData({
-          uid,
-          username: displayUsername,
-          normalized: newNorm,
-          createdAt: nowISO,
-          updatedAt: nowISO
-        })
-      );
     }
 
-    if (effectiveOldRef && oldSnap && oldSnap.exists() && isUsernameReservationOwnedBy(oldSnap.data(), uid)) {
-      tx.delete(effectiveOldRef);
+    if (oldUsernameRef) {
+      const oldSnap = await tx.get(oldUsernameRef);
+      if (oldSnap.exists() && oldSnap.data()?.uid === uid) {
+        tx.delete(oldUsernameRef);
+      }
     }
 
-    const profilePatch = sanitizeFirestoreData({
-      ...(extraProfileUpdates || {}),
-      username: displayUsername,
+    tx.set(newUsernameRef, {
+      uid,
+      username: newUsername,
+      normalized: newNorm,
+      createdAt: nowISO,
       updatedAt: nowISO
     });
 
-    if (userSnap.exists()) {
-      tx.update(userDocRef, profilePatch);
-    }
+    tx.update(userDocRef, {
+      username: newUsername,
+      updatedAt: nowISO
+    });
   });
 
-  return { success: true, normalized: newNorm, displayUsername };
+  return { success: true, normalized: newNorm };
 }
 
 // User Document Operations in Firestore
@@ -1311,78 +1080,21 @@ function buildSanitizedUsernameBase(raw: string, uid: string): string {
 function resolveValidPhotoURL(rawPhotoURL: unknown): string | null {
   if (typeof rawPhotoURL !== 'string') return null;
   const trimmed = rawPhotoURL.trim();
-  if (!trimmed) return null;
-  return isSafeProfileImageUrl(trimmed) ? trimmed : null;
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 function normalizeExistingUserProfile(
   uid: string,
-  existingPublicData: UserProfile & { email?: string; phone?: string },
+  existingPublicData: UserProfile & { email?: string },
   resolvedEmail: string,
   isUserAdmin: boolean,
-  validAuthPhotoURL: string | null,
-  privateAccountData?: PrivateAccountData | null,
-  profileDetailsData?: UserProfileDetailsData | null
+  validAuthPhotoURL: string | null
 ): UserProfile {
-  const {
-    email: _omitEmail,
-    phone: _omitPhone,
-    isAdmin: _omitAdmin,
-    role: _omitRole,
-    ...cleanPublicProfile
-  } = existingPublicData as any;
+  const { email: _omit, ...cleanPublicProfile } = existingPublicData;
   const existingPhotoURL = resolveValidPhotoURL(cleanPublicProfile.photoURL);
   const existingAvatar = resolveValidPhotoURL(cleanPublicProfile.avatar);
   const resolvedAvatar = existingAvatar || existingPhotoURL || validAuthPhotoURL || DEFAULT_GUEST_AVATAR;
   const resolvedPhotoURL = existingPhotoURL || validAuthPhotoURL;
-
-  const mergedPrivacy = {
-    showAge: true,
-    showPhone: false,
-    allowDirectInvites: true,
-    isPrivateProfile: false,
-    ...(cleanPublicProfile.privacy && typeof cleanPublicProfile.privacy === 'object'
-      ? cleanPublicProfile.privacy
-      : {}),
-    ...(privateAccountData?.privacy && typeof privateAccountData.privacy === 'object'
-      ? privateAccountData.privacy
-      : {})
-  };
-
-  const resolvedBio =
-    typeof profileDetailsData?.bio === 'string' && profileDetailsData.bio.trim()
-      ? profileDetailsData.bio
-      : typeof cleanPublicProfile.bio === 'string'
-        ? cleanPublicProfile.bio
-        : '';
-
-  const resolvedFavoriteSports =
-    Array.isArray(profileDetailsData?.favoriteSports) && profileDetailsData.favoriteSports.length > 0
-      ? profileDetailsData.favoriteSports
-      : Array.isArray(cleanPublicProfile.favoriteSports) && cleanPublicProfile.favoriteSports.length > 0
-        ? cleanPublicProfile.favoriteSports
-        : ['Football', 'Padel'];
-
-  const resolvedSkills =
-    profileDetailsData?.skills &&
-    typeof profileDetailsData.skills === 'object' &&
-    Object.keys(profileDetailsData.skills).length > 0
-      ? profileDetailsData.skills
-      : cleanPublicProfile.skills && typeof cleanPublicProfile.skills === 'object'
-        ? cleanPublicProfile.skills
-        : { Football: 'Intermediate', Padel: 'Beginner' };
-
-  const resolvedAge =
-    typeof privateAccountData?.age === 'number' && Number.isFinite(privateAccountData.age)
-      ? privateAccountData.age
-      : typeof cleanPublicProfile.age === 'number' && Number.isFinite(cleanPublicProfile.age)
-        ? cleanPublicProfile.age
-        : undefined;
-
-  const safeBannerUrl =
-    typeof cleanPublicProfile.bannerUrl === 'string' && cleanPublicProfile.bannerUrl.trim()
-      ? sanitizeRenderableImageUrl(cleanPublicProfile.bannerUrl, 'banner', '')
-      : undefined;
 
   const normalized: UserProfile = {
     ...cleanPublicProfile,
@@ -1391,18 +1103,29 @@ function normalizeExistingUserProfile(
     name: (cleanPublicProfile.name || (resolvedEmail ? resolvedEmail.split('@')[0] : 'Athlete')).trim(),
     username: cleanPublicProfile.username || buildSanitizedUsernameBase(resolvedEmail.split('@')[0] || 'athlete', uid),
     avatar: resolvedAvatar,
-    ...(safeBannerUrl ? { bannerUrl: safeBannerUrl } : { bannerUrl: undefined }),
     area: cleanPublicProfile.area || 'Kuwait City',
-    bio: resolvedBio,
-    favoriteSports: resolvedFavoriteSports,
-    skills: resolvedSkills,
-    ...(resolvedAge !== undefined ? { age: resolvedAge } : {}),
+    bio: typeof cleanPublicProfile.bio === 'string' ? cleanPublicProfile.bio : '',
+    favoriteSports:
+      Array.isArray(cleanPublicProfile.favoriteSports) && cleanPublicProfile.favoriteSports.length > 0
+        ? cleanPublicProfile.favoriteSports
+        : ['Football', 'Padel'],
+    skills:
+      cleanPublicProfile.skills && typeof cleanPublicProfile.skills === 'object'
+        ? cleanPublicProfile.skills
+        : { Football: 'Intermediate', Padel: 'Beginner' },
     gamesPlayed: typeof cleanPublicProfile.gamesPlayed === 'number' ? cleanPublicProfile.gamesPlayed : 0,
     gamesHosted: typeof cleanPublicProfile.gamesHosted === 'number' ? cleanPublicProfile.gamesHosted : 0,
     attendanceRate: typeof cleanPublicProfile.attendanceRate === 'number' ? cleanPublicProfile.attendanceRate : 100,
     isOrganizer: Boolean(cleanPublicProfile.isOrganizer),
     canOrganize: cleanPublicProfile.canOrganize !== false,
-    privacy: mergedPrivacy,
+    privacy: {
+      showAge: true,
+      showPhone: false,
+      allowDirectInvites: true,
+      ...(cleanPublicProfile.privacy && typeof cleanPublicProfile.privacy === 'object'
+        ? cleanPublicProfile.privacy
+        : {})
+    },
     isDemoUser: Boolean(cleanPublicProfile.isDemoUser),
     email: resolvedEmail,
     isAdmin: isUserAdmin
@@ -1462,22 +1185,7 @@ async function _executeCreateOrFetchUserProfile(
   const authEmail = (firebaseUser.email || initialInfo?.email || '').trim();
   const validPhotoURL = resolveValidPhotoURL(firebaseUser.photoURL);
 
-  // 1a-pre. SEC-11 / SEC-19: Check `/accountLifecycle/{uid}` BEFORE any profile creation or recovery.
-  // Administratively or voluntarily deleted accounts MUST NEVER silently resurrect a fresh profile.
-  const lifecycleRecord = await fetchAccountLifecycleRecord(uid);
-  const lifecycleEval = evaluateAccountLifecycle(lifecycleRecord);
-  if (lifecycleEval.blocked) {
-    if (emailKey) clearPendingRegistrationProfile(emailKey);
-    throw new AccountDeletedError(
-      lifecycleEval.state === 'deleted_by_admin'
-        ? 'deleted_by_admin'
-        : lifecycleEval.state === 'deletion_pending'
-          ? 'deletion_pending'
-          : 'deleted_by_user'
-    );
-  }
-
-  // 1a. Check if public user document already exists FIRST.
+  // 1. Check if public user document already exists.
   // Never proceed to overwrite if the existence check itself fails due to a transient error.
   let existingPublicData: (UserProfile & { email?: string }) | null = null;
   let legacyEmailOnPublicDoc: string | null = null;
@@ -1495,54 +1203,27 @@ async function _executeCreateOrFetchUserProfile(
     throw new ProfileInitializationError('public_profile', true);
   }
 
-  // 1b. Fetch authoritative moderation record (/userModeration/{uid}) before any profile creation or recovery.
-  // Moderation restrictions persist independently of /users/{uid} and cannot be wiped by profile recreation.
-  let moderationRecord: UserModerationRecord | null = null;
-  try {
-    moderationRecord = await fetchUserModerationRecord(uid);
-  } catch (modErr) {
-    logAuthErrorSafely('profile_read_moderation', modErr);
-  }
-
-  // 2. Fetch or initialize private account data (email, phone, canonical age, full privacy settings — SEC-14)
+  // 2. Fetch or initialize private account data (email, sensitive data)
   let resolvedEmail = authEmail || legacyEmailOnPublicDoc || '';
   let privateDocExists = false;
-  let privateAccountData: PrivateAccountData | null = null;
-  let profileDetailsData: UserProfileDetailsData | null = null;
-  const profileDetailsRef = doc(dbInstance, 'users', uid, 'profileDetails', 'details');
 
   try {
     const privateSnap = await getDoc(privateDocRef);
     if (privateSnap.exists()) {
       privateDocExists = true;
-      privateAccountData = privateSnap.data() as PrivateAccountData;
-      if (privateAccountData.email) {
-        resolvedEmail = privateAccountData.email;
+      const privateData = privateSnap.data() as PrivateAccountData;
+      if (privateData.email) {
+        resolvedEmail = privateData.email;
       }
-    } else if (resolvedEmail || existingPublicData) {
-      const initialAge =
-        typeof initialInfo?.age === 'number' && Number.isInteger(initialInfo.age) && initialInfo.age >= 10 && initialInfo.age <= 99
-          ? initialInfo.age
-          : typeof existingPublicData?.age === 'number' && Number.isInteger(existingPublicData.age) && existingPublicData.age >= 10 && existingPublicData.age <= 99
-            ? existingPublicData.age
-            : 25;
-      const initialPrivacy = {
-        showAge: existingPublicData?.privacy?.showAge ?? initialInfo?.privacy?.showAge ?? true,
-        showPhone: existingPublicData?.privacy?.showPhone ?? initialInfo?.privacy?.showPhone ?? false,
-        allowDirectInvites: existingPublicData?.privacy?.allowDirectInvites ?? initialInfo?.privacy?.allowDirectInvites ?? true,
-        isPrivateProfile: existingPublicData?.privacy?.isPrivateProfile ?? initialInfo?.privacy?.isPrivateProfile ?? false
-      };
+    } else if (resolvedEmail) {
       const privatePayload = sanitizeFirestoreData({
-        ...(resolvedEmail ? { email: resolvedEmail } : {}),
-        age: initialAge,
-        privacy: initialPrivacy,
+        email: resolvedEmail,
         uid,
         createdAt: existingPublicData?.createdAt || nowISO,
         updatedAt: nowISO
       });
       await setDoc(privateDocRef, privatePayload, { merge: true });
       privateDocExists = true;
-      privateAccountData = privatePayload as PrivateAccountData;
     }
   } catch (privateErr) {
     logAuthErrorSafely('profile_init_private', privateErr);
@@ -1552,24 +1233,11 @@ async function _executeCreateOrFetchUserProfile(
     }
   }
 
-  // Also load owner's privacy-gated extended profile details if present
-  if (existingPublicData) {
-    try {
-      const detailsSnap = await getDoc(profileDetailsRef);
-      if (detailsSnap.exists()) {
-        profileDetailsData = detailsSnap.data() as UserProfileDetailsData;
-      }
-    } catch {
-      // Optional during rollout before migration runs
-    }
-  }
-
-  // 3. Migration: if a legacy public document had email/phone, remove them from public discovery
+  // 3. Migration: if a legacy public document had an email, remove it from public discovery
   if (legacyEmailOnPublicDoc && resolvedEmail && privateDocExists) {
     try {
       await updateDoc(userDocRef, {
         email: deleteField(),
-        phone: deleteField(),
         updatedAt: nowISO
       });
       if (existingPublicData) {
@@ -1580,63 +1248,77 @@ async function _executeCreateOrFetchUserProfile(
     }
   }
 
-  // SEC-06: Determine admin privileges EXCLUSIVELY from authoritative `/admins/{uid}` registry + verified email.
-  // NEVER trust hardcoded emails, profile fields, client state, initialInfo, or unverified emails.
-  const isUserAdmin = await checkIsAdminInFirestore();
+  // Determine admin privileges exclusively from trusted server-verified sources:
+  // 1. Authorized administrator email with verified email
+  // 2. Verified record in admins/{uid}
+  // NEVER trust profile fields, client state, initialInfo, or unverified emails.
+  const isEmailAdmin =
+    resolvedEmail.toLowerCase().trim() === 'khalidalami5555@gmail.com' &&
+    Boolean(firebaseUser.emailVerified);
+  const isUserAdmin = isEmailAdmin || (await checkIsAdminInFirestore());
 
-  const effectiveModStatus = evaluateModerationStatus(moderationRecord, existingPublicData, Date.now());
-
-  // If public profile already existed, return normalized existing profile merged with private account, profileDetails & authoritative moderation state
+  // If public profile already existed, return normalized existing profile without overwriting it
   if (existingPublicData) {
     if (emailKey) clearPendingRegistrationProfile(emailKey);
-    const normalized = normalizeExistingUserProfile(
-      uid,
-      existingPublicData,
-      resolvedEmail,
-      isUserAdmin,
-      validPhotoURL,
-      privateAccountData,
-      profileDetailsData
-    );
-    return mergeModerationIntoProfile(normalized, moderationRecord, Date.now());
+    return normalizeExistingUserProfile(uid, existingPublicData, resolvedEmail, isUserAdmin, validPhotoURL);
   }
 
-  // SEC-01: If an actively banned user has no public /users/{uid} document, DO NOT recreate an unrestricted profile.
-  // Return a read-only suspended view so the user sees their suspension notice and retains support/sign-out access.
-  if (!isUserAdmin && effectiveModStatus.isBanned) {
-    if (emailKey) clearPendingRegistrationProfile(emailKey);
-    const emailName = resolvedEmail ? resolvedEmail.split('@')[0] : 'athlete';
-    return {
-      id: uid,
-      uid,
-      name: (firebaseUser.displayName || emailName || 'Athlete').trim().slice(0, 100),
-      username: buildSanitizedUsernameBase(emailName, uid),
-      email: resolvedEmail,
-      avatar: validPhotoURL || DEFAULT_GUEST_AVATAR,
-      area: 'Kuwait City',
-      bio: '',
-      favoriteSports: ['Football', 'Padel'],
-      skills: { Football: 'Intermediate', Padel: 'Beginner' },
-      gamesPlayed: 0,
-      gamesHosted: 0,
-      attendanceRate: 100,
-      isOrganizer: false,
-      canOrganize: false,
-      isAdmin: false,
-      isBanned: true,
-      isSuspended: effectiveModStatus.isSuspended,
-      banReason: effectiveModStatus.banReason || undefined,
-      banExpiresAt: effectiveModStatus.banExpiresAt,
-      privacy: { showAge: true, showPhone: false, allowDirectInvites: true },
-      isDemoUser: false
-    };
-  }
-
-  // 4. Initialize missing public profile + atomic username reservation in a SINGLE Firestore transaction (SEC-17)
-  // Prevents concurrent registration races from overwriting another athlete's `/usernames/{norm}` reservation
-  // or overwriting an already-created `/users/{uid}` document from another device/tab.
+  // 4. Initialize missing public profile (new registration OR recovering a partially created account)
   const emailName = resolvedEmail ? resolvedEmail.split('@')[0] : 'athlete';
-  const candidates = buildUsernameCandidates(initialInfo?.username || emailName, uid, 6);
+  const cleanUsernameBase = buildSanitizedUsernameBase(initialInfo?.username || emailName, uid);
+  const safeUidSuffix = uid.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 5) || 'kw01';
+
+  // Idempotent username reservation: preserve existing reservation owned by this UID,
+  // and safely disambiguate if taken by a different user.
+  let assignedUsername = cleanUsernameBase;
+  try {
+    const norm = normalizeUsername(assignedUsername);
+    const existingUsernameSnap = await getDoc(doc(dbInstance, 'usernames', norm));
+    if (existingUsernameSnap.exists()) {
+      const ownerUid = existingUsernameSnap.data()?.uid;
+      if (ownerUid === uid) {
+        // Already reserved by this user during a previous partial registration — preserve it!
+        assignedUsername = existingUsernameSnap.data()?.username || assignedUsername;
+      } else {
+        assignedUsername = `${cleanUsernameBase.slice(0, 14)}_${safeUidSuffix}`.slice(0, 25);
+        const fallbackNorm = normalizeUsername(assignedUsername);
+        const fallbackSnap = await getDoc(doc(dbInstance, 'usernames', fallbackNorm));
+        if (!fallbackSnap.exists() || fallbackSnap.data()?.uid !== uid) {
+          if (fallbackSnap.exists() && fallbackSnap.data()?.uid !== uid) {
+            const randSuffix = Math.random().toString(36).replace(/[^a-z0-9]/g, '').slice(0, 4) || '99';
+            assignedUsername = `${cleanUsernameBase.slice(0, 10)}_${safeUidSuffix}_${randSuffix}`.slice(0, 25);
+          }
+          const finalNorm = normalizeUsername(assignedUsername);
+          await setDoc(
+            doc(dbInstance, 'usernames', finalNorm),
+            sanitizeFirestoreData({
+              uid,
+              username: assignedUsername,
+              normalized: finalNorm,
+              createdAt: nowISO,
+              updatedAt: nowISO
+            }),
+            { merge: true }
+          );
+        }
+      }
+    } else {
+      await setDoc(
+        doc(dbInstance, 'usernames', norm),
+        sanitizeFirestoreData({
+          uid,
+          username: assignedUsername,
+          normalized: norm,
+          createdAt: nowISO,
+          updatedAt: nowISO
+        }),
+        { merge: true }
+      );
+    }
+  } catch (uErr) {
+    logAuthErrorSafely('profile_username_reservation', uErr);
+  }
+
   const resolvedDisplayName =
     (initialInfo?.name || firebaseUser.displayName || emailName || 'Athlete').trim().slice(0, 100) || 'Athlete';
   const resolvedFavoriteSports: SportType[] =
@@ -1651,196 +1333,75 @@ async function _executeCreateOrFetchUserProfile(
           Padel: 'Beginner' as SkillLevel
         };
   const resolvedAge =
-    typeof initialInfo?.age === 'number' && Number.isInteger(initialInfo.age) && initialInfo.age >= 10 && initialInfo.age <= 99
+    typeof initialInfo?.age === 'number' && Number.isFinite(initialInfo.age) && initialInfo.age > 0
       ? initialInfo.age
       : 25;
-  const resolvedBio =
-    typeof initialInfo?.bio === 'string' && initialInfo.bio.trim()
-      ? initialInfo.bio.trim().slice(0, 300)
-      : 'Sports lover on La3ib Kuwait.';
-  const resolvedShowAge = initialInfo?.privacy?.showAge ?? true;
-  const resolvedAllowDirectInvites = initialInfo?.privacy?.allowDirectInvites ?? true;
-  const resolvedIsPrivateProfile = Boolean(initialInfo?.privacy?.isPrivateProfile);
 
-  let finalProfileToReturn: UserProfile | null = null;
+  // Construct validated public profile document with NO `undefined` fields (including nested fields).
+  // Omit `photoURL` completely when no valid profile photo exists; use DEFAULT_GUEST_AVATAR for `avatar`.
+  const rawPublicProfile: Omit<UserProfile, 'email'> & { role: 'player' | 'admin' } = {
+    id: uid,
+    uid,
+    name: resolvedDisplayName,
+    nameAr: typeof initialInfo?.nameAr === 'string' ? initialInfo.nameAr.trim().slice(0, 100) : '',
+    username: assignedUsername,
+    avatar: validPhotoURL || DEFAULT_GUEST_AVATAR,
+    ...(validPhotoURL ? { photoURL: validPhotoURL } : {}),
+    area: initialInfo?.area || 'Kuwait City',
+    bio: typeof initialInfo?.bio === 'string' && initialInfo.bio.trim() ? initialInfo.bio.trim().slice(0, 300) : 'Sports lover on La3ib Kuwait.',
+    favoriteSports: resolvedFavoriteSports,
+    skills: resolvedSkills,
+    gamesPlayed: 0,
+    gamesHosted: 0,
+    followerCount: 0,
+    followingCount: 0,
+    friendCount: 0,
+    attendanceRate: 100,
+    isOrganizer: false,
+    canOrganize: true,
+    role: isUserAdmin ? 'admin' : 'player',
+    isAdmin: isUserAdmin,
+    age: resolvedAge,
+    privacy: {
+      showAge: true,
+      showPhone: false,
+      allowDirectInvites: true
+    },
+    isDemoUser: false,
+    createdAt: nowISO,
+    updatedAt: nowISO
+  };
+
+  const sanitizedPublicProfile = sanitizeFirestoreData(rawPublicProfile);
 
   try {
-    let lastTxErr: unknown = null;
-    for (const candidateUsername of candidates) {
-      const candidateNorm = normalizeUsername(candidateUsername);
-      const usernameDocRef = doc(dbInstance, 'usernames', candidateNorm);
+    // Write public profile to users/{uid}
+    await setDoc(userDocRef, sanitizedPublicProfile);
 
-      try {
-        const txResult = await runTransaction(dbInstance, async (tx) => {
-          const [existingUserSnap, existingUsernameSnap] = await Promise.all([
-            tx.get(userDocRef),
-            tx.get(usernameDocRef)
-          ]);
-
-          // Cross-device race safety: if another tab/device already created the profile, return it without overwriting!
-          if (existingUserSnap.exists()) {
-            return {
-              status: 'already_exists' as const,
-              data: existingUserSnap.data() as UserProfile & { email?: string }
-            };
-          }
-
-          if (existingUsernameSnap.exists() && existingUsernameSnap.data()?.uid !== uid) {
-            return { status: 'taken' as const };
-          }
-
-          const assignedUsername =
-            existingUsernameSnap.exists() && existingUsernameSnap.data()?.uid === uid
-              ? existingUsernameSnap.data()?.username || candidateUsername
-              : candidateUsername;
-
-          // SEC-14: Public /users/{uid} strictly omits email, phone, isAdmin, role, moderation metadata,
-          // hidden age, and private-profile extended details.
-          const rawPublicProfile: Record<string, any> = {
-            id: uid,
-            uid,
-            name: resolvedDisplayName,
-            nameAr: typeof initialInfo?.nameAr === 'string' ? initialInfo.nameAr.trim().slice(0, 100) : '',
-            username: assignedUsername,
-            avatar: validPhotoURL || DEFAULT_GUEST_AVATAR,
-            ...(validPhotoURL ? { photoURL: validPhotoURL } : {}),
-            area: initialInfo?.area || 'Kuwait City',
-            ...(resolvedIsPrivateProfile
-              ? {}
-              : {
-                  bio: resolvedBio,
-                  favoriteSports: resolvedFavoriteSports,
-                  skills: resolvedSkills
-                }),
-            gamesPlayed: 0,
-            gamesHosted: 0,
-            followerCount: 0,
-            followingCount: 0,
-            friendCount: 0,
-            attendanceRate: 100,
-            isOrganizer: false,
-            ...(resolvedShowAge && !resolvedIsPrivateProfile ? { age: resolvedAge } : {}),
-            privacy: {
-              showAge: resolvedShowAge,
-              allowDirectInvites: resolvedAllowDirectInvites,
-              isPrivateProfile: resolvedIsPrivateProfile
-            },
-            isDemoUser: false,
-            createdAt: nowISO,
-            updatedAt: nowISO
-          };
-
-          const sanitizedPublicProfile = sanitizeFirestoreData(rawPublicProfile);
-
-          tx.set(
-            usernameDocRef,
-            sanitizeFirestoreData({
-              uid,
-              username: assignedUsername,
-              normalized: candidateNorm,
-              createdAt: existingUsernameSnap.exists() ? existingUsernameSnap.data()?.createdAt || nowISO : nowISO,
-              updatedAt: nowISO
-            })
-          );
-          tx.set(userDocRef, sanitizedPublicProfile);
-
-          return {
-            status: 'created' as const,
-            profile: {
-              ...sanitizedPublicProfile,
-              bio: resolvedBio,
-              favoriteSports: resolvedFavoriteSports,
-              skills: resolvedSkills,
-              age: resolvedAge,
-              privacy: {
-                showAge: resolvedShowAge,
-                showPhone: false,
-                allowDirectInvites: resolvedAllowDirectInvites,
-                isPrivateProfile: resolvedIsPrivateProfile
-              },
-              canOrganize: isUserAdmin ? true : effectiveModStatus.canOrganize,
-              isAdmin: isUserAdmin,
-              email: resolvedEmail
-            } as UserProfile
-          };
-        });
-
-        if (txResult.status === 'already_exists') {
-          const normalized = normalizeExistingUserProfile(
-            uid,
-            txResult.data,
-            resolvedEmail,
-            isUserAdmin,
-            validPhotoURL,
-            privateAccountData,
-            profileDetailsData
-          );
-          finalProfileToReturn = mergeModerationIntoProfile(normalized, moderationRecord, Date.now());
-          break;
-        }
-        if (txResult.status === 'created') {
-          finalProfileToReturn = mergeModerationIntoProfile(txResult.profile, moderationRecord, Date.now());
-          break;
-        }
-        // status === 'taken' -> try next candidate
-      } catch (candidateErr) {
-        lastTxErr = candidateErr;
-        // Only retry the next username candidate on transaction contention; rethrow all other errors immediately
-        const code = String((candidateErr as any)?.code || '').toLowerCase();
-        const isContention = code.includes('aborted') || code.includes('already-exists');
-        if (!isContention) {
-          throw candidateErr;
-        }
-      }
-    }
-
-    if (!finalProfileToReturn) {
-      if (lastTxErr) logAuthErrorSafely('profile_init_tx_exhausted', lastTxErr);
-      throw new ProfileInitializationError('username_reservation', true);
-    }
-
-    // Ensure private account data and profileDetails exist
-    await setDoc(
-      privateDocRef,
-      sanitizeFirestoreData({
-        ...(resolvedEmail ? { email: resolvedEmail } : {}),
-        age: resolvedAge,
-        privacy: {
-          showAge: resolvedShowAge,
-          showPhone: false,
-          allowDirectInvites: resolvedAllowDirectInvites,
-          isPrivateProfile: resolvedIsPrivateProfile
-        },
-        uid,
-        createdAt: nowISO,
-        updatedAt: nowISO
-      }),
-      { merge: true }
-    );
-
-    try {
+    // Ensure private account data exists at users/{uid}/private/account
+    if (resolvedEmail && !privateDocExists) {
       await setDoc(
-        profileDetailsRef,
+        privateDocRef,
         sanitizeFirestoreData({
+          email: resolvedEmail,
           uid,
-          bio: resolvedBio,
-          favoriteSports: resolvedFavoriteSports,
-          skills: resolvedSkills,
+          createdAt: nowISO,
           updatedAt: nowISO
         }),
         { merge: true }
       );
-    } catch (detailsErr) {
-      logAuthErrorSafely('profile_init_details', detailsErr);
     }
   } catch (writeErr) {
-    if (isProfileInitializationError(writeErr)) throw writeErr;
     logAuthErrorSafely('profile_init_write', writeErr);
     throw new ProfileInitializationError('public_profile', true);
   }
 
   if (emailKey) clearPendingRegistrationProfile(emailKey);
-  return finalProfileToReturn;
+
+  return {
+    ...sanitizedPublicProfile,
+    email: resolvedEmail
+  } as UserProfile;
 }
 
 export async function updateUserProfileInFirestore(
@@ -1850,52 +1411,11 @@ export async function updateUserProfileInFirestore(
   if (!dbInstance) throw new Error('Firestore is not initialized.');
 
   const userDocRef = doc(dbInstance, 'users', uid);
-  const privateDocRef = doc(dbInstance, 'users', uid, 'private', 'account');
-  const profileDetailsRef = doc(dbInstance, 'users', uid, 'profileDetails', 'details');
   const nowISO = new Date().toISOString();
 
-  // Separate sensitive account fields (email, phone, canonical age, privacy) from public profile updates
-  // Strictly sanitize privileged & moderation fields: normal user profile updates cannot touch admin or moderation state
-  const {
-    email,
-    phone,
-    username,
-    isAdmin: _omitAdmin,
-    role: _omitRole,
-    canOrganize: _omitOrganize,
-    isBanned: _omitBanned,
-    isSuspended: _omitSuspended,
-    banReason: _omitBanReason,
-    banExpiresAt: _omitBanExpiresAt,
-    banExpiresAtTs: _omitBanExpiresAtTs,
-    bannedAt: _omitBannedAt,
-    bannedBy: _omitBannedBy,
-    unbannedAt: _omitUnbannedAt,
-    unbannedBy: _omitUnbannedBy,
-    hostingRestrictionReason: _omitHostReason,
-    hostingRestrictedAt: _omitHostAt,
-    hostingRestrictionExpiresAt: _omitHostExp,
-    hostingRestrictionExpiresAtTs: _omitHostExpTs,
-    hostingRestrictedBy: _omitHostBy,
-    ...publicUpdates
-  } = updates as any;
-
-  // SEC-21: Never persist base64 raster data URLs or untrusted URLs in avatar/photoURL/bannerUrl
-  if (publicUpdates.avatar !== undefined && publicUpdates.avatar !== '') {
-    if (!isSafeProfileImageUrl(publicUpdates.avatar)) {
-      throw new Error('Invalid profile picture URL. Please upload a valid JPEG, PNG, or WebP image.');
-    }
-  }
-  if (publicUpdates.photoURL !== undefined && publicUpdates.photoURL !== '') {
-    if (!isSafeProfileImageUrl(publicUpdates.photoURL)) {
-      throw new Error('Invalid profile photo URL.');
-    }
-  }
-  if (publicUpdates.bannerUrl !== undefined && publicUpdates.bannerUrl !== '') {
-    if (!isSafeBannerImageUrl(publicUpdates.bannerUrl)) {
-      throw new Error('Invalid profile banner URL. Please upload a valid JPEG, PNG, or WebP image.');
-    }
-  }
+  // Separate sensitive account fields (email) from public profile updates
+  // Strictly sanitize privileged fields: normal user profile updates cannot touch isAdmin, role, or canOrganize
+  const { email, username, isAdmin: _omitAdmin, role: _omitRole, canOrganize: _omitOrganize, ...publicUpdates } = updates as any;
 
   // Validate public user-generated text through content moderation
   if (publicUpdates.name) {
@@ -1911,197 +1431,54 @@ export async function updateUserProfileInFirestore(
     }
   }
 
-  // Read existing private/public state when updating privacy, age, or extended profile fields
-  // so Firestore rules invariants (hidden age & private profile stripping) are strictly upheld.
-  const affectsPrivacyOrAge =
-    publicUpdates.privacy !== undefined ||
-    publicUpdates.age !== undefined ||
-    publicUpdates.bio !== undefined ||
-    publicUpdates.favoriteSports !== undefined ||
-    publicUpdates.skills !== undefined;
-
-  let existingPrivate: PrivateAccountData | null = null;
-  let existingDetails: UserProfileDetailsData | null = null;
-  let existingPublic: Record<string, any> | null = null;
-
-  if (affectsPrivacyOrAge) {
-    const [privSnap, detailsSnap, pubSnap] = await Promise.all([
-      getDoc(privateDocRef).catch(() => null),
-      getDoc(profileDetailsRef).catch(() => null),
-      getDoc(userDocRef).catch(() => null)
-    ]);
-    if (privSnap?.exists()) existingPrivate = privSnap.data() as PrivateAccountData;
-    if (detailsSnap?.exists()) existingDetails = detailsSnap.data() as UserProfileDetailsData;
-    if (pubSnap?.exists()) existingPublic = pubSnap.data() as Record<string, any>;
-  }
-
-  const effectivePrivacy = {
-    showAge:
-      publicUpdates.privacy?.showAge ??
-      existingPrivate?.privacy?.showAge ??
-      existingPublic?.privacy?.showAge ??
-      true,
-    showPhone:
-      publicUpdates.privacy?.showPhone ??
-      existingPrivate?.privacy?.showPhone ??
-      false,
-    allowDirectInvites:
-      publicUpdates.privacy?.allowDirectInvites ??
-      existingPrivate?.privacy?.allowDirectInvites ??
-      existingPublic?.privacy?.allowDirectInvites ??
-      true,
-    isPrivateProfile:
-      publicUpdates.privacy?.isPrivateProfile ??
-      existingPrivate?.privacy?.isPrivateProfile ??
-      existingPublic?.privacy?.isPrivateProfile ??
-      false
-  };
-
-  const rawAgeCandidate =
-    publicUpdates.age !== undefined
-      ? publicUpdates.age
-      : existingPrivate?.age ?? existingPublic?.age;
-  const canonicalAge =
-    typeof rawAgeCandidate === 'number' && Number.isInteger(rawAgeCandidate) && rawAgeCandidate >= 10 && rawAgeCandidate <= 99
-      ? rawAgeCandidate
-      : undefined;
-
-  const canonicalBio =
-    publicUpdates.bio !== undefined
-      ? String(publicUpdates.bio).slice(0, 300)
-      : existingDetails?.bio ?? existingPublic?.bio ?? '';
-  const canonicalFavoriteSports =
-    publicUpdates.favoriteSports !== undefined
-      ? publicUpdates.favoriteSports
-      : existingDetails?.favoriteSports ?? existingPublic?.favoriteSports ?? [];
-  const canonicalSkills =
-    publicUpdates.skills !== undefined
-      ? publicUpdates.skills
-      : existingDetails?.skills ?? existingPublic?.skills ?? {};
-
-  // 1. Write sensitive personal fields (`email`, `phone`, canonical `age`, full `privacy`) to owner-only `/users/{uid}/private/account`
-  if (
-    email !== undefined ||
-    phone !== undefined ||
-    publicUpdates.age !== undefined ||
-    publicUpdates.privacy !== undefined
-  ) {
-    const privatePayload: Record<string, any> = sanitizeFirestoreData({
-      uid,
-      ...(email !== undefined && email !== '' ? { email } : {}),
-      ...(phone !== undefined ? { phone } : {}),
-      ...(canonicalAge !== undefined ? { age: canonicalAge } : {}),
-      privacy: effectivePrivacy,
-      updatedAt: nowISO
-    });
-    await setDoc(privateDocRef, privatePayload, { merge: true });
-  }
-
-  // 2. Write extended profile details (`bio`, `favoriteSports`, `skills`) to privacy-gated `/users/{uid}/profileDetails/details`
-  if (
-    publicUpdates.bio !== undefined ||
-    publicUpdates.favoriteSports !== undefined ||
-    publicUpdates.skills !== undefined ||
-    publicUpdates.privacy?.isPrivateProfile !== undefined
-  ) {
-    await setDoc(
-      profileDetailsRef,
-      sanitizeFirestoreData({
-        uid,
-        bio: canonicalBio,
-        favoriteSports: Array.isArray(canonicalFavoriteSports) ? canonicalFavoriteSports.slice(0, 10) : [],
-        skills: canonicalSkills && typeof canonicalSkills === 'object' ? canonicalSkills : {},
-        updatedAt: nowISO
-      }),
-      { merge: true }
-    );
-  }
-
-  // 3. Build SEC-14 compliant public `/users/{uid}` payload
-  const sanitizedPublicUpdates: Record<string, any> = sanitizeFirestoreData({
+  const payload: Record<string, any> = sanitizeFirestoreData({
     ...publicUpdates,
     updatedAt: nowISO
   });
 
-  if (affectsPrivacyOrAge) {
-    // Public doc stores only publicly needed flags (never `showPhone: true`)
-    sanitizedPublicUpdates.privacy = {
-      showAge: effectivePrivacy.showAge,
-      allowDirectInvites: effectivePrivacy.allowDirectInvites,
-      isPrivateProfile: effectivePrivacy.isPrivateProfile
-    };
-
-    // Enforce hidden age in Firestore: delete `age` from public `/users/{uid}` when hidden or profile is private
-    if (!effectivePrivacy.showAge || effectivePrivacy.isPrivateProfile || canonicalAge === undefined) {
-      sanitizedPublicUpdates.age = deleteField();
-    } else {
-      sanitizedPublicUpdates.age = canonicalAge;
-    }
-
-    // Enforce private profile in Firestore: scrub extended details from public `/users/{uid}` when private,
-    // and restore them cleanly when switched back to public.
-    if (effectivePrivacy.isPrivateProfile) {
-      sanitizedPublicUpdates.bio = deleteField();
-      sanitizedPublicUpdates.favoriteSports = deleteField();
-      sanitizedPublicUpdates.skills = deleteField();
-    } else if (publicUpdates.privacy?.isPrivateProfile === false) {
-      sanitizedPublicUpdates.bio = canonicalBio;
-      sanitizedPublicUpdates.favoriteSports = Array.isArray(canonicalFavoriteSports)
-        ? canonicalFavoriteSports.slice(0, 10)
-        : [];
-      sanitizedPublicUpdates.skills = canonicalSkills && typeof canonicalSkills === 'object' ? canonicalSkills : {};
-    }
-  }
-
-  // If username is being updated, execute username reservation + profile update in ONE atomic transaction (SEC-17)
+  // If username is being updated, perform atomic reservation first
   if (username !== undefined && username.trim()) {
     try {
-      await reserveOrUpdateUsername(uid, username.trim(), undefined, sanitizedPublicUpdates);
+      const snap = await getDoc(userDocRef);
+      const oldUsername = snap.exists() ? snap.data()?.username : undefined;
+      await reserveOrUpdateUsername(uid, username.trim(), oldUsername);
+      payload.username = username.trim();
     } catch (uErr) {
       logAuthErrorSafely('profile_update_username', uErr);
       throw uErr;
     }
-  } else {
-    try {
-      if (Object.keys(sanitizedPublicUpdates).length > 0) {
-        await setDoc(userDocRef, sanitizedPublicUpdates, { merge: true });
-      }
-    } catch (err) {
-      logAuthErrorSafely('profile_update_write', err);
-      throw err;
-    }
   }
-}
 
-/**
- * SEC-14: Fetches privacy-gated extended profile details (`/users/{userId}/profileDetails/details`).
- * Firestore security rules allow reads strictly for:
- * - The profile owner,
- * - Accepted friends (when `isPrivateProfile == true`),
- * - Verified administrators, or
- * - Signed-in users when the profile is public (`isPrivateProfile != true`).
- * Returns `null` cleanly when access is denied for unauthorized viewers of a private profile.
- */
-export async function fetchAuthorizedUserProfileDetails(
-  targetUserId: string
-): Promise<UserProfileDetailsData | null> {
-  if (!dbInstance || !isValidStorageResourceId(targetUserId)) return null;
   try {
-    const snap = await getDoc(doc(dbInstance, 'users', targetUserId, 'profileDetails', 'details'));
-    if (!snap.exists()) return null;
-    return snap.data() as UserProfileDetailsData;
-  } catch {
-    return null;
+    if (Object.keys(payload).length > 0) {
+      await setDoc(userDocRef, payload, { merge: true });
+    }
+    // If email is explicitly updated, save it to the private subcollection only
+    if (email !== undefined && email !== '') {
+      const privateDocRef = doc(dbInstance, 'users', uid, 'private', 'account');
+      await setDoc(
+        privateDocRef,
+        sanitizeFirestoreData({
+          email,
+          uid,
+          updatedAt: nowISO
+        }),
+        { merge: true }
+      );
+    }
+  } catch (err) {
+    logAuthErrorSafely('profile_update_write', err);
+    throw err;
   }
 }
 
 // Storage Service Functions & Client Image Compression Helper
 export function compressImageClient(file: File, maxDim = 400, quality = 0.82): Promise<{ blob: Blob; dataUrl: string }> {
   return new Promise((resolve, reject) => {
-    // SEC-21: Strictly validate real MIME type (never trust filename extension)
-    const validation = validateUploadFile(file, 'banner');
-    if (!validation.valid) {
-      reject(new Error(validation.error || 'Invalid file type. Only JPEG, PNG, and WebP images are supported.'));
+    // If not a valid image format, reject early
+    const isImage = file.type.startsWith('image/') || /\.(jpe?g|png|webp|gif|heic|bmp)$/i.test(file.name);
+    if (!isImage) {
+      reject(new Error('Invalid file type. Only JPEG, PNG, WEBP, and GIF images are supported.'));
       return;
     }
 
@@ -2165,352 +1542,147 @@ export function compressImageClient(file: File, maxDim = 400, quality = 0.82): P
   });
 }
 
-async function getBrokerIdToken(user: { getIdToken?: () => Promise<string> } | null | undefined): Promise<string> {
-  if (!user || typeof user.getIdToken !== 'function') {
-    throw new Error('Authentication session required. Please sign in again.');
-  }
-  const token = await user.getIdToken();
-  if (!token || typeof token !== 'string') {
-    throw new Error('Authentication session required. Please sign in again.');
-  }
-  return token;
-}
-
-interface BrokerUploadResponse {
-  success: boolean;
-  category?: UploadAssetCategory;
-  storagePath?: string;
-  downloadUrl?: string;
-  attachmentUrl?: string;
-  fileName?: string;
-  mimeType?: string;
-  contentType?: string;
-  sizeBytes?: number;
-  error?: string;
-}
-
-async function brokerUploadBinary(params: {
-  category: UploadAssetCategory;
-  targetId: string;
-  fileName?: string;
-  contentType: string;
-  payload: Blob;
-  idToken: string;
-  deferReplace?: boolean;
-}): Promise<BrokerUploadResponse> {
-  const safeHeaderFileName = sanitizeDisplayFileName(params.fileName, 'upload');
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${params.idToken}`,
-    'Content-Type': params.contentType,
-    'X-Storage-Category': params.category,
-    'X-Storage-Target-Id': params.targetId,
-    'X-Storage-File-Name': safeHeaderFileName
-  };
-  if (params.deferReplace) {
-    headers['X-Storage-Defer-Replace'] = 'true';
-  }
-  const res = await fetch('/api/storage/upload', {
-    method: 'POST',
-    headers,
-    body: params.payload
-  });
-
-  const data = (await res.json().catch(() => null)) as BrokerUploadResponse | null;
-  if (!res.ok || !data?.success) {
-    throw new Error(data?.error || `Storage upload failed (HTTP ${res.status}).`);
-  }
-  return data;
-}
-
-async function brokerDeleteStoragePath(storagePath: string, idToken: string): Promise<void> {
-  const res = await fetch('/api/storage/delete', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${idToken}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({ storagePath })
-  });
-  if (!res.ok) {
-    const data = (await res.json().catch(() => null)) as { error?: string } | null;
-    throw new Error(data?.error || `Storage delete failed (HTTP ${res.status}).`);
-  }
-}
-
-async function brokerDownloadPrivateBlob(
-  storagePath: string,
-  idToken: string
-): Promise<{ blob: Blob; objectUrl: string; revoke: () => void }> {
-  const res = await fetch(`/api/storage/download?path=${encodeURIComponent(storagePath)}`, {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${idToken}`
-    }
-  });
-  if (!res.ok) {
-    const data = (await res.json().catch(() => null)) as { error?: string } | null;
-    throw new Error(data?.error || `Unable to retrieve private file (HTTP ${res.status}).`);
-  }
-  const blob = await res.blob();
-  const objectUrl = URL.createObjectURL(blob);
-  return {
-    blob,
-    objectUrl,
-    revoke: () => {
-      try {
-        URL.revokeObjectURL(objectUrl);
-      } catch {}
-    }
-  };
-}
-
-/**
- * Best-effort cleanup for a user-owned Storage object (by Storage path, `/api/storage/public/...`,
- * or legacy La3ib download URL). Routed strictly through Server-Brokered `/api/storage/delete`.
- */
-export async function deleteUserStorageObject(storagePathOrUrl: string): Promise<void> {
-  if (!storagePathOrUrl) return;
-  const currentAuthUser = authInstance?.currentUser;
-  if (!currentAuthUser?.uid) return;
-
-  const trimmed = storagePathOrUrl.trim();
-  const objectPath =
-    trimmed.startsWith('https://') || trimmed.startsWith('/api/storage/')
-      ? extractLa3ibStoragePathFromUrl(trimmed)
-      : trimmed;
-  if (!objectPath || !objectPath.startsWith(`users/${currentAuthUser.uid}/`)) {
-    return;
-  }
-  try {
-    const idToken = await getBrokerIdToken(currentAuthUser);
-    await brokerDeleteStoragePath(objectPath, idToken);
-  } catch (err) {
-    console.warn('[Storage Cleanup] Notice deleting orphaned user image:', err);
-  }
-}
-
-/**
- * SEC-05, SEC-21 & Option A: Securely uploads a user profile avatar via Server-Brokered `/api/storage/upload`.
- * - Strictly validates real File.type MIME (JPEG, PNG, WebP only) and size.
- * - Compresses client-side to 400px JPEG (<= 512KB stored limit) for $0 Cloudflare D1 efficiency.
- * - Strictly enforces authenticated ownership (`auth.currentUser.uid === userId`) client-side and server-side.
- * - Server automatically cleans up prior avatar objects for the user after the new upload succeeds.
- * - NEVER falls back to storing base64 data URLs in Firestore or Firebase Auth `photoURL`.
- */
 export async function uploadUserProfilePicture(file: File, userId: string): Promise<string> {
   const currentAuthUser = authInstance?.currentUser;
-  if (!currentAuthUser?.uid) {
-    throw new Error('You must be signed in to upload a profile picture.');
-  }
-  if (userId && currentAuthUser.uid !== userId) {
+  const effectiveUserId = currentAuthUser?.uid || userId;
+
+  if (currentAuthUser?.uid && currentAuthUser.uid !== effectiveUserId) {
     throw new Error('Unauthorized: You can only upload a profile photo for your own account.');
   }
-  const effectiveUserId = currentAuthUser.uid;
 
-  const validation = validateUploadFile(file, 'avatar');
-  if (!validation.valid) {
-    throw new Error(validation.error || 'Invalid file type. Only JPEG, PNG, and WebP images are supported.');
+  // Validate format
+  const isImage = file.type.startsWith('image/') || /\.(jpe?g|png|webp|gif|heic|bmp)$/i.test(file.name);
+  if (!isImage) {
+    throw new Error('Invalid file type. Only JPEG, PNG, WEBP, and GIF images are supported.');
   }
 
-  // 1. Optimize image client-side for fast loading and D1 free-tier size compliance
-  let uploadBlob: Blob = file;
-  let uploadMime = validation.normalizedMime || 'image/jpeg';
+  const maxSizeBytes = 10 * 1024 * 1024; // 10MB input limit
+  if (file.size > maxSizeBytes) {
+    throw new Error('File size exceeds the limit. Please choose a smaller image (under 10MB).');
+  }
+
+  // 1. Optimize image client-side to ensure lightweight transmission and fast loading
+  let optimizedData: { blob: Blob; dataUrl: string };
   try {
-    const optimizedData = await compressImageClient(file, 400, 0.82);
-    if (optimizedData.blob && optimizedData.blob.size > 0) {
-      uploadBlob = optimizedData.blob;
-      uploadMime = optimizedData.blob.type === 'image/jpeg' ? 'image/jpeg' : uploadMime;
-    }
+    optimizedData = await compressImageClient(file, 400, 0.82);
   } catch (err: any) {
-    console.warn('[Avatar Upload] Compression notice, validating original file:', err);
+    console.warn('[Avatar Upload] Compression notice, falling back to original file:', err);
+    optimizedData = { blob: file, dataUrl: '' };
   }
 
-  if (uploadBlob.size <= 0 || uploadBlob.size > UPLOAD_LIMITS_BYTES.avatar.maxStoredBytes) {
-    throw new Error('Profile image exceeds the 512KB storage limit. Please choose a smaller image.');
-  }
-
-  // 2. Upload strictly through Server-Brokered Storage API (no base64 fallback!)
-  const idToken = await getBrokerIdToken(currentAuthUser);
-  let uploadRes: BrokerUploadResponse;
-  try {
-    uploadRes = await brokerUploadBinary({
-      category: 'avatar',
-      targetId: effectiveUserId,
-      fileName: file.name,
-      contentType: uploadMime,
-      payload: uploadBlob,
-      idToken
-    });
-  } catch (storageErr) {
-    console.error('[Avatar Upload] Server-brokered Storage upload failed:', storageErr);
-    throw new Error('Could not upload your profile picture. Your previous photo was kept—please try again.');
-  }
-
-  const downloadUrl = uploadRes.downloadUrl || '';
-  if (!isSafeProfileImageUrl(downloadUrl)) {
-    if (uploadRes.storagePath) {
-      await brokerDeleteStoragePath(uploadRes.storagePath, idToken).catch(() => {});
-    }
-    throw new Error('Uploaded profile picture URL failed security verification.');
-  }
-
-  // 3. Sync Auth profile photoURL (convert relative same-origin path to absolute origin URL for Firebase Auth)
-  try {
-    const authPhotoUrl =
-      downloadUrl.startsWith('/') &&
-      typeof window !== 'undefined' &&
-      /^https?:\/\//i.test(window.location?.origin || '')
-        ? `${window.location.origin}${downloadUrl}`
-        : downloadUrl;
-    await updateProfile(currentAuthUser, { photoURL: authPhotoUrl });
-  } catch (authProfileErr) {
-    console.warn('[Avatar Upload] Notice updating auth profile photoURL:', authProfileErr);
-  }
-
-  return downloadUrl;
-}
-
-/**
- * SEC-05, SEC-21 & Option A: Securely uploads a venue photo via Server-Brokered `/api/storage/upload`.
- * - Strictly requires authenticated verified administrator (enforced both client-side and server-side against named DB).
- * - Validates `venueId` (prevents path traversal) and real `file.type` MIME (JPEG, PNG, WebP).
- * - Compresses client-side to 1400px JPEG when oversized so stored files stay compact (<= 1.5MB) in Cloudflare D1.
- */
-export async function uploadVenuePhoto(file: File, venueId: string): Promise<string> {
-  const currentAuthUser = authInstance?.currentUser;
-  if (!currentAuthUser?.uid) {
-    throw new Error('Unauthorized: Administrator sign-in is required to upload venue photos.');
-  }
-  const isAdmin = await checkIsAdminInFirestore();
-  if (!isAdmin) {
-    throw new Error('Unauthorized: Verified administrator privileges are required to upload venue photos.');
-  }
-  if (!isValidStorageResourceId(venueId)) {
-    throw new Error('Invalid venue identifier.');
-  }
-
-  const validation = validateUploadFile(file, 'venue');
-  if (!validation.valid || !validation.normalizedMime) {
-    throw new Error(validation.error || 'Invalid venue photo. Only JPEG, PNG, and WebP images are allowed.');
-  }
-
-  let uploadBlob: Blob = file;
-  let uploadMime = validation.normalizedMime;
-  if (file.size > 400 * 1024) {
+  // 2. If Firebase Storage is configured and authenticated, upload the optimized image
+  if (storageInstance && currentAuthUser) {
     try {
-      const optimizedData = await compressImageClient(file, 1400, 0.82);
-      if (optimizedData.blob && optimizedData.blob.size > 0 && optimizedData.blob.size < file.size) {
-        uploadBlob = optimizedData.blob;
-        uploadMime = optimizedData.blob.type === 'image/jpeg' ? 'image/jpeg' : uploadMime;
+      const storageRef = ref(storageInstance, `users/${effectiveUserId}/avatar_${Date.now()}.jpg`);
+      const uploadResult = await uploadBytes(storageRef, optimizedData.blob, {
+        contentType: 'image/jpeg'
+      });
+      const downloadUrl = await getDownloadURL(uploadResult.ref);
+      
+      // Update Auth Profile photoURL if available
+      try {
+        await updateProfile(currentAuthUser, { photoURL: downloadUrl });
+      } catch (authProfileErr) {
+        console.warn('[Avatar Upload] Notice updating auth profile photoURL:', authProfileErr);
       }
-    } catch (err) {
-      console.warn('[Venue Upload] Compression notice, validating original file:', err);
+
+      return downloadUrl;
+    } catch (storageErr) {
+      console.warn('[Avatar Upload] Firebase Storage upload notice, falling back to optimized payload:', storageErr);
+      // Fallback: If Storage has CORS/network issue, return the compact optimized dataUrl (~25KB)
+      if (optimizedData.dataUrl) {
+        try {
+          await updateProfile(currentAuthUser, { photoURL: optimizedData.dataUrl });
+        } catch {}
+        return optimizedData.dataUrl;
+      }
+      throw storageErr;
     }
   }
 
-  if (uploadBlob.size <= 0 || uploadBlob.size > UPLOAD_LIMITS_BYTES.venue.maxStoredBytes) {
-    throw new Error('Venue photo exceeds the 1.5MB storage limit. Please choose a smaller image.');
+  // 3. Fallback for offline or demonstration mode
+  if (optimizedData.dataUrl) {
+    return optimizedData.dataUrl;
   }
 
-  const idToken = await getBrokerIdToken(currentAuthUser);
-  const uploadRes = await brokerUploadBinary({
-    category: 'venue',
-    targetId: venueId,
-    fileName: file.name,
-    contentType: uploadMime,
-    payload: uploadBlob,
-    idToken
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (e) => resolve(e.target?.result as string);
+    reader.onerror = () => reject(new Error('Failed to process image file.'));
+    reader.readAsDataURL(file);
   });
+}
 
-  const downloadUrl = uploadRes.downloadUrl || '';
-  if (!isSafeVenueImageUrl(downloadUrl)) {
-    if (uploadRes.storagePath) {
-      await brokerDeleteStoragePath(uploadRes.storagePath, idToken).catch(() => {});
-    }
-    throw new Error('Uploaded venue photo URL failed security verification.');
-  }
-  return downloadUrl;
+export async function uploadVenuePhoto(file: File, venueId: string): Promise<string> {
+  if (!storageInstance) throw new Error('Firebase Storage is not configured.');
+  const fileExt = file.name.split('.').pop() || 'jpg';
+  const storageRef = ref(storageInstance, `venues/${venueId}/photo_${Date.now()}.${fileExt}`);
+  const uploadResult = await uploadBytes(storageRef, file, {
+    contentType: file.type || 'image/jpeg'
+  });
+  return await getDownloadURL(uploadResult.ref);
 }
 
 /**
- * SEC-05, SEC-21 & Option A: Uploads a profile banner image (JPEG, PNG, WebP) via Server-Brokered
- * `/api/storage/upload` and atomically updates `/users/{uid}.bannerUrl`.
- * - NEVER falls back to storing base64 data URLs in Firestore.
- * - Uses deferred replacement cleanup: if Firestore update fails, rolls back the new upload and
- *   preserves the previous banner; once Firestore succeeds, automatically deletes the old banner from D1.
+ * Uploads a profile banner image (JPG, PNG, WebP) to Firebase Storage (or returns optimized dataUrl fallback).
+ * Automatically updates user profile document with bannerUrl.
  */
 export async function uploadUserBanner(file: File, userId: string): Promise<string> {
   const currentAuthUser = authInstance?.currentUser;
-  if (!currentAuthUser?.uid) {
-    throw new Error('You must be signed in to upload a profile banner.');
-  }
-  if (userId && currentAuthUser.uid !== userId) {
+  const effectiveUserId = currentAuthUser?.uid || userId;
+
+  if (currentAuthUser?.uid && currentAuthUser.uid !== effectiveUserId) {
     throw new Error('Unauthorized: You can only upload a profile banner for your own account.');
   }
-  const effectiveUserId = currentAuthUser.uid;
 
-  const validation = validateUploadFile(file, 'banner');
-  if (!validation.valid) {
-    throw new Error(validation.error || 'Invalid file type. Only JPEG, PNG, and WebP images are supported.');
+  const isImage = file.type.startsWith('image/') || /\.(jpe?g|png|webp|gif|heic|bmp)$/i.test(file.name);
+  if (!isImage) {
+    throw new Error('Invalid file type. Only JPEG, PNG, WEBP, and GIF images are supported.');
   }
 
-  // Capture existing banner URL so we can delete it after Firestore commits the replacement
-  let previousBannerUrl = '';
-  if (dbInstance && effectiveUserId !== 'guest') {
-    try {
-      const existingSnap = await getDoc(doc(dbInstance, 'users', effectiveUserId));
-      const existingData = existingSnap.exists() ? existingSnap.data() : null;
-      if (existingData && typeof existingData.bannerUrl === 'string') {
-        previousBannerUrl = existingData.bannerUrl;
-      }
-    } catch {
-      // Non-fatal
-    }
+  const maxSizeBytes = 15 * 1024 * 1024; // 15MB input limit
+  if (file.size > maxSizeBytes) {
+    throw new Error('File size exceeds the limit. Please choose a smaller image (under 15MB).');
   }
 
-  // Compress banner horizontally (1200px max width, 0.82 quality) for D1 free-tier compliance
-  let uploadBlob: Blob = file;
-  let uploadMime = validation.normalizedMime || 'image/jpeg';
+  // Compress banner horizontally (e.g. 1200px max width, 0.82 quality)
+  let optimizedData: { blob: Blob; dataUrl: string };
   try {
-    const optimizedData = await compressImageClient(file, 1200, 0.82);
-    if (optimizedData.blob && optimizedData.blob.size > 0) {
-      uploadBlob = optimizedData.blob;
-      uploadMime = optimizedData.blob.type === 'image/jpeg' ? 'image/jpeg' : uploadMime;
-    }
+    optimizedData = await compressImageClient(file, 1200, 0.82);
   } catch (err: any) {
-    console.warn('[Banner Upload] Compression notice, validating original file:', err);
+    console.warn('[Banner Upload] Compression notice, falling back to original file:', err);
+    optimizedData = { blob: file, dataUrl: '' };
   }
 
-  if (uploadBlob.size <= 0 || uploadBlob.size > UPLOAD_LIMITS_BYTES.banner.maxStoredBytes) {
-    throw new Error('Banner image exceeds the 1MB storage limit. Please choose a smaller image.');
-  }
+  let finalBannerUrl = '';
 
-  const idToken = await getBrokerIdToken(currentAuthUser);
-  let uploadRes: BrokerUploadResponse;
-  try {
-    uploadRes = await brokerUploadBinary({
-      category: 'banner',
-      targetId: effectiveUserId,
-      fileName: file.name,
-      contentType: uploadMime,
-      payload: uploadBlob,
-      idToken,
-      deferReplace: true
-    });
-  } catch (storageErr) {
-    console.error('[Banner Upload] Server-brokered Storage upload failed:', storageErr);
-    throw new Error('Could not upload your profile banner. Your previous banner was kept—please try again.');
-  }
-
-  const finalBannerUrl = uploadRes.downloadUrl || '';
-  if (!isSafeBannerImageUrl(finalBannerUrl)) {
-    if (uploadRes.storagePath) {
-      await brokerDeleteStoragePath(uploadRes.storagePath, idToken).catch(() => {});
+  if (storageInstance && currentAuthUser) {
+    try {
+      const storageRef = ref(storageInstance, `users/${effectiveUserId}/banner_${Date.now()}.jpg`);
+      const uploadResult = await uploadBytes(storageRef, optimizedData.blob, {
+        contentType: 'image/jpeg'
+      });
+      finalBannerUrl = await getDownloadURL(uploadResult.ref);
+    } catch (storageErr) {
+      console.warn('[Banner Upload] Storage upload notice, using optimized payload:', storageErr);
+      if (optimizedData.dataUrl) {
+        finalBannerUrl = optimizedData.dataUrl;
+      } else {
+        throw storageErr;
+      }
     }
-    throw new Error('Uploaded banner URL failed security verification.');
+  } else if (optimizedData.dataUrl) {
+    finalBannerUrl = optimizedData.dataUrl;
+  } else {
+    finalBannerUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = (e) => resolve(e.target?.result as string);
+      reader.onerror = () => reject(new Error('Failed to process image file.'));
+      reader.readAsDataURL(file);
+    });
   }
 
-  if (dbInstance && effectiveUserId !== 'guest') {
+  if (dbInstance && effectiveUserId && effectiveUserId !== 'guest') {
     try {
       const userDocRef = doc(dbInstance, 'users', effectiveUserId);
       await updateDoc(userDocRef, {
@@ -2518,40 +1690,23 @@ export async function uploadUserBanner(file: File, userId: string): Promise<stri
         updatedAt: new Date().toISOString()
       });
     } catch (dbErr) {
-      // Roll back uploaded file via /api/storage/delete so no orphaned Storage object remains
-      if (uploadRes.storagePath) {
-        await brokerDeleteStoragePath(uploadRes.storagePath, idToken).catch(() => {});
-      }
-      console.error('[Banner Upload] Failed updating user doc bannerUrl; cleaned up uploaded file:', dbErr);
-      throw new Error('Could not save your new banner right now. Your previous banner was kept—please try again.');
+      console.warn('[Banner Upload] Notice updating user doc bannerUrl:', dbErr);
     }
-  }
-
-  // Best-effort cleanup of the replaced banner from D1 after Firestore commit succeeds
-  if (previousBannerUrl && previousBannerUrl !== finalBannerUrl) {
-    await deleteUserStorageObject(previousBannerUrl).catch(() => {});
   }
 
   return finalBannerUrl;
 }
 
 /**
- * Removes custom banner from user profile, returning them to the default brand banner
- * and automatically cleaning up the stored banner file from D1.
+ * Removes custom banner from user profile, returning them to the default brand banner.
  */
 export async function removeUserBanner(userId: string): Promise<void> {
   const currentAuthUser = authInstance?.currentUser;
   const effectiveUserId = currentAuthUser?.uid || userId;
 
-  let previousBannerUrl = '';
   if (dbInstance && effectiveUserId && effectiveUserId !== 'guest') {
     try {
       const userDocRef = doc(dbInstance, 'users', effectiveUserId);
-      const existingSnap = await getDoc(userDocRef);
-      const existingData = existingSnap.exists() ? existingSnap.data() : null;
-      if (existingData && typeof existingData.bannerUrl === 'string') {
-        previousBannerUrl = existingData.bannerUrl;
-      }
       await updateDoc(userDocRef, {
         bannerUrl: '',
         updatedAt: new Date().toISOString()
@@ -2560,22 +1715,16 @@ export async function removeUserBanner(userId: string): Promise<void> {
       console.warn('[Banner Removal] Notice updating user doc bannerUrl:', dbErr);
     }
   }
-
-  if (previousBannerUrl) {
-    await deleteUserStorageObject(previousBannerUrl).catch(() => {});
-  }
 }
 
 /**
- * 5-Star Rating Service (SEC-03 Atomic Transaction):
+ * 5-Star Rating Service:
  * Submits a rating (1 to 5) from a participant/organizer to another participant of a completed game.
- * Enforces inside a single Firestore transaction:
- * - Rater is authenticated (matches auth.currentUser.uid when Auth is active) and not rating themselves.
+ * Validates:
+ * - Rater is authenticated and not rating themselves.
  * - Rating is an integer from 1 to 5.
- * - Game exists, is NOT cancelled or moderated, and is completed/expired.
- * - Both rater and target actually participated in the game.
- * - Deterministic `/ratings/{gameId}_{raterId}_{targetUserId}` does not already exist (no duplicate ratings).
- * - Atomically updates target user's `rating`, `ratingAverage`, `ratingCount`, `ratingSum`, and `lastRatingId`.
+ * - Creates a unique document `/ratings/{gameId}_{raterId}_{targetUserId}`.
+ * - Recalculates average rating and rating count and updates target user document in Firestore.
  */
 export async function submitPlayerRatingInFirestore(
   gameId: string,
@@ -2588,10 +1737,6 @@ export async function submitPlayerRatingInFirestore(
   if (!raterId || !targetUserId || !gameId) {
     throw new Error('Invalid arguments: gameId, raterId, and targetUserId are required.');
   }
-  const activeUid = authInstance?.currentUser?.uid;
-  if (activeUid && activeUid !== raterId) {
-    throw new Error('Authenticated user does not match rater identity.');
-  }
   if (raterId === targetUserId) {
     throw new Error('Self-rating is not allowed.');
   }
@@ -2602,107 +1747,56 @@ export async function submitPlayerRatingInFirestore(
 
   const ratingDocId = `${gameId}_${raterId}_${targetUserId}`;
   const ratingDocRef = doc(dbInstance, 'ratings', ratingDocId);
-  const gameDocRef = doc(dbInstance, 'games', gameId);
-  const targetUserRef = doc(dbInstance, 'users', targetUserId);
-  const raterParticipantRef = doc(dbInstance, 'games', gameId, 'participants', raterId);
-  const targetParticipantRef = doc(dbInstance, 'games', gameId, 'participants', targetUserId);
   const nowISO = new Date().toISOString();
 
-  const isMemberOfGame = (gameData: Record<string, any>, uid: string, subdocExists: boolean): boolean => {
-    if (subdocExists) return true;
-    if (gameData.organizerId === uid || gameData.organizer?.id === uid) return true;
-    if (Array.isArray(gameData.participantIds) && gameData.participantIds.includes(uid)) return true;
-    if (
-      Array.isArray(gameData.participants) &&
-      gameData.participants.some((p: any) => p?.userId === uid || p?.id === uid)
-    ) {
-      return true;
-    }
-    return false;
-  };
+  // 1. Create rating record
+  await setDoc(ratingDocRef, {
+    id: ratingDocId,
+    gameId,
+    raterId,
+    targetUserId,
+    rating: cleanRating,
+    sport: sport || 'Football',
+    createdAt: nowISO
+  });
+
+  // 2. Fetch all ratings for target user to calculate true average
+  let totalRating = cleanRating;
+  let count = 1;
 
   try {
-    return await runTransaction(dbInstance, async (transaction) => {
-      const [gameSnap, existingRatingSnap, targetUserSnap, raterPartSnap, targetPartSnap] = await Promise.all([
-        transaction.get(gameDocRef),
-        transaction.get(ratingDocRef),
-        transaction.get(targetUserRef),
-        transaction.get(raterParticipantRef),
-        transaction.get(targetParticipantRef)
-      ]);
-
-      if (!gameSnap.exists()) {
-        throw new Error('Game not found.');
-      }
-      const gameData = gameSnap.data() as Record<string, any>;
-
-      if (gameData.status === 'Cancelled' || gameData.moderated === true) {
-        throw new Error('Players cannot be rated for cancelled or moderated games.');
-      }
-      const isCompleted = gameData.status === 'Completed' || isGameExpiredKuwait(gameData);
-      if (!isCompleted) {
-        throw new Error('Players can only be rated after the match has finished.');
-      }
-
-      if (!isMemberOfGame(gameData, raterId, raterPartSnap.exists())) {
-        throw new Error('Only participants who played in this match can submit ratings.');
-      }
-      if (!isMemberOfGame(gameData, targetUserId, targetPartSnap.exists())) {
-        throw new Error('You can only rate players who participated in this match.');
-      }
-
-      if (existingRatingSnap.exists()) {
-        throw new Error('You have already rated this player for this match.');
-      }
-
-      if (!targetUserSnap.exists()) {
-        throw new Error('Target player profile not found.');
-      }
-
-      const targetData = targetUserSnap.data() as Record<string, any>;
-      const oldCount =
-        typeof targetData.ratingCount === 'number' && Number.isInteger(targetData.ratingCount) && targetData.ratingCount >= 0
-          ? targetData.ratingCount
-          : 0;
-      const oldSum =
-        typeof targetData.ratingSum === 'number' && Number.isFinite(targetData.ratingSum) && targetData.ratingSum >= 0
-          ? targetData.ratingSum
-          : oldCount > 0 && typeof targetData.ratingAverage === 'number'
-            ? targetData.ratingAverage * oldCount
-            : oldCount > 0 && typeof targetData.rating === 'number'
-              ? targetData.rating * oldCount
-              : 0;
-
-      const newCount = oldCount + 1;
-      const newSum = Math.round((oldSum + cleanRating) * 100) / 100;
-      const newAverage = Math.round((newSum / newCount) * 10) / 10;
-
-      transaction.set(ratingDocRef, {
-        id: ratingDocId,
-        gameId,
-        raterId,
-        targetUserId,
-        rating: cleanRating,
-        sport: sport || gameData.sport || 'Football',
-        createdAt: nowISO
+    const ratingsCol = collection(dbInstance, 'ratings');
+    const q = query(ratingsCol, where('targetUserId', '==', targetUserId));
+    const snap = await getDocs(q);
+    if (!snap.empty) {
+      let sum = 0;
+      snap.forEach(d => {
+        const r = Number(d.data()?.rating);
+        if (!isNaN(r) && r >= 1 && r <= 5) {
+          sum += r;
+        }
       });
-
-      transaction.update(targetUserRef, {
-        rating: newAverage,
-        ratingAverage: newAverage,
-        ratingCount: newCount,
-        ratingSum: newSum,
-        lastRatingId: ratingDocId,
-        updatedAt: nowISO
-      });
-
-      return { ratingAverage: newAverage, ratingCount: newCount };
-    });
-  } catch (err: any) {
-    console.error('[Rating] Atomic rating transaction failed:', err);
-    handleFirestoreError(err, OperationType.WRITE, `ratings/${ratingDocId}`);
-    throw err;
+      count = snap.size;
+      totalRating = Math.round((sum / count) * 10) / 10;
+    }
+  } catch (qErr) {
+    console.warn('[Rating] Notice calculating aggregate ratings:', qErr);
   }
+
+  // 3. Update target user public profile document with cached rating
+  try {
+    const targetUserRef = doc(dbInstance, 'users', targetUserId);
+    await updateDoc(targetUserRef, {
+      rating: totalRating,
+      ratingAverage: totalRating,
+      ratingCount: count,
+      updatedAt: nowISO
+    });
+  } catch (uErr) {
+    console.warn('[Rating] Notice updating target user doc rating:', uErr);
+  }
+
+  return { ratingAverage: totalRating, ratingCount: count };
 }
 
 /**
@@ -2756,6 +1850,7 @@ export interface CreateGameFirestoreInput {
   currentPlayers?: number;
   totalCourtCostKWD: number;
   totalCost?: number;
+  confirmedVenueCostKWD?: number | null;
   pricePerPlayerKWD: number;
   pricePerPlayer?: number;
   skillLevel: string;
@@ -2765,7 +1860,8 @@ export interface CreateGameFirestoreInput {
   description?: string;
   linkedBookingId?: string;
   bookingRef?: string;
-  bookingStoragePath?: string;
+  bookingConfirmationUrl?: string | null;
+  bookingStoragePath?: string | null;
   cancellationPolicy?: string;
   costSharing?: GameCostSharing;
   coordinates?: { x: number; y: number };
@@ -2878,7 +1974,7 @@ export async function createGameInFirestore(
     throw new Error('User must be authenticated to create a game.');
   }
 
-  // Validate required fields
+  // Validate required fields & moderation
   if (!gameInput.title?.trim()) throw new Error('Game title is required.');
   const titleMod = moderateText(gameInput.title);
   if (!titleMod.allowed) {
@@ -2890,42 +1986,49 @@ export async function createGameInFirestore(
       throw new Error(descMod.explanationEn || 'Game description violates community safety guidelines.');
     }
   }
-  if (!gameInput.sport) throw new Error('Sport is required.');
-  if (!gameInput.date || !isValidIsoDateString(gameInput.date)) {
-    throw new Error('A valid calendar date (YYYY-MM-DD) is required.');
-  }
-  if (!gameInput.startTime || !isValidTime24String(gameInput.startTime)) {
-    throw new Error('A valid start time (HH:mm) is required.');
-  }
-  const normalizedDate = gameInput.date.trim();
-  const normalizedStartTime = gameInput.startTime.trim();
-  const normalizedEndTime = normalizeGameEndTime(normalizedStartTime, gameInput.endTime);
-  if (!normalizedEndTime) {
-    throw new Error('A valid end time (HH:mm) is required.');
-  }
-  const canonicalEndAtDate = computeCanonicalGameEndAtDate(
-    normalizedDate,
-    normalizedStartTime,
-    normalizedEndTime
-  );
-  if (!canonicalEndAtDate) {
-    throw new Error('Unable to compute valid match end time in Kuwait timezone.');
-  }
-  if (!gameInput.courtName?.trim()) throw new Error('Court name / venue is required.');
   if (!gameInput.area) throw new Error('Area is required.');
-  if (!gameInput.maxPlayers || gameInput.maxPlayers < 2 || gameInput.maxPlayers > 50) {
-    throw new Error('Max players must be between 2 and 50.');
+
+  const authoritativeConfirmedCost =
+    typeof gameInput.confirmedVenueCostKWD === 'number' &&
+    Number.isFinite(gameInput.confirmedVenueCostKWD) &&
+    gameInput.confirmedVenueCostKWD >= 0
+      ? Number(gameInput.confirmedVenueCostKWD.toFixed(3))
+      : undefined;
+
+  const costSharingMethods = gameInput.costSharing
+    ? getCostSharingMethods(gameInput.costSharing)
+    : [];
+
+  const fullValidation = validateGameInput(
+    {
+      title: gameInput.title,
+      sport: gameInput.sport,
+      skillLevel: gameInput.skillLevel,
+      date: gameInput.date,
+      startTime: gameInput.startTime,
+      endTime: gameInput.endTime,
+      courtName: gameInput.courtName,
+      latitude: gameInput.latitude,
+      longitude: gameInput.longitude,
+      coordinates: gameInput.coordinates,
+      maxPlayers: gameInput.maxPlayers,
+      costSharingEnabled: Boolean(gameInput.costSharing?.enabled),
+      totalCourtCostKWD: gameInput.totalCourtCostKWD ?? gameInput.totalCost,
+      confirmedVenueCostKWD: authoritativeConfirmedCost,
+      pricePerPlayerKWD: gameInput.pricePerPlayerKWD ?? gameInput.pricePerPlayer,
+      costSharingMethods,
+      wamdPhoneNumber: gameInput.costSharing?.wamdPhoneNumber,
+    },
+    { maxPlayersUpperLimit: 50 }
+  );
+  if (!fullValidation.valid) {
+    throw new Error(fullValidation.firstError || 'Invalid game details.');
   }
 
-  // Sync with authoritative server clock if no offset was provided so lifecycle & hosting
-  // calculations resist device clock skew (Firestore Security Rules also enforce request.time authoritatively)
-  let effectiveTimeOffsetMs = Number.isFinite(serverTimeOffsetMs) ? serverTimeOffsetMs : 0;
-  if (effectiveTimeOffsetMs === 0) {
-    effectiveTimeOffsetMs = await fetchAuthoritativeServerTimeOffset();
-  }
-  if (canonicalEndAtDate.getTime() <= Date.now() + effectiveTimeOffsetMs) {
-    throw new Error('Match end time must be in the future (Kuwait time).');
-  }
+  const effectiveTotalCost = Number(gameInput.totalCourtCostKWD ?? gameInput.totalCost ?? 0);
+  const flooredPricePerPlayer = gameInput.costSharing?.enabled
+    ? calculateFlooredPerPlayerShareKWD(effectiveTotalCost, gameInput.maxPlayers)
+    : 0;
 
   const gamesCollectionRef = collection(dbInstance, 'games');
   const gameDocRef = gameInput.id 
@@ -2934,10 +2037,8 @@ export async function createGameInFirestore(
 
   const gameId = gameDocRef.id;
   const nowISO = new Date().toISOString();
-  const initialMaxPlayers = Number(gameInput.maxPlayers);
-  const initialStatus = computeExpectedActiveGameStatus(1, initialMaxPlayers);
 
-  // Resolve location with full backwards compatibility and dual coordinates + lat/lng
+  // Resolve location with validated explicit coordinates
   const resolvedLoc = resolveGameLocation({
     coordinates: gameInput.coordinates,
     latitude: gameInput.latitude,
@@ -2948,7 +2049,7 @@ export async function createGameInFirestore(
     locationLabel: gameInput.locationLabel
   });
 
-  // Construct clean document with no undefined fields and authoritative canonical endAt
+  // Construct clean document with no undefined fields
   const rawDocument: Record<string, any> = {
     id: gameId,
     organizerId: organizerUser.uid,
@@ -2956,10 +2057,9 @@ export async function createGameInFirestore(
     organizerPhotoURL: userProfile?.avatar || organizerUser.photoURL || '',
     title: gameInput.title.trim(),
     sport: gameInput.sport,
-    date: normalizedDate,
-    startTime: normalizedStartTime,
-    endTime: normalizedEndTime,
-    endAt: canonicalEndAtDate,
+    date: gameInput.date,
+    startTime: gameInput.startTime,
+    endTime: gameInput.endTime,
     courtName: gameInput.courtName.trim(),
     venue: gameInput.venue || gameInput.courtName.trim(),
     area: gameInput.area,
@@ -2972,27 +2072,27 @@ export async function createGameInFirestore(
     longitude: resolvedLoc.longitude,
     isIndoor: Boolean(gameInput.isIndoor),
     indoorAC: gameInput.indoorAC !== undefined ? Boolean(gameInput.indoorAC) : Boolean(gameInput.isIndoor),
-    skillLevel: gameInput.skillLevel || 'Intermediate',
+    skillLevel: gameInput.skillLevel,
     gender: gameInput.gender || 'Everyone',
-    maxPlayers: initialMaxPlayers,
+    maxPlayers: Number(gameInput.maxPlayers),
     currentPlayers: 1, // Organizer is the initial player
-    pricePerPlayer: Number(gameInput.pricePerPlayerKWD ?? gameInput.pricePerPlayer ?? 0),
-    pricePerPlayerKWD: Number(gameInput.pricePerPlayerKWD ?? gameInput.pricePerPlayer ?? 0),
-    totalCost: Number(gameInput.totalCourtCostKWD ?? gameInput.totalCost ?? 0),
-    totalCourtCostKWD: Number(gameInput.totalCourtCostKWD ?? gameInput.totalCost ?? 0),
+    pricePerPlayer: flooredPricePerPlayer,
+    pricePerPlayerKWD: flooredPricePerPlayer,
+    totalCost: effectiveTotalCost,
+    totalCourtCostKWD: effectiveTotalCost,
+    confirmedVenueCostKWD: authoritativeConfirmedCost !== undefined ? authoritativeConfirmedCost : null,
     visibility: gameInput.visibility || 'Public',
     description: gameInput.description?.trim() || '',
-    status: initialStatus,
+    status: gameInput.status || 'Open',
     linkedBookingId: gameInput.linkedBookingId || null,
     bookingRef: gameInput.bookingRef || null,
-    ...(gameInput.bookingStoragePath && isValidBookingStoragePath(gameInput.bookingStoragePath, organizerUser.uid)
-      ? { bookingStoragePath: gameInput.bookingStoragePath }
-      : {}),
+    bookingConfirmationUrl: gameInput.bookingConfirmationUrl || null,
+    bookingStoragePath: gameInput.bookingStoragePath || null,
     costSharing: gameInput.costSharing ? {
       enabled: Boolean(gameInput.costSharing.enabled),
-      ...(gameInput.costSharing.methods ? { methods: gameInput.costSharing.methods } : {}),
-      ...(gameInput.costSharing.method ? { method: gameInput.costSharing.method } : {}),
-      ...(gameInput.costSharing.estimatedShare !== undefined ? { estimatedShare: Number(gameInput.costSharing.estimatedShare) } : {}),
+      ...(gameInput.costSharing.enabled && gameInput.costSharing.methods ? { methods: gameInput.costSharing.methods } : {}),
+      ...(gameInput.costSharing.enabled && gameInput.costSharing.method ? { method: gameInput.costSharing.method } : {}),
+      ...(gameInput.costSharing.enabled ? { estimatedShare: flooredPricePerPlayer } : {}),
       currency: gameInput.costSharing.currency || 'KWD'
     } : { enabled: false },
     cancellationPolicy: gameInput.cancellationPolicy || 'Full refund if cancelled at least 4 hours before kickoff.',
@@ -3002,9 +2102,9 @@ export async function createGameInFirestore(
         name: userProfile?.name || organizerUser.displayName || (organizerUser.email ? organizerUser.email.split('@')[0] : 'Organizer'),
         username: userProfile?.username || (organizerUser.email ? organizerUser.email.split('@')[0].toLowerCase().replace(/[^a-z0-9_]/g, '_') : 'organizer'),
         avatar: userProfile?.avatar || organizerUser.photoURL || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&w=300&q=80',
-        skill: (userProfile?.skills?.[gameInput.sport as SportType] || gameInput.skillLevel || 'Intermediate') as SkillLevel,
+        skill: (userProfile?.skills?.[gameInput.sport as SportType] || gameInput.skillLevel) as SkillLevel,
         paymentStatus: 'Paid',
-        paidAmountKWD: Number(gameInput.pricePerPlayerKWD ?? gameInput.pricePerPlayer ?? 0),
+        paidAmountKWD: flooredPricePerPlayer,
         joinedAt: nowISO,
         paymentMethod: 'KNET',
         attendanceConfirmed: false
@@ -3026,8 +2126,14 @@ export async function createGameInFirestore(
   }
 
   const userDocRef = doc(dbInstance, 'users', organizerUser.uid);
-  const moderationDocRef = doc(dbInstance, 'userModeration', organizerUser.uid);
   const hostingLimitDocRef = doc(dbInstance, 'hostingLimits', organizerUser.uid);
+
+  // Sync with authoritative server clock if no offset was provided so transaction calculations
+  // resist device clock skew (Firestore Security Rules also enforce request.time authoritatively)
+  let effectiveTimeOffsetMs = Number.isFinite(serverTimeOffsetMs) ? serverTimeOffsetMs : 0;
+  if (effectiveTimeOffsetMs === 0) {
+    effectiveTimeOffsetMs = await fetchAuthoritativeServerTimeOffset();
+  }
 
   // Diagnostic: Log before the atomic write
   console.log('[Firestore Diagnostic] Initiating atomic game creation & hosting limit transaction:', {
@@ -3038,16 +2144,14 @@ export async function createGameInFirestore(
     title: gameDocument.title,
     sport: gameDocument.sport,
     date: gameDocument.date,
-    endAtISO: canonicalEndAtDate.toISOString(),
     maxPlayers: gameDocument.maxPlayers
   });
 
   try {
     // 15-second write timeout protection to prevent infinite hanging if connection stalls
     const writeOperation = runTransaction(dbInstance, async (transaction) => {
-      // 1. Read authoritative moderation doc, legacy user doc, hosting limit record, and target game doc inside transaction
-      const [modSnap, userSnap, limitSnap, existingGameSnap] = await Promise.all([
-        transaction.get(moderationDocRef),
+      // 1. Read user moderation flags, hosting limit record, and target game doc inside transaction
+      const [userSnap, limitSnap, existingGameSnap] = await Promise.all([
         transaction.get(userDocRef),
         transaction.get(hostingLimitDocRef),
         transaction.get(gameDocRef)
@@ -3057,18 +2161,14 @@ export async function createGameInFirestore(
         throw new Error('A game with this identifier already exists. Please try again.');
       }
 
-      const authoritativeNowMs = Date.now() + effectiveTimeOffsetMs;
-      const modStatus = evaluateModerationStatus(
-        modSnap.exists() ? (modSnap.data() as Record<string, any>) : null,
-        userSnap.exists() ? (userSnap.data() as Record<string, any>) : null,
-        authoritativeNowMs
-      );
-
-      if (modStatus.isBanned) {
-        throw new Error('Your account is currently suspended and restricted from organizing matches.');
-      }
-      if (modStatus.isHostingRestricted || !modStatus.canOrganize) {
-        throw new Error('Your account is currently not allowed to organize games or book pitches. Please contact an administrator for assistance.');
+      if (userSnap.exists()) {
+        const userData = userSnap.data() as Record<string, any>;
+        if (userData.isBanned === true) {
+          throw new Error('Your account is currently suspended and restricted from organizing matches.');
+        }
+        if (userData.canOrganize === false) {
+          throw new Error('Your account is currently not allowed to organize games or book pitches. Please contact an administrator for assistance.');
+        }
       }
 
       const existingLimitRecord = limitSnap.exists()
@@ -3078,26 +2178,11 @@ export async function createGameInFirestore(
           )
         : null;
 
+      const authoritativeNowMs = Date.now() + effectiveTimeOffsetMs;
       const { nextDailyCount } = computeNextHostingLimitWrite(existingLimitRecord, authoritativeNowMs);
 
-      // 2. Atomically create the game, organizer participant subdoc (SEC-04), and update hosting limit counter
-      const organizerParticipantRef = doc(dbInstance!, 'games', gameId, 'participants', organizerUser.uid);
-      const organizerEntry = gameDocument.participants[0];
+      // 2. Atomically create the game and update the authoritative hosting limit counter
       transaction.set(gameDocRef, gameDocument);
-      transaction.set(organizerParticipantRef, {
-        gameId,
-        userId: organizerUser.uid,
-        role: 'organizer',
-        name: organizerEntry.name,
-        username: organizerEntry.username,
-        avatar: organizerEntry.avatar,
-        skill: organizerEntry.skill,
-        paymentStatus: 'paid',
-        paidAmountKWD: 0,
-        attendanceConfirmed: false,
-        joinedAt: nowISO,
-        updatedAt: nowISO
-      });
       transaction.set(hostingLimitDocRef, {
         userId: organizerUser.uid,
         dailyCount: nextDailyCount,
@@ -3207,8 +2292,7 @@ export async function createGameInFirestore(
  */
 export async function joinGameInFirestore(
   gameId: string,
-  newParticipant: GameParticipant,
-  serverTimeOffsetMs: number = 0
+  newParticipant: GameParticipant
 ): Promise<Game> {
   if (!dbInstance) {
     throw new Error('Firestore is not initialized.');
@@ -3216,22 +2300,15 @@ export async function joinGameInFirestore(
   if (!newParticipant?.userId) {
     throw new Error('Valid authenticated user ID is required to join game.');
   }
-  const currentAuthUid = authInstance?.currentUser?.uid;
-  if (currentAuthUid && currentAuthUid !== newParticipant.userId) {
-    throw new Error('Cannot join a game on behalf of another user.');
-  }
 
   const gameDocRef = doc(dbInstance, 'games', gameId);
   const nowISO = new Date().toISOString();
-  const authoritativeNowMs = Date.now() + (Number.isFinite(serverTimeOffsetMs) ? serverTimeOffsetMs : 0);
 
   console.log('[Firestore Join] Starting atomic join transaction for game:', {
     gameId,
     userId: newParticipant.userId,
     name: newParticipant.name
   });
-
-  const expiredSyncRef: { current: { id: string; rawStatus?: string } | null } = { current: null };
 
   try {
     const updatedGame = await runTransaction(dbInstance, async (transaction) => {
@@ -3258,15 +2335,17 @@ export async function joinGameInFirestore(
         }
       }
 
-      // 2. Authoritative check on game status & schedule (SEC-02)
-      if (data.status === 'Cancelled' || data.moderated === true) {
+      // 2. Authoritative check on game status & schedule
+      if (data.status === 'Cancelled') {
         throw new Error('This game has been cancelled.');
       }
-      if (data.status === 'Completed' || isGameExpiredKuwait(data, authoritativeNowMs)) {
-        // Never queue a dead transaction.update before throwing (it would roll back anyway).
-        // Schedule an atomic, idempotent sync only when the document is eligible for auto-completion.
-        if (isGameEligibleForAutoCompletionNow(data, authoritativeNowMs)) {
-          expiredSyncRef.current = { id: gameId, rawStatus: data.status };
+      if (data.status === 'Completed' || isGameExpiredKuwait(data)) {
+        if (data.status !== 'Completed') {
+          transaction.update(gameDocRef, {
+            status: 'Completed',
+            updatedAt: serverTimestamp(),
+            updatedAtISO: nowISO
+          });
         }
         throw new Error('This game has ended and can no longer be joined.');
       }
@@ -3321,7 +2400,7 @@ export async function joinGameInFirestore(
       const authoritativePrice = Number(data.pricePerPlayerKWD ?? data.pricePerPlayer ?? 0);
       const initialPaymentStatus: PaymentStatus = authoritativePrice > 0 ? 'unpaid' : 'paid';
 
-      // 6. Clean and append participant data (SEC-04: never trust caller-supplied attendanceConfirmed or paidAmountKWD)
+      // 6. Clean and append participant data
       const sanitizedParticipant: Record<string, any> = {
         userId: newParticipant.userId,
         name: newParticipant.name || 'Player',
@@ -3329,10 +2408,10 @@ export async function joinGameInFirestore(
         avatar: newParticipant.avatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&w=300&q=80',
         skill: newParticipant.skill || data.skillLevel || 'Casual',
         paymentStatus: initialPaymentStatus,
-        paidAmountKWD: 0,
+        paidAmountKWD: initialPaymentStatus === 'paid' ? authoritativePrice : 0,
         joinedAt: newParticipant.joinedAt && newParticipant.joinedAt !== 'Just now' ? newParticipant.joinedAt : nowISO,
         paymentMethod: newParticipant.paymentMethod || 'KNET',
-        attendanceConfirmed: false
+        attendanceConfirmed: Boolean(newParticipant.attendanceConfirmed)
       };
 
       const updatedParticipants = [...currentParticipants, sanitizedParticipant];
@@ -3354,24 +2433,7 @@ export async function joinGameInFirestore(
         updatedAtISO: nowISO
       });
 
-      // 7a. Create authoritative UID-keyed participant subcollection record (/games/{gameId}/participants/{userId}) — SEC-04
-      const participantSubdocRef = doc(dbInstance!, 'games', gameId, 'participants', newParticipant.userId);
-      transaction.set(participantSubdocRef, {
-        gameId,
-        userId: newParticipant.userId,
-        role: 'player',
-        name: sanitizedParticipant.name,
-        username: sanitizedParticipant.username,
-        avatar: sanitizedParticipant.avatar,
-        skill: sanitizedParticipant.skill,
-        paymentStatus: initialPaymentStatus,
-        paidAmountKWD: 0,
-        attendanceConfirmed: false,
-        joinedAt: sanitizedParticipant.joinedAt,
-        updatedAt: nowISO
-      });
-
-      // 7b. Initialize Participant Payment Record (/games/{gameId}/payments/{userId}) — SEC-12
+      // 7b. Initialize Participant Payment Record (/games/{gameId}/payments/{userId})
       const paymentDocRef = doc(dbInstance!, 'games', gameId, 'payments', newParticipant.userId);
       transaction.set(paymentDocRef, {
         id: newParticipant.userId,
@@ -3381,7 +2443,6 @@ export async function joinGameInFirestore(
         amountKWD: authoritativePrice,
         currency: 'KWD',
         status: initialPaymentStatus,
-        verificationSource: authoritativePrice > 0 ? 'none' : 'free_game',
         createdAt: nowISO,
         updatedAt: nowISO
       });
@@ -3469,9 +2530,6 @@ export async function joinGameInFirestore(
 
     return updatedGame;
   } catch (err: any) {
-    if (expiredSyncRef.current) {
-      syncExpiredGameInFirestore(expiredSyncRef.current.id, expiredSyncRef.current.rawStatus, serverTimeOffsetMs).catch(() => {});
-    }
     console.error('[Firestore Join] Transaction failed:', {
       gameId,
       userId: newParticipant.userId,
@@ -3567,20 +2625,12 @@ export function applyGameParticipantLeave(game: Game, userId: string): Game {
 }
 
 /**
- * Computes the target client-side payment status transition when a participant leaves a game (SEC-12).
- * - unpaid / pending -> 'cancelled'
- * - free game (amountKWD === 0) paid -> 'cancelled'
- * - paid game (amountKWD > 0) -> null (refunds require verified administrator action via /api/admin/update-payment)
+ * Computes the target payment status transition when a participant leaves a game.
  */
-export function getLeavePaymentStatusTransition(
-  currentStatus: string,
-  amountKWD?: number
-): 'cancelled' | null {
-  const norm = (currentStatus || '').toLowerCase();
-  if (norm === 'unpaid' || norm === 'pending') {
-    return 'cancelled';
-  }
-  if (norm === 'paid' && amountKWD === 0) {
+export function getLeavePaymentStatusTransition(currentStatus: string): 'refunded' | 'cancelled' | null {
+  if (currentStatus === 'paid' || currentStatus === 'Paid') {
+    return 'refunded';
+  } else if (currentStatus === 'unpaid' || currentStatus === 'pending' || currentStatus === 'Pending') {
     return 'cancelled';
   }
   return null;
@@ -3592,14 +2642,13 @@ export function getLeavePaymentStatusTransition(
  * 1. Game exists.
  * 2. The authenticated user is actually a participant.
  * 3. The organizer/host CANNOT leave using this player Leave Game operation.
- * 4. Removes ONLY the participant whose userId matches the authenticated user UID (and deletes /participants/{uid} subdoc).
+ * 4. Removes ONLY the participant whose userId matches the authenticated user UID.
  * 5. Recalculates currentPlayers and updates status (Full -> Almost Full / Open).
  * 6. Updates updatedAt timestamp atomically.
  */
 export async function leaveGameInFirestore(
   gameId: string,
-  userId: string,
-  serverTimeOffsetMs: number = 0
+  userId: string
 ): Promise<Game> {
   if (!dbInstance) {
     throw new Error('Firestore is not initialized.');
@@ -3607,16 +2656,10 @@ export async function leaveGameInFirestore(
   if (!userId) {
     throw new Error('Valid authenticated user ID is required to leave game.');
   }
-  const currentAuthUid = authInstance?.currentUser?.uid;
-  if (currentAuthUid && currentAuthUid !== userId) {
-    throw new Error('Cannot leave a game on behalf of another user.');
-  }
 
   const gameDocRef = doc(dbInstance, 'games', gameId);
-  const participantSubdocRef = doc(dbInstance, 'games', gameId, 'participants', userId);
   const paymentDocRef = doc(dbInstance, 'games', gameId, 'payments', userId);
   const nowISO = new Date().toISOString();
-  const authoritativeNowMs = Date.now() + (Number.isFinite(serverTimeOffsetMs) ? serverTimeOffsetMs : 0);
 
   console.log('[Firestore Leave] Starting atomic leave transaction for game:', {
     gameId,
@@ -3625,9 +2668,8 @@ export async function leaveGameInFirestore(
 
   try {
     const updatedGame = await runTransaction(dbInstance, async (transaction) => {
-      const [gameSnap, participantSubSnap, paymentSnap] = await Promise.all([
+      const [gameSnap, paymentSnap] = await Promise.all([
         transaction.get(gameDocRef),
-        transaction.get(participantSubdocRef),
         transaction.get(paymentDocRef)
       ]);
 
@@ -3638,11 +2680,11 @@ export async function leaveGameInFirestore(
 
       const data = gameSnap.data();
 
-      // 1b. Reject leaving if game has ended, been moderated, or was cancelled (read-only)
-      if (data.status === 'Cancelled' || data.moderated === true) {
+      // 1b. Reject leaving if game has ended or was cancelled (read-only)
+      if (data.status === 'Cancelled') {
         throw new Error('This game has been cancelled and is read-only.');
       }
-      if (data.status === 'Completed' || isGameExpiredKuwait(data, authoritativeNowMs)) {
+      if (data.status === 'Completed' || isGameExpiredKuwait(data)) {
         throw new Error('This game has already ended and is read-only.');
       }
 
@@ -3693,19 +2735,18 @@ export async function leaveGameInFirestore(
         updatedAtISO: nowISO
       });
 
-      // 6a. Remove authoritative UID-keyed participant subdoc if present (SEC-04)
-      if (participantSubSnap.exists()) {
-        transaction.delete(participantSubdocRef);
-      }
-
-      // 6b. Transition unpaid/pending/free payment status to cancelled (SEC-12: never self-refund paid games)
+      // 6b. Transition payment status in games/{gameId}/payments/{userId}
       if (paymentSnap.exists()) {
         const pData = paymentSnap.data();
-        const nextPaymentStatus = getLeavePaymentStatusTransition(
-          pData.status,
-          typeof pData.amountKWD === 'number' ? pData.amountKWD : Number(data.pricePerPlayerKWD ?? 0)
-        );
-        if (nextPaymentStatus === 'cancelled') {
+        const nextPaymentStatus = getLeavePaymentStatusTransition(pData.status);
+        if (nextPaymentStatus === 'refunded') {
+          // Simulated refund transition according to architecture
+          transaction.update(paymentDocRef, {
+            status: 'refunded',
+            refundedAt: nowISO,
+            updatedAt: nowISO
+          });
+        } else if (nextPaymentStatus === 'cancelled') {
           transaction.update(paymentDocRef, {
             status: 'cancelled',
             updatedAt: nowISO
@@ -3772,56 +2813,123 @@ export async function leaveGameInFirestore(
   }
 }
 
+/**
+ * Calculates the exact scheduled end timestamp (in Unix epoch milliseconds) of a game in Kuwait timezone (Asia/Kuwait).
+ * 
+ * Kuwait operates on UTC+3 (Asia/Kuwait) year-round with no Daylight Saving Time.
+ * 
+ * Game schedule formats:
+ * - date: YYYY-MM-DD (e.g. "2026-11-05" or "2026-11-08")
+ * - startTime: HH:mm (e.g. "20:00" or "23:00")
+ * - endTime: HH:mm (e.g. "21:30" or "01:00")
+ * 
+ * Midnight-crossing rule:
+ * If endTime is chronologically less than or equal to startTime (e.g. 23:00 to 01:00),
+ * the game crosses midnight and concludes on the following calendar day in Kuwait.
+ */
+export function getKuwaitGameEndTimestamp(game: {
+  date?: string;
+  startTime?: string;
+  endTime?: string;
+}): number | null {
+  if (!game.date) return null;
+
+  const dateParts = game.date.trim().split('-');
+  if (dateParts.length !== 3) return null;
+  const year = parseInt(dateParts[0], 10);
+  const month = parseInt(dateParts[1], 10);
+  const day = parseInt(dateParts[2], 10);
+  if (isNaN(year) || isNaN(month) || isNaN(day)) return null;
+
+  let startStr = (game.startTime || '00:00').trim();
+  let endStr = (game.endTime || '').trim();
+
+  // If no endTime provided, default to startTime + 90 minutes
+  if (!endStr) {
+    if (startStr) {
+      const [sh, sm] = startStr.split(':').map(v => parseInt(v, 10));
+      if (!isNaN(sh)) {
+        const totalMin = sh * 60 + (isNaN(sm) ? 0 : sm) + 90;
+        const eh = Math.floor(totalMin / 60) % 24;
+        const em = totalMin % 60;
+        endStr = `${eh < 10 ? '0' : ''}${eh}:${em < 10 ? '0' : ''}${em}`;
+      } else {
+        endStr = '23:59';
+      }
+    } else {
+      endStr = '23:59';
+    }
+  }
+
+  const [sH, sM] = startStr.split(':').map(v => parseInt(v, 10));
+  const [eH, eM] = endStr.split(':').map(v => parseInt(v, 10));
+  const startMin = (isNaN(sH) ? 0 : sH) * 60 + (isNaN(sM) ? 0 : sM);
+  const endMin = (isNaN(eH) ? 23 : eH) * 60 + (isNaN(eM) ? 59 : eM);
+
+  // Check if game crosses midnight (endTime <= startTime)
+  let endYear = year;
+  let endMonth = month;
+  let endDay = day;
+
+  if (endMin <= startMin && game.startTime) {
+    // Crosses midnight: add 1 day to end date
+    const nextDate = new Date(Date.UTC(year, month - 1, day + 1));
+    endYear = nextDate.getUTCFullYear();
+    endMonth = nextDate.getUTCMonth() + 1;
+    endDay = nextDate.getUTCDate();
+  }
+
+  const pad = (n: number) => (n < 10 ? '0' + n : String(n));
+  const isoKuwait = `${endYear}-${pad(endMonth)}-${pad(endDay)}T${pad(isNaN(eH) ? 23 : eH)}:${pad(isNaN(eM) ? 59 : eM)}:00+03:00`;
+  const parsed = Date.parse(isoKuwait);
+  return isNaN(parsed) ? null : parsed;
+}
+
+/**
+ * Returns true if a game has concluded in Kuwait timezone (Asia/Kuwait)
+ * or is already marked Completed/Cancelled.
+ */
+export function isGameExpiredKuwait(game: {
+  date?: string;
+  startTime?: string;
+  endTime?: string;
+  status?: string;
+}): boolean {
+  if (game.status === 'Completed' || game.status === 'Cancelled') {
+    return true;
+  }
+  const endTimestamp = getKuwaitGameEndTimestamp(game);
+  if (endTimestamp === null) {
+    if (!game.date) return false;
+    const nowInKuwait = new Date(Date.now() + 3 * 3600 * 1000);
+    const todayKuwaitStr = nowInKuwait.toISOString().split('T')[0];
+    return game.date < todayKuwaitStr;
+  }
+  return Date.now() >= endTimestamp;
+}
+
 const activeSyncingGameIds = new Set<string>();
 
 /**
- * Atomically and idempotently transitions a genuinely expired game in Cloud Firestore
- * to status 'Completed'.
- *
- * SEC-02 guarantees:
- * - Reads authoritative document inside a transaction before writing.
- * - Never transitions Cancelled, already Completed, moderated, active, or malformed/unmigrated games.
- * - Updates ONLY ['status', 'updatedAt', 'updatedAtISO'] with status == 'Completed' and serverTimestamp().
- * - Deduplicates concurrent triggers and cleanly handles concurrent completion conflicts.
+ * Transitions an expired game in Cloud Firestore to status 'Completed'.
+ * Guarded against concurrent duplicate syncs.
  */
-export async function syncExpiredGameInFirestore(
-  gameId: string,
-  currentStatus?: string,
-  serverTimeOffsetMs: number = 0
-): Promise<boolean> {
+export async function syncExpiredGameInFirestore(gameId: string, currentStatus?: string): Promise<boolean> {
   if (!dbInstance || !gameId) return false;
-  if (currentStatus === 'Completed' || currentStatus === 'Cancelled') return false;
   if (activeSyncingGameIds.has(gameId)) return false;
   activeSyncingGameIds.add(gameId);
 
-  const authoritativeNowMs = Date.now() + (Number.isFinite(serverTimeOffsetMs) ? serverTimeOffsetMs : 0);
-
   try {
     const gameDocRef = doc(dbInstance, 'games', gameId);
-    const transitioned = await runTransaction(dbInstance, async (transaction) => {
-      const snap = await transaction.get(gameDocRef);
-      if (!snap.exists()) return false;
-
-      const data = snap.data();
-      // Idempotency: already terminal or not eligible under strict SEC-02 rules
-      if (!isGameEligibleForAutoCompletionNow(data, authoritativeNowMs)) {
-        return false;
-      }
-
-      transaction.update(gameDocRef, {
-        status: 'Completed',
-        updatedAt: serverTimestamp(),
-        updatedAtISO: new Date().toISOString()
-      });
-      return true;
+    await updateDoc(gameDocRef, {
+      status: 'Completed',
+      updatedAt: serverTimestamp(),
+      updatedAtISO: new Date().toISOString()
     });
-
-    if (transitioned) {
-      console.log(`[Firestore] Expired game ${gameId} transitioned from ${currentStatus || 'Open'} to Completed.`);
-    }
-    return transitioned;
+    console.log(`[Firestore] Expired game ${gameId} transitioned from ${currentStatus || 'Open'} to Completed.`);
+    return true;
   } catch (err) {
-    console.warn(`[Firestore] Auto-completion skipped or rejected for game ${gameId}:`, err);
+    console.warn(`[Firestore] Failed to transition expired game ${gameId} to Completed:`, err);
     return false;
   } finally {
     setTimeout(() => activeSyncingGameIds.delete(gameId), 30000);
@@ -3931,9 +3039,6 @@ export function mapFirestoreDocToGame(id: string, data: Record<string, any>): Ga
     locationLabel: data.locationLabel || data.location
   });
 
-  const parsedEndAtMs = parseFirestoreTimestampMs(data.endAt);
-  const endAtISO = parsedEndAtMs !== null ? new Date(parsedEndAtMs).toISOString() : undefined;
-
   return {
     id,
     title: data.title || `${sport} Match`,
@@ -3941,8 +3046,6 @@ export function mapFirestoreDocToGame(id: string, data: Record<string, any>): Ga
     date: data.date || new Date().toISOString().split('T')[0],
     startTime: data.startTime || '18:00',
     endTime: data.endTime || '19:30',
-    ...(data.endAt !== undefined ? { endAt: data.endAt } : {}),
-    ...(endAtISO ? { endAtISO } : {}),
     courtName,
     area,
     address: data.address || '',
@@ -3973,6 +3076,9 @@ export function mapFirestoreDocToGame(id: string, data: Record<string, any>): Ga
     participants,
     participantIds,
     totalCourtCostKWD: totalCost,
+    ...(typeof data.confirmedVenueCostKWD === 'number' && Number.isFinite(data.confirmedVenueCostKWD)
+      ? { confirmedVenueCostKWD: Number(data.confirmedVenueCostKWD) }
+      : {}),
     pricePerPlayerKWD: price,
     costSharing: data.costSharing ? {
       enabled: Boolean(data.costSharing.enabled),
@@ -4025,20 +3131,13 @@ export async function getGameFromFirestore(gameId: string): Promise<Game | null>
 export async function updateGameInFirestore(
   gameId: string,
   updates: Partial<Game>,
-  currentUserId: string,
-  serverTimeOffsetMs: number = 0
+  currentUserId: string
 ): Promise<Game> {
   if (!dbInstance) throw new Error('Firestore is not initialized.');
   if (!currentUserId) throw new Error('User must be authenticated to update game details.');
 
-  // SEC-02: Organizers cannot manually force a game into Completed or spoof endAt
-  if ((updates as any).status === 'Completed') {
-    throw new Error('Organizers cannot manually mark a game as Completed. Games complete automatically after their scheduled end time.');
-  }
-
   const gameDocRef = doc(dbInstance, 'games', gameId);
   const nowISO = new Date().toISOString();
-  const authoritativeNowMs = Date.now() + (Number.isFinite(serverTimeOffsetMs) ? serverTimeOffsetMs : 0);
 
   const updatedGame = await runTransaction(dbInstance, async (transaction) => {
     const gameSnap = await transaction.get(gameDocRef);
@@ -4054,13 +3153,8 @@ export async function updateGameInFirestore(
       throw new Error('Only the game organizer can edit this game.');
     }
 
-    // Cancelled, completed, expired, or moderated games cannot be reopened or edited
-    if (
-      data.status === 'Cancelled' ||
-      data.status === 'Completed' ||
-      data.moderated === true ||
-      isGameExpiredKuwait(data, authoritativeNowMs)
-    ) {
+    // Cancelled, completed, or moderated games cannot be reopened or edited
+    if (data.status === 'Cancelled' || data.status === 'Completed' || data.moderated === true) {
       throw new Error('This game has ended, been cancelled, or moderated and cannot be edited or reopened.');
     }
 
@@ -4075,8 +3169,8 @@ export async function updateGameInFirestore(
     // Capacity validation & recalculation
     if (updates.maxPlayers !== undefined) {
       const newMax = Number(updates.maxPlayers);
-      if (isNaN(newMax) || newMax < 2 || newMax > 50) {
-        throw new Error('Max players must be between 2 and 50.');
+      if (!Number.isInteger(newMax) || newMax < 2 || newMax > 50) {
+        throw new Error('Max players must be a whole number between 2 and 50.');
       }
       if (newMax < currentCount) {
         throw new Error(`Cannot reduce capacity to ${newMax} because ${currentCount} players have already joined.`);
@@ -4107,7 +3201,10 @@ export async function updateGameInFirestore(
       payload.totalCost = newTotal;
     }
 
-    if (updates.title !== undefined && updates.title.trim()) {
+    if (updates.title !== undefined) {
+      if (!updates.title.trim()) {
+        throw new Error('Please enter a game name.');
+      }
       const titleMod = moderateText(updates.title);
       if (!titleMod.allowed) {
         throw new Error(titleMod.explanationEn || 'Game title violates community safety guidelines.');
@@ -4121,6 +3218,23 @@ export async function updateGameInFirestore(
       }
       payload.description = updates.description.trim();
     }
+    if (updates.skillLevel !== undefined) {
+      if (!SUPPORTED_SKILL_LEVELS.includes(updates.skillLevel)) {
+        throw new Error('Please select a valid skill level.');
+      }
+      payload.skillLevel = updates.skillLevel;
+    }
+    if (updates.gender !== undefined) {
+      payload.gender = updates.gender;
+    }
+    if (updates.visibility !== undefined) {
+      payload.visibility = updates.visibility;
+    }
+    if (updates.isIndoor !== undefined) {
+      payload.isIndoor = Boolean(updates.isIndoor);
+      payload.indoorAC = Boolean(updates.isIndoor);
+    }
+
     // Li3ib Booking Security: Verify locked court, sport, location, date, and times
     const isLi3ibGame = Boolean(data.linkedBookingId);
 
@@ -4158,37 +3272,49 @@ export async function updateGameInFirestore(
       if (updates.linkedBookingId !== undefined && updates.linkedBookingId !== data.linkedBookingId) {
         throw new Error('Li3ib booking reference cannot be altered or detached.');
       }
+      if (
+        (updates as any).confirmedVenueCostKWD !== undefined &&
+        (updates as any).confirmedVenueCostKWD !== data.confirmedVenueCostKWD
+      ) {
+        throw new Error('Confirmed booking cost is locked from the original Li3ib booking.');
+      }
     } else {
-      const scheduleChanged =
-        (updates.date !== undefined && updates.date.trim() !== '') ||
-        (updates.startTime !== undefined && updates.startTime.trim() !== '') ||
-        updates.endTime !== undefined;
-
-      if (scheduleChanged) {
-        const nextDate = (updates.date !== undefined && updates.date.trim() ? updates.date : data.date || '').trim();
-        const nextStartTime = (updates.startTime !== undefined && updates.startTime.trim() ? updates.startTime : data.startTime || '').trim();
-        const rawNextEndTime = updates.endTime !== undefined ? updates.endTime : data.endTime;
-        if (!isValidIsoDateString(nextDate)) {
-          throw new Error('A valid calendar date (YYYY-MM-DD) is required.');
+      if (updates.sport !== undefined) {
+        if (!SUPPORTED_SPORTS.includes(updates.sport)) {
+          throw new Error('Please select a valid sport.');
         }
-        if (!isValidTime24String(nextStartTime)) {
-          throw new Error('A valid start time (HH:mm) is required.');
+        payload.sport = updates.sport;
+      }
+      if (updates.date !== undefined) {
+        if (!isValidCalendarDate(updates.date)) {
+          throw new Error('Please select a valid game date.');
         }
-        const normalizedNextEndTime = normalizeGameEndTime(nextStartTime, rawNextEndTime);
-        if (!normalizedNextEndTime) {
-          throw new Error('A valid end time (HH:mm) is required.');
+        payload.date = updates.date.trim();
+      }
+      if (updates.startTime !== undefined) {
+        if (parseTimeToMinutes(updates.startTime) === null) {
+          throw new Error('Please select a valid start time.');
         }
-        const nextEndAtDate = computeCanonicalGameEndAtDate(nextDate, nextStartTime, normalizedNextEndTime);
-        if (!nextEndAtDate || nextEndAtDate.getTime() <= authoritativeNowMs) {
-          throw new Error('Updated match end time must be in the future (Kuwait time).');
+        payload.startTime = updates.startTime.trim();
+      }
+      if (updates.endTime !== undefined) {
+        if (parseTimeToMinutes(updates.endTime) === null) {
+          throw new Error('Please select a valid end time.');
         }
-        payload.date = nextDate;
-        payload.startTime = nextStartTime;
-        payload.endTime = normalizedNextEndTime;
-        payload.endAt = nextEndAtDate;
+        payload.endTime = updates.endTime.trim();
+      }
+      if (updates.startTime !== undefined || updates.endTime !== undefined) {
+        const effectiveStart = payload.startTime ?? data.startTime;
+        const effectiveEnd = payload.endTime ?? data.endTime;
+        if (!isEndTimeAfterStartTime(effectiveStart, effectiveEnd)) {
+          throw new Error('End time must be later than start time.');
+        }
       }
       // Ordinary games can update their venue and map location
-      if (updates.courtName !== undefined && updates.courtName.trim()) {
+      if (updates.courtName !== undefined) {
+        if (!updates.courtName.trim()) {
+          throw new Error('Please enter a venue or court name.');
+        }
         payload.courtName = updates.courtName.trim();
         payload.venue = updates.courtName.trim();
       }
@@ -4196,10 +3322,29 @@ export async function updateGameInFirestore(
         payload.address = updates.address.trim();
       }
       if (updates.coordinates !== undefined || updates.latitude !== undefined || updates.longitude !== undefined) {
+        const hasInvalidExplicitLat =
+          updates.latitude !== undefined &&
+          (typeof updates.latitude !== 'number' || !Number.isFinite(updates.latitude));
+        const hasInvalidExplicitLng =
+          updates.longitude !== undefined &&
+          (typeof updates.longitude !== 'number' || !Number.isFinite(updates.longitude));
+        if (hasInvalidExplicitLat || hasInvalidExplicitLng) {
+          throw new Error('Selected location must be within Kuwait. Please choose a venue or location inside Kuwait.');
+        }
+
+        const explicitLatLng = extractExplicitLatLng({
+          latitude: updates.latitude !== undefined ? updates.latitude : (updates.coordinates ? undefined : data.latitude),
+          longitude: updates.longitude !== undefined ? updates.longitude : (updates.coordinates ? undefined : data.longitude),
+          coordinates: updates.coordinates ?? data.coordinates
+        });
+        if (!explicitLatLng || !isLocationInKuwait(explicitLatLng.latitude, explicitLatLng.longitude)) {
+          throw new Error('Selected location must be within Kuwait. Please choose a venue or location inside Kuwait.');
+        }
+
         const resolved = resolveGameLocation({
           coordinates: updates.coordinates ?? data.coordinates,
-          latitude: updates.latitude ?? data.latitude,
-          longitude: updates.longitude ?? data.longitude,
+          latitude: explicitLatLng.latitude,
+          longitude: explicitLatLng.longitude,
           area: updates.area ?? data.area,
           courtName: updates.courtName ?? data.courtName,
           address: updates.address ?? data.address,
@@ -4215,9 +3360,40 @@ export async function updateGameInFirestore(
     if (updates.area !== undefined && updates.area.trim()) {
       payload.area = updates.area.trim();
     }
-    if (updates.description !== undefined) {
-      payload.description = updates.description;
+    if ((updates as any).bookingConfirmationUrl !== undefined) {
+      payload.bookingConfirmationUrl = (updates as any).bookingConfirmationUrl || null;
     }
+    if ((updates as any).bookingStoragePath !== undefined) {
+      payload.bookingStoragePath = (updates as any).bookingStoragePath || null;
+    }
+
+    const rawConfirmedCost = (updates as any).confirmedVenueCostKWD;
+    let effectiveConfirmedVenueCost: number | undefined;
+    if (rawConfirmedCost === null) {
+      effectiveConfirmedVenueCost = undefined;
+      payload.confirmedVenueCostKWD = null;
+    } else if (typeof rawConfirmedCost === 'number' && Number.isFinite(rawConfirmedCost) && rawConfirmedCost >= 0) {
+      effectiveConfirmedVenueCost = Number(rawConfirmedCost.toFixed(3));
+      payload.confirmedVenueCostKWD = effectiveConfirmedVenueCost;
+    } else if (typeof data.confirmedVenueCostKWD === 'number' && Number.isFinite(data.confirmedVenueCostKWD)) {
+      effectiveConfirmedVenueCost = Number(data.confirmedVenueCostKWD);
+    }
+
+    const effectiveCostSharing = updates.costSharing !== undefined ? updates.costSharing : data.costSharing;
+    const effectiveEnabled = Boolean(effectiveCostSharing?.enabled);
+    const effectiveMaxPlayers = payload.maxPlayers !== undefined ? payload.maxPlayers : Number(data.maxPlayers || 10);
+    const effectiveTotalCost =
+      payload.totalCourtCostKWD !== undefined
+        ? payload.totalCourtCostKWD
+        : Number(data.totalCourtCostKWD ?? data.totalCost ?? 0);
+
+    const costRelevantUpdate =
+      updates.costSharing !== undefined ||
+      updates.totalCourtCostKWD !== undefined ||
+      updates.pricePerPlayerKWD !== undefined ||
+      updates.maxPlayers !== undefined ||
+      rawConfirmedCost !== undefined;
+
     if (updates.costSharing !== undefined) {
       payload.costSharing = {
         enabled: Boolean(updates.costSharing.enabled),
@@ -4226,6 +3402,40 @@ export async function updateGameInFirestore(
         ...(updates.costSharing.estimatedShare !== undefined ? { estimatedShare: Number(updates.costSharing.estimatedShare) } : {}),
         currency: updates.costSharing.currency || 'KWD'
       };
+    }
+
+    if (costRelevantUpdate && effectiveEnabled) {
+      const costCheck = validateCostSharing({
+        enabled: true,
+        totalCourtCostKWD: effectiveTotalCost,
+        confirmedVenueCostKWD: effectiveConfirmedVenueCost,
+        pricePerPlayerKWD: updates.pricePerPlayerKWD,
+        maxPlayers: effectiveMaxPlayers,
+        methods: effectiveCostSharing ? getCostSharingMethods(effectiveCostSharing) : [],
+        wamdPhoneNumber: effectiveCostSharing?.wamdPhoneNumber
+      });
+      if (!costCheck.valid) {
+        const firstCostError = Object.values(costCheck.errors).find(Boolean);
+        throw new Error(firstCostError || 'Invalid cost-sharing details.');
+      }
+
+      const flooredShare = calculateFlooredPerPlayerShareKWD(effectiveTotalCost, effectiveMaxPlayers);
+      payload.pricePerPlayerKWD = flooredShare;
+      payload.pricePerPlayer = flooredShare;
+      if (payload.costSharing) {
+        payload.costSharing = {
+          ...payload.costSharing,
+          estimatedShare: flooredShare
+        };
+      } else if (data.costSharing) {
+        payload.costSharing = {
+          ...data.costSharing,
+          estimatedShare: flooredShare
+        };
+      }
+    } else if (updates.costSharing !== undefined && !effectiveEnabled) {
+      payload.pricePerPlayerKWD = 0;
+      payload.pricePerPlayer = 0;
     }
 
     transaction.update(gameDocRef, payload);
@@ -4353,29 +3563,29 @@ export async function adminEditGameInFirestore(
     if (updates.status !== undefined) {
       payload.status = updates.status;
     }
-    if (updates.date !== undefined && updates.date.trim()) {
+    if (updates.date !== undefined) {
+      if (!isValidCalendarDate(updates.date)) {
+        throw new Error('Please select a valid game date.');
+      }
       payload.date = updates.date.trim();
     }
-    if (updates.startTime !== undefined && updates.startTime.trim()) {
+    if (updates.startTime !== undefined) {
+      if (parseTimeToMinutes(updates.startTime) === null) {
+        throw new Error('Please select a valid start time.');
+      }
       payload.startTime = updates.startTime.trim();
     }
-    if (updates.endTime !== undefined && updates.endTime.trim()) {
+    if (updates.endTime !== undefined) {
+      if (parseTimeToMinutes(updates.endTime) === null) {
+        throw new Error('Please select a valid end time.');
+      }
       payload.endTime = updates.endTime.trim();
     }
-    if (
-      (updates.date !== undefined && updates.date.trim()) ||
-      (updates.startTime !== undefined && updates.startTime.trim()) ||
-      (updates.endTime !== undefined && updates.endTime.trim())
-    ) {
-      const nextDate = (payload.date ?? data.date ?? '').trim();
-      const nextStartTime = (payload.startTime ?? data.startTime ?? '').trim();
-      const normalizedEndTime = normalizeGameEndTime(nextStartTime, payload.endTime ?? data.endTime);
-      if (isValidIsoDateString(nextDate) && isValidTime24String(nextStartTime) && normalizedEndTime) {
-        const nextEndAtDate = computeCanonicalGameEndAtDate(nextDate, nextStartTime, normalizedEndTime);
-        if (nextEndAtDate) {
-          payload.endTime = normalizedEndTime;
-          payload.endAt = nextEndAtDate;
-        }
+    if (updates.startTime !== undefined || updates.endTime !== undefined) {
+      const effectiveStart = payload.startTime ?? data.startTime;
+      const effectiveEnd = payload.endTime ?? data.endTime;
+      if (!isEndTimeAfterStartTime(effectiveStart, effectiveEnd)) {
+        throw new Error('End time must be later than start time.');
       }
     }
     if (updates.courtName !== undefined && updates.courtName.trim()) {
@@ -4390,9 +3600,20 @@ export async function adminEditGameInFirestore(
     }
 
     if (updates.latitude !== undefined || updates.longitude !== undefined) {
+      const nextLat = updates.latitude ?? data.latitude;
+      const nextLng = updates.longitude ?? data.longitude;
+      if (
+        typeof nextLat !== 'number' ||
+        !Number.isFinite(nextLat) ||
+        typeof nextLng !== 'number' ||
+        !Number.isFinite(nextLng) ||
+        !isLocationInKuwait(nextLat, nextLng)
+      ) {
+        throw new Error('Selected location must be within Kuwait. Please choose a venue or location inside Kuwait.');
+      }
       const resolved = resolveGameLocation({
-        latitude: updates.latitude ?? data.latitude,
-        longitude: updates.longitude ?? data.longitude,
+        latitude: nextLat,
+        longitude: nextLng,
         area: updates.area ?? data.area,
         courtName: updates.courtName ?? data.courtName,
         address: updates.address ?? data.address
@@ -4413,6 +3634,16 @@ export async function adminEditGameInFirestore(
       payload.totalCost = total;
     }
 
+    const effectiveConfirmedVenueCost =
+      typeof updates.confirmedVenueCostKWD === 'number' && Number.isFinite(updates.confirmedVenueCostKWD)
+        ? Number(updates.confirmedVenueCostKWD.toFixed(3))
+        : typeof data.confirmedVenueCostKWD === 'number' && Number.isFinite(data.confirmedVenueCostKWD)
+          ? Number(data.confirmedVenueCostKWD)
+          : undefined;
+    if (updates.confirmedVenueCostKWD !== undefined) {
+      payload.confirmedVenueCostKWD = effectiveConfirmedVenueCost ?? null;
+    }
+
     if (updates.costSharing !== undefined) {
       payload.costSharing = {
         enabled: Boolean(updates.costSharing.enabled),
@@ -4421,6 +3652,45 @@ export async function adminEditGameInFirestore(
         estimatedShare: updates.costSharing.estimatedShare !== undefined ? Number(updates.costSharing.estimatedShare) : undefined,
         currency: updates.costSharing.currency || 'KWD'
       };
+    }
+
+    const effectiveCostSharing = updates.costSharing !== undefined ? updates.costSharing : data.costSharing;
+    const effectiveTotalCost =
+      payload.totalCourtCostKWD !== undefined
+        ? payload.totalCourtCostKWD
+        : Number(data.totalCourtCostKWD ?? data.totalCost ?? 0);
+    const effectiveMaxPlayers =
+      payload.maxPlayers !== undefined ? payload.maxPlayers : Number(data.maxPlayers || 10);
+    const costRelevantUpdate =
+      updates.costSharing !== undefined ||
+      updates.totalCourtCostKWD !== undefined ||
+      updates.pricePerPlayerKWD !== undefined ||
+      updates.maxPlayers !== undefined ||
+      updates.confirmedVenueCostKWD !== undefined;
+
+    if (costRelevantUpdate && effectiveCostSharing?.enabled) {
+      const costCheck = validateCostSharing({
+        enabled: true,
+        totalCourtCostKWD: effectiveTotalCost,
+        confirmedVenueCostKWD: effectiveConfirmedVenueCost,
+        pricePerPlayerKWD: updates.pricePerPlayerKWD,
+        maxPlayers: effectiveMaxPlayers,
+        methods: getCostSharingMethods(effectiveCostSharing),
+        wamdPhoneNumber: effectiveCostSharing?.wamdPhoneNumber
+      });
+      if (!costCheck.valid) {
+        const firstCostError = Object.values(costCheck.errors).find(Boolean);
+        throw new Error(firstCostError || 'Invalid cost-sharing details.');
+      }
+      const flooredShare = calculateFlooredPerPlayerShareKWD(effectiveTotalCost, effectiveMaxPlayers);
+      payload.pricePerPlayerKWD = flooredShare;
+      payload.pricePerPlayer = flooredShare;
+      if (payload.costSharing) {
+        payload.costSharing = {
+          ...payload.costSharing,
+          estimatedShare: flooredShare
+        };
+      }
     }
 
     transaction.update(gameDocRef, payload);
@@ -4496,20 +3766,50 @@ export async function adminModeratePlayerProfileInFirestore(
     updatedAt: new Date().toISOString()
   };
 
-  let validatedNewUsername: { displayUsername: string; normalized: string } | null = null;
   if (updates.username !== undefined) {
-    const validation = validateUsernameFormat(updates.username);
+    const rawUsername = updates.username.trim().replace(/^@/, '');
+    const validation = validateUsername(rawUsername);
     if (!validation.valid) {
-      throw new Error(validation.errorEn || 'Invalid username format.');
+      throw new Error(validation.error || 'Invalid username format.');
     }
-    const mod = moderateText(validation.displayUsername);
+    const mod = moderateText(rawUsername);
     if (!mod.allowed) {
       throw new Error(mod.explanationEn || 'Username violates safety guidelines.');
     }
-    validatedNewUsername = {
-      displayUsername: validation.displayUsername,
-      normalized: validation.normalized
-    };
+
+    const newNorm = normalizeUsername(rawUsername);
+    const userDocRef = doc(dbInstance, 'users', targetUserId);
+    const userSnap = await getDoc(userDocRef);
+    const currentUsername = userSnap.data()?.username || '';
+    const oldNorm = currentUsername ? normalizeUsername(currentUsername) : null;
+
+    if (newNorm !== oldNorm) {
+      const newUsernameRef = doc(dbInstance, 'usernames', newNorm);
+      const newSnap = await getDoc(newUsernameRef);
+      if (newSnap.exists()) {
+        const uData = newSnap.data();
+        if (uData.uid !== targetUserId) {
+          throw new Error(`Username "@${rawUsername}" is already taken by another athlete.`);
+        }
+      }
+
+      // Reserve new username and release old username document atomically
+      const nowISO = new Date().toISOString();
+      const batch = writeBatch(dbInstance);
+      if (oldNorm) {
+        batch.delete(doc(dbInstance, 'usernames', oldNorm));
+      }
+      batch.set(newUsernameRef, {
+        uid: targetUserId,
+        username: rawUsername,
+        normalized: newNorm,
+        createdAt: nowISO,
+        updatedAt: nowISO
+      });
+      await batch.commit();
+    }
+
+    payload.username = rawUsername;
   }
 
   if (updates.name !== undefined) {
@@ -4554,24 +3854,17 @@ export async function adminModeratePlayerProfileInFirestore(
     payload.skills = updates.skills;
   }
 
-  // SEC-17: If username is changed, perform username check + old release (ownership-verified)
-  // + new claim + user profile update atomically inside ONE Firestore transaction.
-  if (validatedNewUsername) {
-    await reserveOrUpdateUsername(targetUserId, validatedNewUsername.displayUsername, undefined, payload);
-  } else {
-    const userDocRef = doc(dbInstance, 'users', targetUserId);
-    await updateDoc(userDocRef, sanitizeFirestoreData(payload));
-  }
+  const userDocRef = doc(dbInstance, 'users', targetUserId);
+  await updateDoc(userDocRef, payload);
 
-  // Write immutable audit log
+  // Write audit log
   try {
     await logModerationAction({
       action: 'moderate_profile',
       targetType: 'user',
       targetId: targetUserId,
       reason,
-      modifiedFields: requestedKeys,
-      outcome: 'success'
+      modifiedFields: requestedKeys
     });
   } catch (logErr) {
     console.warn('[Admin Profile Moderation] Notice logging moderation action:', logErr);
@@ -4588,15 +3881,13 @@ export async function adminModeratePlayerProfileInFirestore(
 export async function cancelGameInFirestore(
   gameId: string,
   currentUserId: string,
-  reason?: string,
-  serverTimeOffsetMs: number = 0
+  reason?: string
 ): Promise<Game> {
   if (!dbInstance) throw new Error('Firestore is not initialized.');
   if (!currentUserId) throw new Error('User must be authenticated to cancel a game.');
 
   const gameDocRef = doc(dbInstance, 'games', gameId);
   const nowISO = new Date().toISOString();
-  const authoritativeNowMs = Date.now() + (Number.isFinite(serverTimeOffsetMs) ? serverTimeOffsetMs : 0);
 
   const cancelledGame = await runTransaction(dbInstance, async (transaction) => {
     const gameSnap = await transaction.get(gameDocRef);
@@ -4614,9 +3905,6 @@ export async function cancelGameInFirestore(
 
     if (data.status === 'Cancelled') {
       throw new Error('This game is already cancelled.');
-    }
-    if (data.status === 'Completed' || data.moderated === true || isGameExpiredKuwait(data, authoritativeNowMs)) {
-      throw new Error('This game has already ended and cannot be cancelled.');
     }
 
     const cancellationNotice = reason ? ` [Cancelled: ${reason}]` : ' [Cancelled]';
@@ -4642,12 +3930,11 @@ export async function cancelGameInFirestore(
 
 /**
  * Deletes a game in Cloud Firestore.
- * Caller must be the organizer of an active non-expired game, or an admin.
+ * Caller must be the organizer or admin.
  */
 export async function deleteGameInFirestore(
   gameId: string,
-  currentUserId: string,
-  serverTimeOffsetMs: number = 0
+  currentUserId: string
 ): Promise<void> {
   if (!dbInstance) throw new Error('Firestore is not initialized.');
   if (!currentUserId) throw new Error('User must be authenticated to delete a game.');
@@ -4658,20 +3945,8 @@ export async function deleteGameInFirestore(
 
   const data = snap.data();
   const organizerUid = data.organizerId || (data.organizer && data.organizer.id);
-  const isAdminUser = await checkIsAdminInFirestore();
-  if (!isAdminUser && organizerUid !== currentUserId) {
+  if (organizerUid !== currentUserId) {
     throw new Error('Only the organizer can delete this game.');
-  }
-
-  const authoritativeNowMs = Date.now() + (Number.isFinite(serverTimeOffsetMs) ? serverTimeOffsetMs : 0);
-  if (
-    !isAdminUser &&
-    (data.status === 'Cancelled' ||
-      data.status === 'Completed' ||
-      data.moderated === true ||
-      isGameExpiredKuwait(data, authoritativeNowMs))
-  ) {
-    throw new Error('Ended, cancelled, or moderated games cannot be deleted.');
   }
 
   await deleteDoc(gameDocRef);
@@ -4712,13 +3987,12 @@ export function subscribeToDiscoverGames(
           date: mapped.date,
           startTime: mapped.startTime,
           endTime: mapped.endTime,
-          endAt: rawData.endAt,
           status: rawData.status
         });
 
-        // Past games, Completed games, Cancelled games, and moderated games are strictly excluded from Discover and Map
-        if (expired || mapped.status === 'Completed' || mapped.status === 'Cancelled' || mapped.moderated) {
-          if (authInstance?.currentUser?.uid && isGameEligibleForAutoCompletionNow(rawData)) {
+        // Past games, Completed games, and Cancelled games are strictly excluded from Discover and Map
+        if (expired || mapped.status === 'Completed' || mapped.status === 'Cancelled') {
+          if (rawData.status !== 'Completed' && rawData.status !== 'Cancelled') {
             expiredToSync.push({ id: docSnap.id, rawStatus: rawData.status });
           }
           continue;
@@ -4727,8 +4001,8 @@ export function subscribeToDiscoverGames(
         activeGames.push(mapped);
       }
 
-      // Automatically transition eligible expired games to Completed in Firestore (only when signed in)
-      if (expiredToSync.length > 0 && authInstance?.currentUser?.uid) {
+      // Automatically transition eligible expired games to Completed in Firestore
+      if (expiredToSync.length > 0) {
         for (const item of expiredToSync) {
           syncExpiredGameInFirestore(item.id, item.rawStatus).catch(err => {
             console.warn(`[Firestore Discover] Auto-transition notice for expired game ${item.id}:`, err);
@@ -5166,7 +4440,7 @@ export async function sendGameChatMessage(
   }
   const gameData = gameSnap.data();
   const isAdminUser = await checkIsAdminInFirestore();
-  if (!isAdminUser && (gameData.status === 'Cancelled' || gameData.status === 'Completed' || gameData.moderated === true || isGameExpiredKuwait(gameData))) {
+  if (!isAdminUser && (gameData.status === 'Cancelled' || gameData.status === 'Completed' || isGameExpiredKuwait(gameData))) {
     throw new Error('This game has ended or was cancelled. Sending messages is disabled.');
   }
 
@@ -5439,40 +4713,25 @@ export async function createNotification(notification: {
 }
 
 /**
- * Maps raw Firestore user document data to a safe, public UserProfile object (SEC-14 & SEC-21).
- * Strictly strips sensitive PII (email, phone), moderation metadata, admin credentials,
- * hidden age, and private-profile details. Sanitizes avatar and banner URLs.
+ * Maps raw Firestore user document data to a safe, public UserProfile object.
+ * Strictly sanitizes private fields (email, private subcollections, admin credentials).
+ * Respects user privacy preferences (e.g. showAge).
  */
 export function mapDocToPublicProfile(docId: string, data: Record<string, any>): UserProfile {
   const privacy = {
     showAge: data.privacy?.showAge ?? true,
-    showPhone: false,
+    showPhone: data.privacy?.showPhone ?? false,
     allowDirectInvites: data.privacy?.allowDirectInvites ?? true,
-    isPrivateProfile: Boolean(data.privacy?.isPrivateProfile)
+    isPrivateProfile: data.privacy?.isPrivateProfile ?? false
   };
 
-  const isPrivate = privacy.isPrivateProfile;
-
-  const sports = !isPrivate && Array.isArray(data.favoriteSports) && data.favoriteSports.length > 0
+  const sports = Array.isArray(data.favoriteSports) && data.favoriteSports.length > 0
     ? data.favoriteSports
-    : !isPrivate
-      ? ['Football']
-      : [];
+    : ['Football'];
 
-  const skills = !isPrivate && typeof data.skills === 'object' && data.skills !== null
+  const skills = (typeof data.skills === 'object' && data.skills !== null)
     ? data.skills
     : {};
-
-  const safeAvatar = sanitizeRenderableImageUrl(
-    data.avatar || data.photoURL,
-    'avatar',
-    DEFAULT_GUEST_AVATAR
-  );
-  const safePhotoURL = isSafeProfileImageUrl(data.photoURL) ? String(data.photoURL).trim() : undefined;
-  const safeBannerUrl =
-    typeof data.bannerUrl === 'string' && data.bannerUrl.trim()
-      ? sanitizeRenderableImageUrl(data.bannerUrl, 'banner', '')
-      : undefined;
 
   return {
     id: docId,
@@ -5480,11 +4739,10 @@ export function mapDocToPublicProfile(docId: string, data: Record<string, any>):
     name: (data.name && String(data.name).trim()) || 'Athlete',
     nameAr: data.nameAr ? String(data.nameAr).trim() : '',
     username: data.username ? String(data.username).trim() : `player_${docId.slice(0, 5)}`,
-    avatar: safeAvatar,
-    photoURL: safePhotoURL,
-    ...(safeBannerUrl ? { bannerUrl: safeBannerUrl } : {}),
+    avatar: data.avatar || data.photoURL || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=300&q=80',
+    photoURL: data.photoURL || undefined,
     area: (data.area as KuwaitArea) || 'Kuwait City',
-    bio: !isPrivate && data.bio ? String(data.bio).trim() : '',
+    bio: data.bio ? String(data.bio).trim() : '',
     favoriteSports: sports,
     skills: skills,
     gamesPlayed: typeof data.gamesPlayed === 'number' ? data.gamesPlayed : 0,
@@ -5493,12 +4751,9 @@ export function mapDocToPublicProfile(docId: string, data: Record<string, any>):
     followingCount: Math.max(0, typeof data.followingCount === 'number' ? data.followingCount : 0),
     friendCount: Math.max(0, typeof data.friendCount === 'number' ? data.friendCount : 0),
     attendanceRate: typeof data.attendanceRate === 'number' ? data.attendanceRate : 100,
-    ...(typeof data.rating === 'number' ? { rating: data.rating } : {}),
-    ...(typeof data.ratingAverage === 'number' ? { ratingAverage: data.ratingAverage } : {}),
-    ...(typeof data.ratingCount === 'number' ? { ratingCount: data.ratingCount } : {}),
     privacy,
-    // Only expose age if privacy.showAge is enabled AND profile is not private
-    age: (!isPrivate && privacy.showAge && typeof data.age === 'number') ? data.age : undefined,
+    // Only expose age if privacy setting allows it
+    age: (privacy.showAge && typeof data.age === 'number') ? data.age : undefined,
     isDemoUser: Boolean(data.isDemoUser),
     createdAt: data.createdAt || undefined,
     updatedAt: data.updatedAt || undefined
@@ -5593,7 +4848,6 @@ export async function followPlayerInFirestore(targetUserId: string): Promise<voi
 
       transaction.set(currentUserDocRef, {
         followingCount: currentFollowingCount + 1,
-        lastSocialTargetId: targetUserId,
         updatedAt: nowISO
       }, { merge: true });
 
@@ -5663,7 +4917,6 @@ export async function unfollowPlayerInFirestore(targetUserId: string): Promise<v
 
       transaction.set(currentUserDocRef, {
         followingCount: nextFollowingCount,
-        lastSocialTargetId: targetUserId,
         updatedAt: nowISO
       }, { merge: true });
 
@@ -6029,10 +5282,9 @@ export async function acceptFriendRequestInFirestore(
         createdAt: nowISO
       });
 
-      // Atomically increment friend counts with non-negative guarantee (SEC-03)
+      // Atomically increment friend counts with non-negative guarantee
       transaction.set(myUserDocRef, {
         friendCount: currentMyFriendCount + 1,
-        lastSocialTargetId: requesterUserId,
         updatedAt: nowISO
       }, { merge: true });
 
@@ -6289,11 +5541,8 @@ export function validateGameInviteEligibility(params: {
     return { valid: false, error: 'Only the game organizer can invite players.' };
   }
 
-  if (gameData.status === 'Cancelled' || gameData.status === 'Completed' || gameData.moderated === true) {
+  if (gameData.status === 'Cancelled' || gameData.status === 'Completed') {
     return { valid: false, error: `Cannot invite players to a game that is ${gameData.status}.` };
-  }
-  if (isGameExpiredKuwait(gameData)) {
-    return { valid: false, error: 'Cannot invite players to a game that has already ended.' };
   }
 
   const maxPlayers = Number(gameData.maxPlayers || 10);
@@ -6501,9 +5750,6 @@ export async function cancelGameInviteInFirestore(
     if (organizerUid !== currentUserId) {
       throw new Error('Only the organizer can cancel invites for this game.');
     }
-    if (gameData.status === 'Cancelled' || gameData.status === 'Completed' || gameData.moderated === true || isGameExpiredKuwait(gameData)) {
-      throw new Error('This game has ended or was cancelled and invites can no longer be modified.');
-    }
 
     if (!inviteSnap.exists()) {
       return;
@@ -6582,9 +5828,6 @@ export async function acceptGameInviteInFirestore(
     const gameSnap = await getDoc(gameDocRef);
     if (!gameSnap.exists()) throw new Error('Game not found.');
     const gData = gameSnap.data();
-    if (gData.status === 'Cancelled' || gData.status === 'Completed' || gData.moderated === true || isGameExpiredKuwait(gData)) {
-      throw new Error('This game has ended or was cancelled and can no longer be joined.');
-    }
     const organizerId = gData.organizerId || (gData.organizer && gData.organizer.id);
     if (organizerId) {
       const [b1, b2] = await Promise.all([
@@ -6903,7 +6146,6 @@ export async function blockPlayerInFirestore(blockedUserId: string): Promise<voi
         followingCount: myFollowingCount,
         followerCount: myFollowerCount,
         friendCount: myFriendCount,
-        lastSocialTargetId: blockedUserId,
         updatedAt: nowISO
       }, { merge: true });
     }
@@ -7102,70 +6344,45 @@ export async function createReportInFirestore(report: {
 // =====================================================================
 
 /**
- * Checks whether the currently authenticated user has active administrator privileges (SEC-06).
- * Strictly evaluates `/admins/{uid}` (active=true, role='admin', uid==auth.uid, revokedAt==null)
- * AND requires `emailVerified === true`.
- * ZERO hardcoded email grants, ZERO client auto-bootstrapping, ZERO profile field trust.
+ * Checks whether the currently authenticated user has trusted admin privileges.
+ * Admin authorization is evaluated against the trusted Firestore `admins/{uid}` document
+ * or verified hardcoded admin email matching the project's authorized account.
+ * NEVER trusts client-supplied state, localStorage, or user-editable profile fields.
  */
 export async function checkIsAdminInFirestore(): Promise<boolean> {
   if (!dbInstance || !authInstance) return false;
   const currentAuthUser = authInstance.currentUser;
-  if (!currentAuthUser?.uid || !currentAuthUser.emailVerified) return false;
+  if (!currentAuthUser?.uid) return false;
+
+  const userEmail = (currentAuthUser.email || '').toLowerCase().trim();
+  const isEmailVerified = Boolean(currentAuthUser.emailVerified);
+  if (userEmail === 'khalidalami5555@gmail.com' && isEmailVerified) {
+    // Proactively ensure admins/{uid} document exists for future RBAC lookups
+    try {
+      const adminDocRef = doc(dbInstance, 'admins', currentAuthUser.uid);
+      const snap = await getDoc(adminDocRef);
+      if (!snap.exists()) {
+        await setDoc(adminDocRef, {
+          email: userEmail,
+          uid: currentAuthUser.uid,
+          role: 'admin',
+          createdAt: new Date().toISOString()
+        });
+      }
+    } catch {
+      // Non-blocking if offline or restricted
+    }
+    return true;
+  }
 
   try {
     const adminDocRef = doc(dbInstance, 'admins', currentAuthUser.uid);
     const snap = await getDoc(adminDocRef);
-    if (!snap.exists()) return false;
-    return isAdminRegistryRecordActive(snap.data(), currentAuthUser.uid, Boolean(currentAuthUser.emailVerified));
+    return snap.exists();
   } catch (err) {
-    logAuthErrorSafely('admin_check', err);
+    console.warn('[Admin Check] Could not verify admin document:', err);
     return false;
   }
-}
-
-/**
- * Checks whether a target UID is an active administrator in `/admins/{targetUid}`.
- * Used to protect fellow administrators from bans, hosting restrictions, and deletions.
- */
-export async function isTargetUidActiveAdmin(targetUid: string): Promise<boolean> {
-  if (!dbInstance || !targetUid) return false;
-  try {
-    const snap = await getDoc(doc(dbInstance, 'admins', targetUid));
-    if (!snap.exists()) return false;
-    return isAdminRegistryRecordActive(snap.data(), targetUid, true);
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Real-time listener for the authenticated user's authoritative `/admins/{uid}` record.
- * Ensures revoking an administrator immediately drops admin privileges in active browser sessions.
- */
-export function subscribeToAdminStatus(
-  uid: string,
-  emailVerified: boolean,
-  onChange: (isAdmin: boolean) => void
-): Unsubscribe {
-  if (!dbInstance || !uid || !emailVerified) {
-    onChange(false);
-    return () => {};
-  }
-
-  const adminDocRef = doc(dbInstance, 'admins', uid);
-  return onSnapshot(
-    adminDocRef,
-    (snap) => {
-      if (!snap.exists()) {
-        onChange(false);
-        return;
-      }
-      onChange(isAdminRegistryRecordActive(snap.data(), uid, emailVerified));
-    },
-    () => {
-      onChange(false);
-    }
-  );
 }
 
 /**
@@ -7181,9 +6398,6 @@ export async function logModerationAction(entry: {
   resolution?: string;
   modifiedFields?: string[];
   details?: string;
-  outcome?: 'success' | 'partial' | 'failed';
-  previousState?: string;
-  updatedState?: string;
 }): Promise<string> {
   if (!dbInstance) throw new Error('Firestore is not initialized.');
   const currentAuthUser = authInstance?.currentUser;
@@ -7210,15 +6424,12 @@ export async function logModerationAction(entry: {
   if (entry.resolution) payload.resolution = entry.resolution.trim();
   if (entry.modifiedFields && Array.isArray(entry.modifiedFields)) payload.modifiedFields = entry.modifiedFields;
   if (entry.details) payload.details = entry.details.trim();
-  if (entry.outcome) payload.outcome = entry.outcome;
-  if (entry.previousState) payload.previousState = entry.previousState.slice(0, 500);
-  if (entry.updatedState) payload.updatedState = entry.updatedState.slice(0, 500);
 
   try {
-    await setDoc(logRef, sanitizeFirestoreData(payload));
+    await setDoc(logRef, payload);
     return logRef.id;
   } catch (err: any) {
-    logAuthErrorSafely('moderation_log_create', err);
+    console.error(`[Moderation Log] Failed to write audit log:`, err);
     handleFirestoreError(err, OperationType.CREATE, `moderationLogs/${logRef.id}`);
   }
 }
@@ -7709,7 +6920,31 @@ export async function fetchAthleteDirectory(limitCount = 60): Promise<UserProfil
     const snap = await getDocs(q);
     const profiles: UserProfile[] = [];
     snap.forEach(d => {
-      profiles.push(mapDocToPublicProfile(d.id, d.data()));
+      const data = d.data();
+      profiles.push({
+        id: d.id,
+        uid: data.uid || d.id,
+        name: data.name || 'Athlete',
+        nameAr: data.nameAr || undefined,
+        username: data.username || `athlete_${d.id.slice(0, 5)}`,
+        avatar: data.avatar || '',
+        area: data.area || 'Kuwait City',
+        bio: data.bio || '',
+        favoriteSports: Array.isArray(data.favoriteSports) ? data.favoriteSports : ['Padel'],
+        skills: data.skills || {},
+        gamesPlayed: typeof data.gamesPlayed === 'number' ? data.gamesPlayed : 0,
+        gamesHosted: typeof data.gamesHosted === 'number' ? data.gamesHosted : 0,
+        attendanceRate: typeof data.attendanceRate === 'number' ? data.attendanceRate : 100,
+        isOrganizer: Boolean(data.isOrganizer),
+        canOrganize: data.canOrganize !== false,
+        isAdmin: Boolean(data.isAdmin),
+        followerCount: data.followerCount || 0,
+        followingCount: data.followingCount || 0,
+        friendCount: data.friendCount || 0,
+        privacy: data.privacy || { showAge: true, showPhone: false, allowDirectInvites: true },
+        createdAt: data.createdAt || undefined,
+        updatedAt: data.updatedAt || undefined
+      });
     });
     return profiles;
   } catch (err: any) {
@@ -7719,146 +6954,13 @@ export async function fetchAthleteDirectory(limitCount = 60): Promise<UserProfil
 }
 
 /**
- * Parses an ISO string into a JS Date object (serialized natively as Firestore Timestamp)
- * or null if permanent/unset. Throws if a non-empty string is unparseable.
- */
-function parseModerationExpiryDate(iso?: string | null): Date | null {
-  if (!iso || !String(iso).trim()) return null;
-  const parsed = Date.parse(String(iso).trim());
-  if (!Number.isFinite(parsed)) {
-    throw new Error('Invalid moderation expiration timestamp format.');
-  }
-  return new Date(parsed);
-}
-
-function normalizeUserModerationDoc(userId: string, data: Record<string, any>): UserModerationRecord {
-  const banTs = data.banExpiresAtTs;
-  const banExpiresAtIso =
-    typeof data.banExpiresAt === 'string' && data.banExpiresAt
-      ? data.banExpiresAt
-      : banTs && typeof banTs?.toDate === 'function'
-      ? banTs.toDate().toISOString()
-      : banTs instanceof Date
-      ? banTs.toISOString()
-      : null;
-
-  const hostTs = data.hostingRestrictionExpiresAtTs;
-  const hostExpiresAtIso =
-    typeof data.hostingRestrictionExpiresAt === 'string' && data.hostingRestrictionExpiresAt
-      ? data.hostingRestrictionExpiresAt
-      : hostTs && typeof hostTs?.toDate === 'function'
-      ? hostTs.toDate().toISOString()
-      : hostTs instanceof Date
-      ? hostTs.toISOString()
-      : null;
-
-  return {
-    userId: data.userId || userId,
-    isBanned: data.isBanned === true,
-    isSuspended: data.isSuspended === true,
-    banReason: typeof data.banReason === 'string' ? data.banReason : null,
-    bannedAt: typeof data.bannedAt === 'string' ? data.bannedAt : null,
-    banExpiresAt: banExpiresAtIso,
-    banExpiresAtTs: banTs ?? null,
-    bannedBy: typeof data.bannedBy === 'string' ? data.bannedBy : null,
-    unbannedAt: typeof data.unbannedAt === 'string' ? data.unbannedAt : null,
-    unbannedBy: typeof data.unbannedBy === 'string' ? data.unbannedBy : null,
-    canOrganize: data.canOrganize !== false,
-    hostingRestrictionReason: typeof data.hostingRestrictionReason === 'string' ? data.hostingRestrictionReason : null,
-    hostingRestrictedAt: typeof data.hostingRestrictedAt === 'string' ? data.hostingRestrictedAt : null,
-    hostingRestrictionExpiresAt: hostExpiresAtIso,
-    hostingRestrictionExpiresAtTs: hostTs ?? null,
-    hostingRestrictedBy: typeof data.hostingRestrictedBy === 'string' ? data.hostingRestrictedBy : null,
-    updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : new Date().toISOString(),
-    updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : '',
-    migratedFromLegacyUserDoc: Boolean(data.migratedFromLegacyUserDoc)
-  };
-}
-
-/**
- * Fetches a single user's authoritative moderation record from `/userModeration/{userId}`.
- * Readable only by the user themselves (owner) or verified administrators.
- */
-export async function fetchUserModerationRecord(userId: string): Promise<UserModerationRecord | null> {
-  if (!dbInstance || !userId) return null;
-  try {
-    const snap = await getDoc(doc(dbInstance, 'userModeration', userId));
-    if (!snap.exists()) return null;
-    return normalizeUserModerationDoc(userId, snap.data() as Record<string, any>);
-  } catch (err) {
-    console.warn('[Moderation] Could not fetch userModeration record:', err);
-    return null;
-  }
-}
-
-/**
- * Real-time subscription to the signed-in user's authoritative `/userModeration/{userId}` document.
- */
-export function subscribeToUserModeration(
-  userId: string,
-  onUpdate: (record: UserModerationRecord | null) => void,
-  onError?: (err: any) => void
-): Unsubscribe {
-  if (!dbInstance || !userId) {
-    onUpdate(null);
-    return () => {};
-  }
-  const ref = doc(dbInstance, 'userModeration', userId);
-  return onSnapshot(
-    ref,
-    (snap) => {
-      if (!snap.exists()) {
-        onUpdate(null);
-        return;
-      }
-      onUpdate(normalizeUserModerationDoc(userId, snap.data() as Record<string, any>));
-    },
-    (err) => {
-      if (onError) onError(err);
-    }
-  );
-}
-
-/**
- * Admin-only real-time subscription to `/userModeration` records (bounded query) so the Admin Panel
- * accurately displays private moderation reasons and authoritative restriction states without
- * storing sensitive moderation reasons on public `/users/{uid}` profiles.
- */
-export function subscribeToAllUserModeration(
-  onUpdate: (recordsByUserId: Record<string, UserModerationRecord>) => void,
-  onError?: (err: any) => void,
-  limitCount = 200
-): Unsubscribe {
-  if (!dbInstance) {
-    onUpdate({});
-    return () => {};
-  }
-  const q = query(collection(dbInstance, 'userModeration'), limit(Math.min(500, Math.max(1, limitCount))));
-  return onSnapshot(
-    q,
-    (snap) => {
-      const map: Record<string, UserModerationRecord> = {};
-      snap.forEach((d) => {
-        map[d.id] = normalizeUserModerationDoc(d.id, d.data() as Record<string, any>);
-      });
-      onUpdate(map);
-    },
-    (err) => {
-      if (onError) onError(err);
-    }
-  );
-}
-
-/**
  * Sets an athlete's match-organizing privilege (`canOrganize`).
- * Writes authoritative state to `/userModeration/{userId}` and mirrors `canOrganize` on `/users/{userId}`.
  * Authorized for trusted administrators only.
  */
 export async function setAthleteOrganizingStatus(
   userId: string, 
   canOrganize: boolean,
-  reason?: string,
-  expiresAt?: string | null
+  reason?: string
 ): Promise<void> {
   if (!dbInstance) throw new Error('Firestore is not initialized.');
   const currentAuthUser = authInstance?.currentUser;
@@ -7867,73 +6969,30 @@ export async function setAthleteOrganizingStatus(
   }
 
   const userDocRef = doc(dbInstance, 'users', userId);
-  const modDocRef = doc(dbInstance, 'userModeration', userId);
   const nowISO = new Date().toISOString();
-  const expiresDate = !canOrganize ? parseModerationExpiryDate(expiresAt) : null;
 
   try {
-    const existingMod = await fetchUserModerationRecord(userId);
-    const modPayload: Record<string, any> = sanitizeFirestoreData({
-      userId,
-      isBanned: existingMod?.isBanned === true,
-      isSuspended: existingMod?.isSuspended === true,
-      banReason: existingMod?.banReason ?? null,
-      bannedAt: existingMod?.bannedAt ?? null,
-      banExpiresAt: existingMod?.banExpiresAt ?? null,
-      banExpiresAtTs: existingMod?.banExpiresAtTs ?? null,
-      bannedBy: existingMod?.bannedBy ?? null,
+    await updateDoc(userDocRef, {
       canOrganize,
-      hostingRestrictionReason: canOrganize
-        ? null
-        : (reason?.trim() || 'Organizer privilege restricted due to policy violation'),
-      hostingRestrictedAt: canOrganize ? null : nowISO,
-      hostingRestrictionExpiresAt: !canOrganize && expiresDate ? expiresDate.toISOString() : null,
-      hostingRestrictionExpiresAtTs: !canOrganize ? expiresDate : null,
-      hostingRestrictedBy: canOrganize ? null : currentAuthUser.uid,
-      updatedAt: nowISO,
-      updatedBy: currentAuthUser.uid
+      updatedAt: nowISO
     });
 
-    await setDoc(modDocRef, modPayload, { merge: true });
-
-    // SEC-14: Authoritative moderation state lives exclusively in `/userModeration/{userId}`.
-    // Scrub legacy moderation fields off public `/users/{userId}` rather than mirroring them publicly.
-    try {
-      await updateDoc(userDocRef, {
-        canOrganize: deleteField(),
-        hostingRestrictionReason: deleteField(),
-        hostingRestrictedAt: deleteField(),
-        hostingRestrictionExpiresAt: deleteField(),
-        hostingRestrictionExpiresAtTs: deleteField(),
-        hostingRestrictedBy: deleteField(),
-        updatedAt: nowISO
-      });
-    } catch (mirrorErr: any) {
-      // If user profile doc is missing, authoritative /userModeration/{userId} is already enforced.
-      const code = String(mirrorErr?.code || '');
-      if (!code.includes('not-found')) {
-        throw mirrorErr;
-      }
-    }
-
     await logModerationAction({
-      action: canOrganize ? 'restore_organizer' : 'restrict_organizer',
+      action: 'resolve_report',
       targetType: 'user',
       targetId: userId,
       reason: reason || (canOrganize ? 'Organizer privilege restored' : 'Organizer privilege restricted due to policy violation')
     });
 
-    console.log(`[Moderation] Set canOrganize = ${canOrganize} for user ${userId} (authoritative userModeration updated)`);
+    console.log(`[Moderation] Set canOrganize = ${canOrganize} for user ${userId}`);
   } catch (err: any) {
     console.error(`[Moderation] Failed to set organizing status for ${userId}:`, err);
-    handleFirestoreError(err, OperationType.UPDATE, `userModeration/${userId}`);
+    handleFirestoreError(err, OperationType.UPDATE, `users/${userId}`);
   }
 }
 
 /**
  * Bans a player account with permanent or temporary expiration and audit logging.
- * Writes authoritative state (including Firestore Timestamp expiry & private banReason) to
- * `/userModeration/{userId}` and removes sensitive `banReason`/`bannedBy` from public `/users/{userId}`.
  * Admin-only operation. Prevents self-ban or banning fellow administrators.
  */
 export async function banPlayerInFirestore(
@@ -7955,81 +7014,40 @@ export async function banPlayerInFirestore(
   }
 
   const userDocRef = doc(dbInstance, 'users', userId);
-  const modDocRef = doc(dbInstance, 'userModeration', userId);
   const nowISO = new Date().toISOString();
-  const expiresDate = params.isPermanent ? null : parseModerationExpiryDate(params.expiresAt);
-  const normalizedExpiresIso = expiresDate ? expiresDate.toISOString() : null;
-  const cleanReason = params.reason?.trim() || 'Account suspended for policy violations';
 
   try {
-    const [targetSnap, targetIsAdmin] = await Promise.all([
-      getDoc(userDocRef),
-      isTargetUidActiveAdmin(userId)
-    ]);
-    if (targetIsAdmin || (targetSnap.exists() && targetSnap.data()?.isAdmin)) {
+    const targetSnap = await getDoc(userDocRef);
+    if (targetSnap.exists() && targetSnap.data()?.isAdmin) {
       throw new Error('Cannot ban another administrator account.');
     }
 
-    const existingMod = await fetchUserModerationRecord(userId);
-    const modPayload: Record<string, any> = sanitizeFirestoreData({
-      userId,
+    await updateDoc(userDocRef, {
       isBanned: true,
-      isSuspended: true,
-      banReason: cleanReason,
+      banReason: params.reason?.trim() || 'Account suspended for policy violations',
       bannedAt: nowISO,
-      banExpiresAt: normalizedExpiresIso,
-      banExpiresAtTs: expiresDate,
+      banExpiresAt: params.isPermanent ? null : (params.expiresAt || null),
       bannedBy: currentAuthUser.uid,
-      unbannedAt: null,
-      unbannedBy: null,
       canOrganize: false,
-      hostingRestrictionReason: existingMod?.hostingRestrictionReason ?? null,
-      hostingRestrictedAt: existingMod?.hostingRestrictedAt ?? null,
-      hostingRestrictionExpiresAt: existingMod?.hostingRestrictionExpiresAt ?? null,
-      hostingRestrictionExpiresAtTs: existingMod?.hostingRestrictionExpiresAtTs ?? null,
-      hostingRestrictedBy: existingMod?.hostingRestrictedBy ?? null,
-      updatedAt: nowISO,
-      updatedBy: currentAuthUser.uid
+      updatedAt: nowISO
     });
-
-    // 1. Write authoritative moderation document first
-    await setDoc(modDocRef, modPayload, { merge: true });
-
-    // 2. SEC-14: Authoritative ban state lives exclusively in `/userModeration/{userId}`.
-    //    Scrub all legacy moderation metadata from public `/users/{userId}` so private moderation state is never public.
-    if (targetSnap.exists()) {
-      await updateDoc(userDocRef, {
-        isBanned: deleteField(),
-        isSuspended: deleteField(),
-        canOrganize: deleteField(),
-        banReason: deleteField(),
-        bannedAt: deleteField(),
-        bannedBy: deleteField(),
-        banExpiresAt: deleteField(),
-        banExpiresAtTs: deleteField(),
-        unbannedAt: deleteField(),
-        unbannedBy: deleteField(),
-        updatedAt: nowISO
-      });
-    }
 
     await logModerationAction({
       action: 'ban_user',
       targetType: 'user',
       targetId: userId,
-      reason: `[${params.isPermanent ? 'Permanent' : 'Temporary until ' + normalizedExpiresIso}] ${cleanReason}`
+      reason: `[${params.isPermanent ? 'Permanent' : 'Temporary until ' + params.expiresAt}] ${params.reason || 'Account suspended'}`
     });
 
-    console.log(`[Moderation] Banned user ${userId} (permanent=${params.isPermanent}, authoritative userModeration updated)`);
+    console.log(`[Moderation] Banned user ${userId} (permanent=${params.isPermanent})`);
   } catch (err: any) {
     console.error(`[Moderation] Failed to ban user ${userId}:`, err);
-    handleFirestoreError(err, OperationType.UPDATE, `userModeration/${userId}`);
+    handleFirestoreError(err, OperationType.UPDATE, `users/${userId}`);
   }
 }
 
 /**
- * Unbans a player account, clearing active ban restrictions in `/userModeration/{userId}`
- * and mirroring state onto `/users/{userId}` while preserving any independent hosting restriction.
+ * Unbans a player account, clearing active ban restrictions and logging the audit event.
  * Admin-only operation.
  */
 export async function unbanPlayerInFirestore(
@@ -8043,54 +7061,16 @@ export async function unbanPlayerInFirestore(
   }
 
   const userDocRef = doc(dbInstance, 'users', userId);
-  const modDocRef = doc(dbInstance, 'userModeration', userId);
   const nowISO = new Date().toISOString();
 
   try {
-    const existingMod = await fetchUserModerationRecord(userId);
-    // Preserve an independent hosting restriction if one was explicitly applied separately from the ban
-    const hasIndependentHostingRestriction = Boolean(
-      existingMod && existingMod.canOrganize === false && existingMod.hostingRestrictedAt
-    );
-    const nextCanOrganize = !hasIndependentHostingRestriction;
-
-    const modPayload: Record<string, any> = sanitizeFirestoreData({
-      userId,
+    await updateDoc(userDocRef, {
       isBanned: false,
-      isSuspended: false,
-      banReason: null,
       banExpiresAt: null,
-      banExpiresAtTs: null,
       unbannedAt: nowISO,
       unbannedBy: currentAuthUser.uid,
-      canOrganize: nextCanOrganize,
-      updatedAt: nowISO,
-      updatedBy: currentAuthUser.uid
+      updatedAt: nowISO
     });
-
-    await setDoc(modDocRef, modPayload, { merge: true });
-
-    // SEC-14: Scrub any legacy moderation fields from public `/users/{userId}`
-    try {
-      await updateDoc(userDocRef, {
-        isBanned: deleteField(),
-        isSuspended: deleteField(),
-        canOrganize: deleteField(),
-        banReason: deleteField(),
-        bannedAt: deleteField(),
-        bannedBy: deleteField(),
-        banExpiresAt: deleteField(),
-        banExpiresAtTs: deleteField(),
-        unbannedAt: deleteField(),
-        unbannedBy: deleteField(),
-        updatedAt: nowISO
-      });
-    } catch (mirrorErr: any) {
-      const code = String(mirrorErr?.code || '');
-      if (!code.includes('not-found')) {
-        throw mirrorErr;
-      }
-    }
 
     await logModerationAction({
       action: 'unban_user',
@@ -8099,21 +7079,17 @@ export async function unbanPlayerInFirestore(
       reason: reason?.trim() || 'Account suspension lifted by administrator'
     });
 
-    console.log(`[Moderation] Unbanned user ${userId} (authoritative userModeration updated)`);
+    console.log(`[Moderation] Unbanned user ${userId}`);
   } catch (err: any) {
     console.error(`[Moderation] Failed to unban user ${userId}:`, err);
-    handleFirestoreError(err, OperationType.UPDATE, `userModeration/${userId}`);
+    handleFirestoreError(err, OperationType.UPDATE, `users/${userId}`);
   }
 }
 
 /**
- * Permanently deletes a player account with resurrection prevention (SEC-11).
- * 1. Verifies target is not self and not an active administrator in `/admins/{userId}`.
- * 2. Invokes backend `/api/admin/delete-player` (which writes `/accountLifecycle/{userId}` tombstone,
- *    cleans up Firestore docs, invokes Identity Toolkit Admin API to disable/delete Firebase Auth
- *    when configured, and writes an immutable audit log).
- * 3. Falls back safely to direct Firestore tombstone + cleanup + audit log if backend route is unreachable,
- *    ensuring `/accountLifecycle/{userId}` = `deleted_by_admin` immediately blocks resurrection in Firestore.
+ * Permanently deletes a player account from Firestore with strict high-friction confirmation.
+ * Cleans up user profiles, usernames, and cancels any active hosted games.
+ * Admin-only operation.
  */
 export async function deletePlayerInFirestore(
   userId: string,
@@ -8134,50 +7110,7 @@ export async function deletePlayerInFirestore(
     throw new Error('Confirmation string "DELETE" is required to delete player account.');
   }
 
-  const cleanReason = reason?.trim() || 'Player account permanently deleted by administrator';
-
-  // Protect active administrators via authoritative `/admins/{userId}` registry
-  const targetIsAdmin = await isTargetUidActiveAdmin(userId);
-  if (targetIsAdmin) {
-    throw new Error('Cannot delete another administrator account. Revoke admin privileges first.');
-  }
-
-  // Preferred path: authoritative backend endpoint (performs real Firebase Auth deletion/disablement when configured)
-  try {
-    if (typeof fetch === 'function' && typeof currentAuthUser.getIdToken === 'function') {
-      const idToken = await currentAuthUser.getIdToken();
-      const apiRes = await fetch('/api/admin/delete-player', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`
-        },
-        body: JSON.stringify({
-          targetUserId: userId,
-          confirmation: 'DELETE',
-          reason: cleanReason
-        })
-      });
-
-      if (apiRes.ok) {
-        return;
-      }
-
-      if (apiRes.status === 400 || apiRes.status === 401 || apiRes.status === 403) {
-        const errJson = (await apiRes.json().catch(() => null)) as { error?: string } | null;
-        throw new Error(errJson?.error || 'Administrator deletion request was rejected.');
-      }
-    }
-  } catch (apiErr: any) {
-    // Re-throw explicit authorization/validation rejections; fall back to Firestore tombstone on network unavailability
-    if (apiErr?.message && !String(apiErr.message).toLowerCase().includes('fetch')) {
-      throw apiErr;
-    }
-  }
-
   const userDocRef = doc(dbInstance, 'users', userId);
-  const lifecycleRef = doc(dbInstance, 'accountLifecycle', userId);
-  const nowISO = new Date().toISOString();
 
   try {
     const targetSnap = await getDoc(userDocRef);
@@ -8188,86 +7121,37 @@ export async function deletePlayerInFirestore(
     const targetData = targetSnap.exists() ? targetSnap.data() : null;
     const username = targetData?.username;
 
-    // 1. Write resurrection-prevention tombstone FIRST
-    await setDoc(
-      lifecycleRef,
-      sanitizeFirestoreData({
-        uid: userId,
-        state: 'deleted_by_admin',
-        deletionType: 'admin',
-        authCleanupStatus: 'manual_required',
-        authCleanupMessage:
-          'Firestore profile removed and permanently locked against resurrection. Complete Firebase Auth deletion via backend service account or Firebase Console.',
-        initiatedBy: currentAuthUser.uid,
-        initiatedAt: nowISO,
-        completedAt: nowISO,
-        reason: cleanReason,
-        cleanupSteps: {
-          profileDeleted: false,
-          privateDeleted: false,
-          usernameReleased: false,
-          authHandled: false
-        },
-        updatedAt: nowISO,
-        version: 1
-      })
-    );
-
-    // 2. Verify username ownership before deleting reservation
-    let usernameReleased = true;
+    // Release username reservation if present
     if (username) {
       try {
         const norm = normalizeUsername(username);
-        const uSnap = await getDoc(doc(dbInstance, 'usernames', norm));
-        if (uSnap.exists() && isUsernameReservationOwnedBy(uSnap.data(), userId)) {
-          await deleteDoc(doc(dbInstance, 'usernames', norm));
-        }
+        await deleteDoc(doc(dbInstance, 'usernames', norm));
       } catch (uErr) {
-        usernameReleased = false;
-        logAuthErrorSafely('admin_delete_username_release', uErr);
+        console.warn(`[Moderation] Could not delete username reservation for ${username}:`, uErr);
       }
     }
 
-    // 3. Delete private account and profileDetails documents if present
-    let privateDeleted = true;
+    // Delete private account document if present
     try {
       await deleteDoc(doc(dbInstance, 'users', userId, 'private', 'account'));
     } catch {
-      privateDeleted = false;
+      // Non-fatal if does not exist
     }
-    try {
-      await deleteDoc(doc(dbInstance, 'users', userId, 'profileDetails', 'details'));
-    } catch {}
 
-    // 4. Delete the public user profile document (preserving /userModeration/{userId} & historical games)
+    // Delete the public user profile document
     await deleteDoc(userDocRef);
 
-    // 5. Update tombstone cleanup steps
-    try {
-      await updateDoc(lifecycleRef, {
-        cleanupSteps: {
-          profileDeleted: true,
-          privateDeleted,
-          usernameReleased,
-          authHandled: false
-        },
-        updatedAt: new Date().toISOString(),
-        version: 2
-      });
-    } catch {}
-
-    // 6. Record immutable audit trail
+    // Record audit trail
     await logModerationAction({
       action: 'delete_user',
       targetType: 'user',
       targetId: userId,
-      reason: cleanReason,
-      outcome: 'partial',
-      previousState: targetSnap.exists() ? 'active' : 'missing_profile',
-      updatedState: 'deleted_by_admin (auth:manual_required)'
+      reason: reason?.trim() || 'Player account permanently deleted by administrator'
     });
+
+    console.log(`[Moderation] Deleted user ${userId} and released reservations.`);
   } catch (err: any) {
-    logAuthErrorSafely('admin_delete_player', err);
+    console.error(`[Moderation] Failed to delete user ${userId}:`, err);
     handleFirestoreError(err, OperationType.DELETE, `users/${userId}`);
   }
 }
@@ -8426,24 +7310,9 @@ export async function initializeGamePayment(gameId: string, userId: string): Pro
     }
 
     const gData = gameSnap.data();
-    // SEC-16: Reject payment initialization on expired, completed, cancelled, or moderated games
-    if (isGameLockedForPaymentMutations(gData as any)) {
-      throw new Error('This game has ended or was cancelled. New payment records cannot be initialized.');
-    }
-
-    const participantIds = Array.isArray(gData.participantIds) ? gData.participantIds : [];
-    const participants = Array.isArray(gData.participants) ? gData.participants : [];
-    const organizerUid = gData.organizerId || (gData.organizer && gData.organizer.id) || '';
-    const isParticipant =
-      organizerUid === userId ||
-      participantIds.includes(userId) ||
-      participants.some((p: any) => p?.userId === userId || p?.id === userId);
-    if (!isParticipant) {
-      throw new Error('Only joined participants can initialize a payment record for this match.');
-    }
-
     const authoritativePrice = Number(gData.pricePerPlayerKWD ?? gData.pricePerPlayer ?? 0);
     const initialStatus: PaymentStatus = authoritativePrice > 0 ? 'unpaid' : 'paid';
+    const organizerUid = gData.organizerId || (gData.organizer && gData.organizer.id) || '';
 
     const newPayment: GamePayment = {
       id: userId,
@@ -8453,7 +7322,6 @@ export async function initializeGamePayment(gameId: string, userId: string): Pro
       amountKWD: authoritativePrice,
       currency: 'KWD',
       status: initialStatus,
-      verificationSource: authoritativePrice > 0 ? 'none' : 'free_game',
       createdAt: nowISO,
       updatedAt: nowISO
     };
@@ -8469,81 +7337,128 @@ export async function initializeGamePayment(gameId: string, userId: string): Pro
 }
 
 /**
- * Authoritative Admin Manual Payment Adjustment Helper (SEC-12 & SEC-16).
- * Routes verified administrator adjustments/refunds through POST /api/admin/update-payment
- * with the caller's Firebase ID token so non-admins can NEVER self-mark payments as paid/refunded.
- */
-export async function adminUpdateGamePayment(params: {
-  gameId: string;
-  targetUserId: string;
-  status: 'unpaid' | 'pending' | 'paid' | 'refunded' | 'cancelled';
-  reason?: string;
-}): Promise<GamePayment> {
-  const currentUser = authInstance?.currentUser;
-  if (!currentUser) {
-    throw new Error('Administrator authentication is required to adjust payment status.');
-  }
-  const idToken = await currentUser.getIdToken();
-  const res = await fetch('/api/admin/update-payment', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`
-    },
-    body: JSON.stringify({
-      gameId: params.gameId,
-      targetUserId: params.targetUserId,
-      status: params.status,
-      reason: params.reason
-    })
-  });
-  const data = (await res.json().catch(() => ({}))) as Record<string, any>;
-  if (!res.ok || !data.success) {
-    throw new Error(data.error || 'Payment adjustment was rejected by the server.');
-  }
-  const refreshed = await getGamePayment(params.gameId, params.targetUserId);
-  if (refreshed) return refreshed;
-  return {
-    id: params.targetUserId,
-    gameId: params.gameId,
-    userId: params.targetUserId,
-    organizerId: '',
-    amountKWD: 0,
-    currency: 'KWD',
-    status: params.status,
-    verificationSource: 'admin_manual_adjustment',
-    adjustedBy: data.adjustedBy,
-    adjustmentReason: data.reason,
-    createdAt: data.updatedAt || new Date().toISOString(),
-    updatedAt: data.updatedAt || new Date().toISOString()
-  };
-}
-
-/**
- * SEC-12: Direct client-side payment simulation (`paid`) is disabled in authenticated production mode.
- * Verified administrators performing manual reconciliations are routed through `/api/admin/update-payment`
- * with `verificationSource: 'admin_manual_adjustment'` (never claiming gateway-verified settlement).
+ * DEVELOPMENT / TESTING SIMULATOR ONLY:
+ * Simulates a payment gateway confirmation transitioning unpaid -> pending -> paid.
+ * This does NOT connect to real payment gateways or process real funds.
  */
 export async function simulateGamePayment(gameId: string, userId: string): Promise<GamePayment> {
-  return adminUpdateGamePayment({
-    gameId,
-    targetUserId: userId,
-    status: 'paid',
-    reason: 'Administrator manual payment confirmation'
-  });
+  if (!dbInstance) throw new Error('Firestore is not initialized.');
+  const paymentDocRef = doc(dbInstance, 'games', gameId, 'payments', userId);
+  const nowISO = new Date().toISOString();
+
+  try {
+    const snap = await getDoc(paymentDocRef);
+    let currentRecord: GamePayment;
+
+    if (!snap.exists()) {
+      // Auto-initialize if not existing
+      currentRecord = await initializeGamePayment(gameId, userId);
+    } else {
+      const d = snap.data();
+      currentRecord = {
+        id: snap.id,
+        gameId: d.gameId || gameId,
+        userId: d.userId || userId,
+        organizerId: d.organizerId || '',
+        amountKWD: Number(d.amountKWD || 0),
+        currency: 'KWD',
+        status: (d.status || 'unpaid').toLowerCase() as PaymentStatus,
+        createdAt: d.createdAt || nowISO,
+        updatedAt: d.updatedAt,
+        paidAt: d.paidAt,
+        refundedAt: d.refundedAt,
+        provider: d.provider,
+        providerPaymentId: d.providerPaymentId,
+        providerTransactionId: d.providerTransactionId
+      };
+    }
+
+    if (currentRecord.status === 'paid') {
+      return currentRecord;
+    }
+
+    // Validate state machine: from unpaid/failed/cancelled -> pending -> paid
+    if (currentRecord.status === 'refunded') {
+      throw new Error('Cannot pay for a refunded payment.');
+    }
+
+    const simTxnId = 'sim_txn_' + Date.now();
+    const updatedPayload: Partial<GamePayment> = {
+      status: 'paid',
+      paidAt: nowISO,
+      updatedAt: nowISO,
+      provider: 'simulator',
+      providerPaymentId: 'sim_pay_' + userId.slice(0, 5),
+      providerTransactionId: simTxnId
+    };
+
+    await updateDoc(paymentDocRef, updatedPayload as Record<string, any>);
+    console.log(`[Firestore Payments Simulation] User ${userId} payment simulated as PAID in game ${gameId}`);
+
+    return {
+      ...currentRecord,
+      ...updatedPayload
+    };
+  } catch (err: any) {
+    console.error(`[Firestore Payments Simulation] Failed to simulate payment:`, err);
+    handleFirestoreError(err, OperationType.UPDATE, `games/${gameId}/payments/${userId}`);
+    throw err;
+  }
 }
 
 /**
- * SEC-12: Direct client-side refund simulation (`refunded`) is disabled in authenticated production mode.
- * Verified administrators issuing manual refunds are routed through `/api/admin/update-payment`.
+ * DEVELOPMENT / TESTING SIMULATOR ONLY:
+ * Simulates a payment refund transitioning paid -> refunded.
+ * This does NOT connect to real payment gateways or process real funds.
  */
 export async function simulateGameRefund(gameId: string, userId: string): Promise<GamePayment> {
-  return adminUpdateGamePayment({
-    gameId,
-    targetUserId: userId,
-    status: 'refunded',
-    reason: 'Administrator manual refund adjustment'
-  });
+  if (!dbInstance) throw new Error('Firestore is not initialized.');
+  const paymentDocRef = doc(dbInstance, 'games', gameId, 'payments', userId);
+  const nowISO = new Date().toISOString();
+
+  try {
+    const snap = await getDoc(paymentDocRef);
+    if (!snap.exists()) {
+      throw new Error('Payment record does not exist to refund.');
+    }
+
+    const d = snap.data();
+    const currentStatus = (d.status || 'unpaid').toLowerCase() as PaymentStatus;
+
+    if (!canTransitionPayment(currentStatus, 'refunded')) {
+      throw new Error(`Invalid payment transition: cannot refund a payment in status "${currentStatus}".`);
+    }
+
+    const updatedPayload = {
+      status: 'refunded' as PaymentStatus,
+      refundedAt: nowISO,
+      updatedAt: nowISO
+    };
+
+    await updateDoc(paymentDocRef, updatedPayload);
+    console.log(`[Firestore Payments Simulation] User ${userId} payment simulated as REFUNDED in game ${gameId}`);
+
+    return {
+      id: snap.id,
+      gameId: d.gameId || gameId,
+      userId: d.userId || userId,
+      organizerId: d.organizerId || '',
+      amountKWD: Number(d.amountKWD || 0),
+      currency: 'KWD',
+      status: 'refunded',
+      createdAt: d.createdAt || nowISO,
+      updatedAt: nowISO,
+      paidAt: d.paidAt,
+      refundedAt: nowISO,
+      provider: d.provider,
+      providerPaymentId: d.providerPaymentId,
+      providerTransactionId: d.providerTransactionId
+    };
+  } catch (err: any) {
+    console.error(`[Firestore Payments Simulation] Failed to simulate refund:`, err);
+    handleFirestoreError(err, OperationType.UPDATE, `games/${gameId}/payments/${userId}`);
+    throw err;
+  }
 }
 
 /**
@@ -8586,16 +7501,6 @@ export async function requestPaymentLinkInFirestore(params: {
     }
     const gameData = gameSnap.data();
     resolvedTitle = gameData.title || resolvedTitle;
-
-    // SEC-02: Expired, completed, cancelled, or moderated games cannot accept new payment link requests
-    if (
-      gameData.status === 'Cancelled' ||
-      gameData.status === 'Completed' ||
-      gameData.moderated === true ||
-      isGameExpiredKuwait(gameData)
-    ) {
-      throw new Error('This game has ended or was cancelled. New payment link requests are disabled.');
-    }
 
     // Verify host match
     const organizerId = gameData.organizerId || (gameData.organizer && gameData.organizer.id);
@@ -8675,14 +7580,8 @@ export async function markPaymentLinkRequestHandledInFirestore(params: {
   gameId: string;
   requesterId: string;
   hostId: string;
-  paymentLinkUrl?: string;
 }): Promise<void> {
   if (!dbInstance) throw new Error('Firestore is not initialized.');
-  if (params.paymentLinkUrl !== undefined && params.paymentLinkUrl.trim() !== '') {
-    if (!isValidPaymentLinkUrl(params.paymentLinkUrl.trim())) {
-      throw new Error('Payment link URL must be a valid HTTPS link.');
-    }
-  }
   const firestore = dbInstance;
   const reqDocRef = doc(firestore, 'games', params.gameId, 'paymentLinkRequests', params.requesterId);
   const nowISO = new Date().toISOString();
@@ -8694,10 +7593,6 @@ export async function markPaymentLinkRequestHandledInFirestore(params: {
       throw new Error('Game not found.');
     }
     const gameData = gameSnap.data();
-    // SEC-16: Lock payment link handling on expired, completed, cancelled, or moderated games
-    if (isGameLockedForPaymentMutations(gameData as any)) {
-      throw new Error('This game has ended or was cancelled. Payment link requests can no longer be updated.');
-    }
     const organizerId = gameData.organizerId || (gameData.organizer && gameData.organizer.id);
     if (organizerId !== params.hostId) {
       throw new Error('Only the match host can mark payment link requests as handled.');
@@ -8708,16 +7603,11 @@ export async function markPaymentLinkRequestHandledInFirestore(params: {
       throw new Error('Payment link request not found.');
     }
 
-    const updatePayload: Record<string, any> = {
+    transaction.update(reqDocRef, {
       status: 'handled',
       handledAt: nowISO,
       updatedAt: nowISO
-    };
-    if (params.paymentLinkUrl && params.paymentLinkUrl.trim()) {
-      updatePayload.paymentLinkUrl = params.paymentLinkUrl.trim();
-    }
-
-    transaction.update(reqDocRef, updatePayload);
+    });
   });
 }
 
@@ -8820,232 +7710,41 @@ export async function fetchGameWamdDetailsFromFirestore(gameId: string): Promise
 }
 
 /**
- * SEC-05 & SEC-21 (Option A): Uploads a private user booking confirmation document (JPEG, PNG, WebP, PDF <= 5MB)
- * through the Server-Brokered Cloudflare D1 Storage API (`POST /api/storage/upload`, category `booking`).
- * - Server verifies Firebase ID token, real-time named-DB moderation/lifecycle state, MIME, size, quotas, and magic bytes.
- * - Object is persisted privately (`is_private = 1`) under `bookings/{userId}/{safeFileName}`.
- * - NEVER returns a public URL; callers store ONLY `storagePath` and retrieve via authenticated
- *   `fetchPrivateBookingConfirmationBlob` (`/api/storage/download`).
+ * Uploads a private user booking confirmation document (JPEG, PNG, WebP, PDF) to Firebase Storage
+ * under /bookings/{userId}/{fileName}.
+ * Restricts access to authorized user per storage.rules.
  */
 export async function uploadBookingConfirmation(
   file: File,
   userId: string
-): Promise<{ storagePath: string; fileName: string; mimeType: string }> {
-  const currentAuthUser = authInstance?.currentUser;
-  if (!currentAuthUser?.uid) {
-    throw new Error('You must be signed in to upload a booking confirmation document.');
-  }
-  if (userId && currentAuthUser.uid !== userId) {
-    throw new Error('Unauthorized: You can only upload booking documents under your own account.');
-  }
-  const effectiveUid = currentAuthUser.uid;
+): Promise<{ storagePath: string; fileName: string; mimeType: string; downloadUrl?: string }> {
+  const cleanName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const storagePath = `bookings/${userId}/booking_${Date.now()}_${cleanName}`;
+  const mimeType = file.type || 'application/octet-stream';
 
-  const validation = validateUploadFile(file, 'booking');
-  if (!validation.valid || !validation.normalizedMime) {
-    throw new Error(
-      validation.error || 'Unsupported booking format. Only JPEG, PNG, WebP, and PDF files up to 5MB are allowed.'
-    );
-  }
-
-  // Compress large raster booking images to conserve D1 free-tier quota (leave PDFs untouched)
-  let uploadBlob: Blob = file;
-  let uploadMime = validation.normalizedMime;
-  if (uploadMime !== 'application/pdf' && file.size > 1024 * 1024) {
+  if (storageInstance) {
     try {
-      const optimized = await compressImageClient(file, 1600, 0.85);
-      if (optimized.blob && optimized.blob.size > 0 && optimized.blob.size < file.size) {
-        uploadBlob = optimized.blob;
-        uploadMime = optimized.blob.type === 'image/jpeg' ? 'image/jpeg' : uploadMime;
-      }
-    } catch {
-      // Fall back to original image if canvas compression is unavailable
+      const storageRef = ref(storageInstance, storagePath);
+      await uploadBytes(storageRef, file, { contentType: mimeType });
+      const downloadUrl = await getDownloadURL(storageRef).catch(() => undefined);
+      return { storagePath, fileName: file.name, mimeType, downloadUrl };
+    } catch (err) {
+      console.warn('[Storage] Notice uploading booking confirmation, using local document reference:', err);
     }
   }
 
-  if (uploadBlob.size <= 0 || uploadBlob.size > UPLOAD_LIMITS_BYTES.booking.maxStoredBytes) {
-    throw new Error('Booking document exceeds the 5MB storage limit. Please choose a smaller file.');
-  }
-
-  const idToken = await getBrokerIdToken(currentAuthUser);
-  const uploaded = await brokerUploadBinary({
-    category: 'booking',
-    targetId: effectiveUid,
-    fileName: file.name,
-    contentType: uploadMime,
-    payload: uploadBlob,
-    idToken
-  });
-
-  if (!uploaded.storagePath || !isValidBookingStoragePath(uploaded.storagePath, effectiveUid)) {
-    throw new Error('Server returned an unexpected private booking document path.');
-  }
-
-  return {
-    storagePath: uploaded.storagePath,
-    fileName: uploaded.fileName || sanitizeDisplayFileName(file.name, 'booking_confirmation'),
-    mimeType: uploaded.mimeType || uploadMime
-  };
+  return { storagePath, fileName: file.name, mimeType };
 }
 
 /**
- * SEC-05 (Option A): Retrieves a private booking confirmation document through the authenticated
- * Server-Brokered Storage API (`GET /api/storage/download`), enforcing real-time owner/admin
- * authorization against the named Firestore database without ever exposing public URLs.
- * Callers MUST invoke `revoke()` when done rendering to free the temporary browser object URL.
- */
-export async function fetchPrivateBookingConfirmationBlob(
-  storagePath: string
-): Promise<{ blob: Blob; objectUrl: string; revoke: () => void }> {
-  const currentAuthUser = authInstance?.currentUser;
-  if (!currentAuthUser?.uid) {
-    throw new Error('Authentication required to view private booking documents.');
-  }
-  if (!isValidBookingStoragePath(storagePath)) {
-    throw new Error('Invalid private booking document storage path.');
-  }
-
-  const idToken = await getBrokerIdToken(currentAuthUser);
-  return brokerDownloadPrivateBlob(storagePath, idToken);
-}
-
-/**
- * Deletes a private booking confirmation document through the Server-Brokered Storage API
- * (`POST /api/storage/delete`). Strictly validates the booking path before calling the server.
+ * Deletes a private booking confirmation document from Firebase Storage if present.
  */
 export async function deleteBookingConfirmation(storagePath: string): Promise<void> {
-  const currentAuthUser = authInstance?.currentUser;
-  if (!currentAuthUser?.uid || !storagePath) return;
-  if (!isValidBookingStoragePath(storagePath)) {
-    console.warn('[Storage] Rejected unsafe booking deletion path:', storagePath);
-    return;
-  }
+  if (!storageInstance || !storagePath) return;
   try {
-    const idToken = await getBrokerIdToken(currentAuthUser);
-    await brokerDeleteStoragePath(storagePath, idToken);
+    const storageRef = ref(storageInstance, storagePath);
+    await deleteObject(storageRef);
   } catch (err) {
     console.warn('[Storage] Notice deleting booking confirmation:', err);
   }
 }
-
-/**
- * SEC-15 (Option A): Securely uploads a private support ticket image attachment (JPEG, PNG, or WebP <= 5MB input,
- * compressed to <= 1MB stored) through the Server-Brokered Cloudflare D1 Storage API (`POST /api/storage/upload`,
- * category `support`), falling back cleanly to a bounded compressed raster data URI when offline.
- * Private support objects are retrieved strictly via authenticated `fetchPrivateSupportAttachmentBlob`
- * (`/api/storage/download`). Never accepts SVG, HTML, or untrusted external URLs.
- */
-export async function uploadSupportAttachment(
-  userId: string,
-  file: File,
-  index = 0
-): Promise<SupportTicketAttachment> {
-  const mimeType = (file.type || '').toLowerCase().trim();
-  if (!ALLOWED_SUPPORT_IMAGE_MIMES.has(mimeType)) {
-    throw new Error('Only JPEG, PNG, and WebP images are supported for ticket attachments.');
-  }
-  if (file.size <= 0 || file.size > MAX_SUPPORT_ATTACHMENT_BYTES) {
-    throw new Error('Each support image attachment must be under 5MB.');
-  }
-
-  const currentAuthUser = authInstance?.currentUser;
-  const effectiveUid = currentAuthUser?.uid || userId;
-  const cleanName = (file.name || 'screenshot.jpg').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
-  const attId = `att_${Date.now()}_${index}_${Math.random().toString(36).substring(2, 6)}`;
-
-  let resolvedUrl = '';
-  let resolvedType = mimeType;
-  let resolvedSize = file.size;
-
-  if (currentAuthUser?.uid && effectiveUid && effectiveUid !== 'guest_user') {
-    try {
-      let uploadBlob: Blob = file;
-      let uploadMime = mimeType;
-      if (file.size > 400 * 1024) {
-        try {
-          const optimized = await compressImageClient(file, 1200, 0.82);
-          if (optimized.blob && optimized.blob.size > 0 && optimized.blob.size < file.size) {
-            uploadBlob = optimized.blob;
-            uploadMime = optimized.blob.type === 'image/jpeg' ? 'image/jpeg' : uploadMime;
-          }
-        } catch {
-          // Proceed with original if canvas compression is unavailable
-        }
-      }
-
-      if (uploadBlob.size > 0 && uploadBlob.size <= UPLOAD_LIMITS_BYTES.support.maxStoredBytes) {
-        const idToken = await getBrokerIdToken(currentAuthUser);
-        const uploaded = await brokerUploadBinary({
-          category: 'support',
-          targetId: effectiveUid,
-          fileName: cleanName,
-          contentType: uploadMime,
-          payload: uploadBlob,
-          idToken
-        });
-        const candidateUrl = uploaded.attachmentUrl || '';
-        const check = validateSupportAttachment(
-          { id: attId, name: cleanName, url: candidateUrl, size: uploadBlob.size, type: uploadMime },
-          effectiveUid
-        );
-        if (check.valid && candidateUrl) {
-          resolvedUrl = candidateUrl;
-          resolvedType = uploadMime;
-          resolvedSize = uploadBlob.size;
-        }
-      }
-    } catch (storageErr) {
-      console.warn('[Storage] Support attachment broker upload fell back to compressed raster image:', storageErr);
-    }
-  }
-
-  if (!resolvedUrl) {
-    const compressed = await compressImageClient(file, 800, 0.82);
-    if (!isSafeSupportImageDataUri(compressed.dataUrl)) {
-      throw new Error('Compressed support attachment exceeded safe size or format limits.');
-    }
-    resolvedUrl = compressed.dataUrl;
-    resolvedType = 'image/jpeg';
-    resolvedSize = Math.min(file.size, MAX_SUPPORT_ATTACHMENT_BYTES);
-  }
-
-  const attachment: SupportTicketAttachment = {
-    id: attId,
-    name: cleanName,
-    url: resolvedUrl,
-    size: resolvedSize,
-    type: resolvedType
-  };
-
-  const finalCheck = validateSupportAttachment(attachment, effectiveUid);
-  if (!finalCheck.valid) {
-    throw new Error(finalCheck.error || 'Support attachment failed security validation.');
-  }
-
-  return attachment;
-}
-
-/**
- * SEC-15 (Task 7C): Retrieves a private support ticket attachment image through the authenticated
- * Server-Brokered Storage API (`GET /api/storage/download`), enforcing real-time owner/admin
- * authorization against the named Firestore database without ever exposing public token URLs.
- * Callers MUST invoke `revoke()` when done rendering to free the temporary browser object URL.
- */
-export async function fetchPrivateSupportAttachmentBlob(
-  storagePathOrUrl: string
-): Promise<{ blob: Blob; objectUrl: string; revoke: () => void }> {
-  const currentAuthUser = authInstance?.currentUser;
-  if (!currentAuthUser?.uid) {
-    throw new Error('Authentication required to view private support attachments.');
-  }
-  const normalizedPath = isValidSupportAttachmentStoragePath(storagePathOrUrl)
-    ? storagePathOrUrl
-    : extractLa3ibStoragePathFromUrl(storagePathOrUrl);
-
-  if (!normalizedPath || !isValidSupportAttachmentStoragePath(normalizedPath)) {
-    throw new Error('Invalid private support attachment storage reference.');
-  }
-
-  const idToken = await getBrokerIdToken(currentAuthUser);
-  return brokerDownloadPrivateBlob(normalizedPath, idToken);
-}
-

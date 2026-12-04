@@ -309,7 +309,11 @@ async function listAdmins(
     if (res.status === 404) break;
     if (!res.ok) {
       const body = await res.text().catch(() => '');
-      throw new Error(`Failed to list /admins: HTTP ${res.status} ${body}`);
+      const bootstrapHint =
+        res.status === 403 && !process.env.GOOGLE_OAUTH_ACCESS_TOKEN && !process.env.FIREBASE_SERVICE_ACCOUNT_JSON
+          ? ' Note: Listing or bootstrapping the initial admin requires GOOGLE_OAUTH_ACCESS_TOKEN (e.g. `gcloud auth print-access-token`) or FIREBASE_SERVICE_ACCOUNT_JSON with owner/Datastore IAM permissions.'
+          : '';
+      throw new Error(`Failed to list /admins: HTTP ${res.status} ${body}${bootstrapHint}`);
     }
     const json = (await res.json()) as { documents?: any[]; nextPageToken?: string };
     for (const doc of json.documents || []) {
@@ -351,7 +355,11 @@ async function writeDocument(
   });
   if (!res.ok) {
     const body = await res.text().catch(() => '');
-    throw new Error(`Failed writing /${collection}/${docId}: HTTP ${res.status} ${body}`);
+    const bootstrapHint =
+      res.status === 403 && !process.env.GOOGLE_OAUTH_ACCESS_TOKEN && !process.env.FIREBASE_SERVICE_ACCOUNT_JSON
+        ? ' Note: First-time /admins bootstrap requires GOOGLE_OAUTH_ACCESS_TOKEN or FIREBASE_SERVICE_ACCOUNT_JSON (Firebase ID tokens cannot write /admins unless already active).'
+        : '';
+    throw new Error(`Failed writing /${collection}/${docId}: HTTP ${res.status} ${body}${bootstrapHint}`);
   }
 }
 

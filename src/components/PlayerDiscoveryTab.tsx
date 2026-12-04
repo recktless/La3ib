@@ -5,6 +5,7 @@ import {
   SkillLevel, 
   KuwaitArea, 
   resolvePlayerAvatar,
+  handleAvatarImageError,
   getSportLabel,
   getSkillLabel,
   getKuwaitAreaLabel,
@@ -627,6 +628,7 @@ export const PlayerDiscoveryTab: React.FC = () => {
                       <img
                         src={resolvePlayerAvatar(friend)}
                         alt={friend.name}
+                        onError={handleAvatarImageError}
                         className="w-12 h-12 rounded-2xl object-cover ring-2 ring-slate-100 dark:ring-[#1B253D] shrink-0"
                       />
                       <div className="min-w-0 flex-1">
@@ -900,6 +902,7 @@ export const PlayerDiscoveryTab: React.FC = () => {
                         <img 
                           src={resolvePlayerAvatar(player)} 
                           alt={player.name}
+                          onError={handleAvatarImageError}
                           className="w-12 h-12 rounded-2xl object-cover ring-2 ring-slate-100 dark:ring-[#1B253D] group-hover:ring-[#1246DF] dark:group-hover:ring-[#05BCD1] transition-colors shrink-0"
                         />
 

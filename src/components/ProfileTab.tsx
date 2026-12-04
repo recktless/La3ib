@@ -33,9 +33,9 @@ import {
 } from 'lucide-react';
 import { SettingsView } from './SettingsView';
 import { BrandedLoader } from './BrandedLoader';
-import { SportType, SkillLevel, KuwaitArea, PlayerActivityStats, resolvePlayerAvatar, getSportLabel, getSkillLabel, formatPlayerRating } from '../types';
+import { SportType, SkillLevel, KuwaitArea, PlayerActivityStats, resolvePlayerAvatar, handleAvatarImageError, getSportLabel, getSkillLabel, formatPlayerRating } from '../types';
 import { isFirebaseConfigured, uploadUserProfilePicture, deleteUserStorageObject, validateUsername, mapFirebaseAuthError } from '../lib/firebase';
-import { validateUploadFile, sanitizeRenderableImageUrl } from '../lib/storageSecurity';
+import { validateUploadFile, sanitizeRenderableImageUrl, extractLa3ibStoragePathFromUrl } from '../lib/storageSecurity';
 
 const SPORT_ICONS: Record<SportType, string> = {
   Football: '',
@@ -283,18 +283,27 @@ export const ProfileTab: React.FC = () => {
       return;
     }
 
+    const previousAvatarUrl = currentUser.avatar || '';
     setIsUploadingAvatar(true);
     setSaveError(null);
     let uploadedUrl: string | null = null;
     try {
       const userId = firebaseUser?.uid || currentUser.uid || currentUser.id;
-      uploadedUrl = await uploadUserProfilePicture(file, userId);
-      await updateCurrentUserProfile({ avatar: uploadedUrl });
+      uploadedUrl = await uploadUserProfilePicture(file, userId, { deferReplace: true });
+      await updateCurrentUserProfile({ avatar: uploadedUrl, photoURL: uploadedUrl });
+      if (
+        previousAvatarUrl &&
+        previousAvatarUrl !== uploadedUrl &&
+        extractLa3ibStoragePathFromUrl(previousAvatarUrl)
+      ) {
+        // Best-effort cleanup of replaced D1 avatar strictly AFTER Firestore commits
+        await deleteUserStorageObject(previousAvatarUrl).catch(() => {});
+      }
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 3000);
     } catch (err: any) {
       if (uploadedUrl) {
-        // Clean up orphaned Storage object if Firestore profile sync failed
+        // Clean up orphaned Storage object if Firestore profile sync failed; previous avatar remains intact
         await deleteUserStorageObject(uploadedUrl).catch(() => {});
       }
       console.error('Failed to upload avatar:', err);
@@ -367,7 +376,8 @@ export const ProfileTab: React.FC = () => {
         privacy: {
           showAge,
           showPhone,
-          allowDirectInvites
+          allowDirectInvites,
+          isPrivateProfile: Boolean(currentUser.privacy?.isPrivateProfile)
         }
       });
       setIsEditing(false);
@@ -646,6 +656,7 @@ export const ProfileTab: React.FC = () => {
                 <img 
                   src={resolvePlayerAvatar(currentUser)} 
                   alt={currentUser.name}
+                  onError={handleAvatarImageError}
                   className="w-20 h-20 sm:w-28 sm:h-28 rounded-2xl sm:rounded-3xl object-cover ring-4 ring-white dark:ring-[#06135B]"
                 />
                 <button
@@ -653,7 +664,10 @@ export const ProfileTab: React.FC = () => {
                   onClick={() => fileInputRef.current?.click()}
                   disabled={isUploadingAvatar}
                   title={t('Upload Profile Photo', 'رفع صورة شخصية')}
-                  className="absolute inset-0 rounded-2xl sm:rounded-3xl bg-slate-950/60 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center text-white text-xs font-semibold cursor-pointer"
+                  aria-label={t('Upload Profile Photo', 'رفع صورة شخصية')}
+                  className={`absolute inset-0 rounded-2xl sm:rounded-3xl bg-slate-950/60 transition-opacity flex flex-col items-center justify-center text-white text-xs font-semibold cursor-pointer ${
+                    isUploadingAvatar ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                  }`}
                 >
                   {isUploadingAvatar ? (
                     <Loader2 className="w-5 h-5 animate-spin text-[#05BCD1]" />
@@ -667,6 +681,7 @@ export const ProfileTab: React.FC = () => {
                 <input 
                   type="file" 
                   ref={fileInputRef}
+                  data-testid="avatar-file-input"
                   onChange={handleAvatarFileChange}
                   accept="image/jpeg,image/png,image/webp"
                   className="hidden" 
@@ -772,6 +787,27 @@ export const ProfileTab: React.FC = () => {
             <div className="mt-3 p-2.5 bg-blue-50 dark:bg-blue-950/40 text-[#1246DF] dark:text-[#05BCD1] text-xs rounded-xl border border-blue-200 dark:border-blue-800 flex items-center justify-center gap-2 font-bold">
               <Check className="w-4 h-4" />
               <span>{t('Profile & settings saved successfully!', 'تم حفظ التعديلات والبيانات بنجاح!')}</span>
+            </div>
+          )}
+
+          {saveError && !isEditing && (
+            <div
+              role="alert"
+              data-testid="profile-avatar-error"
+              className="mt-3 p-2.5 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-xs rounded-xl border border-rose-200 dark:border-rose-800 flex items-center justify-between gap-2 font-semibold"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span className="break-words">{saveError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSaveError(null)}
+                aria-label={t('Dismiss error', 'إغلاق الخطأ')}
+                className="p-1 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-900/50 transition-colors shrink-0 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
             </div>
           )}
         </div>

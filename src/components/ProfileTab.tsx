@@ -33,6 +33,7 @@ import {
 } from 'lucide-react';
 import { SettingsView } from './SettingsView';
 import { BrandedLoader } from './BrandedLoader';
+import { ProfileBadgesRow } from './BadgeSystemUI';
 import { SportType, SkillLevel, KuwaitArea, PlayerActivityStats, resolvePlayerAvatar, handleAvatarImageError, getSportLabel, getSkillLabel, formatPlayerRating } from '../types';
 import { isFirebaseConfigured, uploadUserProfilePicture, deleteUserStorageObject, validateUsername, mapFirebaseAuthError } from '../lib/firebase';
 import { validateUploadFile, sanitizeRenderableImageUrl, extractLa3ibStoragePathFromUrl } from '../lib/storageSecurity';
@@ -92,6 +93,8 @@ export const ProfileTab: React.FC = () => {
     setProfileSubView,
     updateUserBanner,
     removeUserBannerAction,
+    getUserBadges,
+    loadUserBadges,
     t, 
     language 
   } = useApp();
@@ -203,6 +206,14 @@ export const ProfileTab: React.FC = () => {
       isSubscribed = false;
     };
   }, [currentUser.id, currentUser.uid, loadPlayerActivity]);
+
+  const currentBadgeTargetId = currentUser.uid || currentUser.id;
+  useEffect(() => {
+    if (!currentBadgeTargetId || !loadUserBadges) return;
+    loadUserBadges(currentBadgeTargetId).catch(() => {});
+  }, [currentBadgeTargetId, loadUserBadges]);
+
+  const currentUserBadges = currentBadgeTargetId && getUserBadges ? getUserBadges(currentBadgeTargetId) : [];
 
   useEffect(() => {
     setNameInput(currentUser.name);
@@ -782,6 +793,16 @@ export const ProfileTab: React.FC = () => {
           <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 max-w-2xl leading-relaxed mt-3 break-words">
             {currentUser.bio}
           </p>
+
+          {/* Official Awarded Profile Badges */}
+          {currentUserBadges.length > 0 && (
+            <ProfileBadgesRow
+              badges={currentUserBadges}
+              language={language}
+              t={t}
+              className="mt-3"
+            />
+          )}
 
           {savedNotice && (
             <div className="mt-3 p-2.5 bg-blue-50 dark:bg-blue-950/40 text-[#1246DF] dark:text-[#05BCD1] text-xs rounded-xl border border-blue-200 dark:border-blue-800 flex items-center justify-center gap-2 font-bold">

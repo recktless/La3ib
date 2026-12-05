@@ -87,7 +87,12 @@ import type {
   PaymentLinkRequest,
   PaymentLinkRequestStatus,
   AdminGameEditInput,
-  AdminProfileModerationInput
+  AdminProfileModerationInput,
+  AwardedUserBadge,
+  BadgeAwardInput,
+  BadgeRevokeInput,
+  SupportTicketAttachment,
+  UserProfileDetailsData
 } from '../types';
 import {
   DEFAULT_GUEST_AVATAR,
@@ -96,6 +101,33 @@ import {
   isValidKuwaitMobile,
   formatKuwaitMobile
 } from '../types';
+import {
+  getBadgeDefinition,
+  sanitizeBadgeReason
+} from '../config/badges';
+import {
+  type AccountLifecycleState,
+  isAdminRegistryRecordActive
+} from './accountLifecycle';
+import {
+  isGameExpiredKuwait as isGameExpiredKuwaitLifecycle,
+  type GameScheduleLike
+} from './gameLifecycle';
+import {
+  buildPrivateSupportAttachmentRef,
+  extractLa3ibStoragePathFromUrl,
+  isSafeBannerImageUrl,
+  isSafeProfileImageUrl,
+  isValidBookingStoragePath,
+  isValidStorageResourceId,
+  isValidSupportAttachmentStoragePath,
+  sanitizeDisplayFileName,
+  sanitizeRenderableImageUrl,
+  UPLOAD_LIMITS_BYTES,
+  validateUploadFile,
+  type UploadAssetCategory
+} from './storageSecurity';
+import { isTrustedSupportStorageUrl } from './supportSecurity';
 import { resolveGameLocation } from './location';
 import { isLocationInKuwait } from './kuwaitGeo';
 import {
@@ -352,6 +384,46 @@ export function isProfileInitializationError(err: unknown): err is ProfileInitia
   );
 }
 
+export class AccountDeletedError extends Error {
+  public readonly code:
+    | 'account/deleted-by-admin'
+    | 'account/deleted-by-user'
+    | 'account/deletion-pending';
+  public readonly lifecycleState: AccountLifecycleState;
+
+  constructor(lifecycleState: AccountLifecycleState = 'deleted_by_user') {
+    const code =
+      lifecycleState === 'deleted_by_admin'
+        ? 'account/deleted-by-admin'
+        : lifecycleState === 'deletion_pending'
+        ? 'account/deletion-pending'
+        : 'account/deleted-by-user';
+    const message =
+      lifecycleState === 'deleted_by_admin'
+        ? 'This account has been permanently removed by an administrator.'
+        : lifecycleState === 'deletion_pending'
+        ? 'Account deletion did not finish cleanly. Please try again or contact support.'
+        : 'This account has been permanently deleted.';
+    super(message);
+    this.name = 'AccountDeletedError';
+    this.code = code;
+    this.lifecycleState = lifecycleState;
+  }
+}
+
+export function isAccountDeletedError(err: unknown): err is AccountDeletedError {
+  if (err instanceof AccountDeletedError) return true;
+  if (typeof err === 'object' && err !== null) {
+    const code = (err as any).code;
+    return (
+      code === 'account/deleted-by-admin' ||
+      code === 'account/deleted-by-user' ||
+      code === 'account/deletion-pending'
+    );
+  }
+  return false;
+}
+
 /**
  * Recursively removes `undefined` fields from plain objects and arrays before Firestore writes.
  * Preserves `null`, primitives, `Date`, and Firestore sentinel objects (e.g. serverTimestamp(), deleteField()).
@@ -401,6 +473,23 @@ export function logAuthErrorSafely(context: string, err: unknown): void {
 export function mapFirebaseAuthError(err: unknown, lang: 'en' | 'ar' = 'en'): string {
   const code = typeof (err as any)?.code === 'string' ? (err as any).code : '';
   const isAr = lang === 'ar';
+
+  if (isAccountDeletedError(err)) {
+    const state = (err as AccountDeletedError).lifecycleState;
+    if (state === 'deleted_by_admin' || code === 'account/deleted-by-admin') {
+      return isAr
+        ? 'تمت إزالة هذا الحساب نهائياً من قِبل الإدارة.'
+        : 'This account has been permanently removed by an administrator.';
+    }
+    if (state === 'deletion_pending' || code === 'account/deletion-pending') {
+      return isAr
+        ? 'لم يكتمل حذف الحساب بشكل صحيح. يرجى المحاولة مرة أخرى أو التواصل مع الدعم.'
+        : 'Account deletion did not finish cleanly. Please try again or contact support.';
+    }
+    return isAr
+      ? 'تم حذف هذا الحساب نهائياً.'
+      : 'This account has been permanently deleted.';
+  }
 
   if (isProfileInitializationError(err) || code === 'profile/initialization-failed') {
     return isAr
@@ -1044,6 +1133,22 @@ export async function getPrivateAccountData(uid: string): Promise<PrivateAccount
   }
 }
 
+export async function fetchAuthorizedUserProfileDetails(
+  userId: string
+): Promise<UserProfileDetailsData | null> {
+  if (!dbInstance || !userId) return null;
+  try {
+    const detailsRef = doc(dbInstance, 'users', userId, 'profileDetails', 'details');
+    const snap = await getDoc(detailsRef);
+    if (snap.exists()) {
+      return snap.data() as UserProfileDetailsData;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 // Deduplication & pending registration metadata stores to eliminate race conditions
 // between explicit registration/sign-in calls and onAuthStateChanged.
 const inFlightProfileInitMap = new Map<string, Promise<UserProfile>>();
@@ -1248,14 +1353,9 @@ async function _executeCreateOrFetchUserProfile(
     }
   }
 
-  // Determine admin privileges exclusively from trusted server-verified sources:
-  // 1. Authorized administrator email with verified email
-  // 2. Verified record in admins/{uid}
-  // NEVER trust profile fields, client state, initialInfo, or unverified emails.
-  const isEmailAdmin =
-    resolvedEmail.toLowerCase().trim() === 'khalidalami5555@gmail.com' &&
-    Boolean(firebaseUser.emailVerified);
-  const isUserAdmin = isEmailAdmin || (await checkIsAdminInFirestore());
+  // Determine admin privileges exclusively from authoritative `/admins/{uid}` + verified email.
+  // NEVER trust profile fields, client state, initialInfo, or hardcoded emails.
+  const isUserAdmin = await checkIsAdminInFirestore(firebaseUser);
 
   // If public profile already existed, return normalized existing profile without overwriting it
   if (existingPublicData) {
@@ -1338,14 +1438,17 @@ async function _executeCreateOrFetchUserProfile(
       : 25;
 
   // Construct validated public profile document with NO `undefined` fields (including nested fields).
-  // Omit `photoURL` completely when no valid profile photo exists; use DEFAULT_GUEST_AVATAR for `avatar`.
-  const rawPublicProfile: Omit<UserProfile, 'email'> & { role: 'player' | 'admin' } = {
+  // Never persist data: URI placeholders or private showPhone into public /users/{uid}.
+  const rawPublicProfile: Omit<UserProfile, 'email' | 'privacy'> & {
+    role: 'player' | 'admin';
+    privacy: { showAge: boolean; allowDirectInvites: boolean; isPrivateProfile?: boolean };
+  } = {
     id: uid,
     uid,
     name: resolvedDisplayName,
     nameAr: typeof initialInfo?.nameAr === 'string' ? initialInfo.nameAr.trim().slice(0, 100) : '',
     username: assignedUsername,
-    avatar: validPhotoURL || DEFAULT_GUEST_AVATAR,
+    avatar: validPhotoURL || '',
     ...(validPhotoURL ? { photoURL: validPhotoURL } : {}),
     area: initialInfo?.area || 'Kuwait City',
     bio: typeof initialInfo?.bio === 'string' && initialInfo.bio.trim() ? initialInfo.bio.trim().slice(0, 300) : 'Sports lover on La3ib Kuwait.',
@@ -1364,9 +1467,10 @@ async function _executeCreateOrFetchUserProfile(
     age: resolvedAge,
     privacy: {
       showAge: true,
-      showPhone: false,
       allowDirectInvites: true
     },
+    onboardingCompleted: false,
+    onboardingVersion: 1,
     isDemoUser: false,
     createdAt: nowISO,
     updatedAt: nowISO
@@ -1400,6 +1504,10 @@ async function _executeCreateOrFetchUserProfile(
 
   return {
     ...sanitizedPublicProfile,
+    privacy: {
+      ...sanitizedPublicProfile.privacy,
+      showPhone: false
+    },
     email: resolvedEmail
   } as UserProfile;
 }
@@ -1413,9 +1521,40 @@ export async function updateUserProfileInFirestore(
   const userDocRef = doc(dbInstance, 'users', uid);
   const nowISO = new Date().toISOString();
 
-  // Separate sensitive account fields (email) from public profile updates
-  // Strictly sanitize privileged fields: normal user profile updates cannot touch isAdmin, role, or canOrganize
-  const { email, username, isAdmin: _omitAdmin, role: _omitRole, canOrganize: _omitOrganize, ...publicUpdates } = updates as any;
+  // Separate sensitive account fields (email, phone, showPhone) and privileged fields from public profile updates
+  const {
+    email,
+    phone,
+    username,
+    isAdmin: _omitAdmin,
+    role: _omitRole,
+    canOrganize: _omitOrganize,
+    badges: _omitBadges,
+    ...publicUpdates
+  } = updates as any;
+
+  // Validate avatar / photoURL / bannerUrl strictly against safe public media rules (reject data: / javascript: / untrusted hosts)
+  if (publicUpdates.avatar !== undefined) {
+    const rawAvatar = typeof publicUpdates.avatar === 'string' ? publicUpdates.avatar.trim() : '';
+    if (rawAvatar && (!isSafeProfileImageUrl(rawAvatar) || /^data:/i.test(rawAvatar))) {
+      throw new Error('Invalid profile picture URL. Please upload your image through La3ib storage.');
+    }
+    publicUpdates.avatar = rawAvatar;
+  }
+  if (publicUpdates.photoURL !== undefined) {
+    const rawPhoto = typeof publicUpdates.photoURL === 'string' ? publicUpdates.photoURL.trim() : '';
+    if (rawPhoto && (!isSafeProfileImageUrl(rawPhoto) || /^data:/i.test(rawPhoto))) {
+      throw new Error('Invalid profile picture URL. Please upload your image through La3ib storage.');
+    }
+    publicUpdates.photoURL = rawPhoto;
+  }
+  if (publicUpdates.bannerUrl !== undefined) {
+    const rawBanner = typeof publicUpdates.bannerUrl === 'string' ? publicUpdates.bannerUrl.trim() : '';
+    if (rawBanner && !isSafeBannerImageUrl(rawBanner)) {
+      throw new Error('Invalid banner image URL. Please upload your banner through La3ib storage.');
+    }
+    publicUpdates.bannerUrl = rawBanner;
+  }
 
   // Validate public user-generated text through content moderation
   if (publicUpdates.name) {
@@ -1428,6 +1567,80 @@ export async function updateUserProfileInFirestore(
     const mod = moderateText(publicUpdates.bio);
     if (!mod.allowed) {
       throw new Error(mod.explanationEn || 'Bio violates community safety guidelines.');
+    }
+  }
+
+  // Extract extended details to mirror into /users/{uid}/profileDetails/details
+  const hasBioUpdate = publicUpdates.bio !== undefined;
+  const hasSportsUpdate = publicUpdates.favoriteSports !== undefined;
+  const hasSkillsUpdate = publicUpdates.skills !== undefined;
+  const detailsPayload: Record<string, any> = {};
+  if (hasBioUpdate) detailsPayload.bio = publicUpdates.bio;
+  if (hasSportsUpdate) detailsPayload.favoriteSports = publicUpdates.favoriteSports;
+  if (hasSkillsUpdate) detailsPayload.skills = publicUpdates.skills;
+
+  // Enforce firestore.rules public privacy schema: only showAge, allowDirectInvites, isPrivateProfile on /users/{uid}
+  const incomingPrivacy = publicUpdates.privacy && typeof publicUpdates.privacy === 'object'
+    ? publicUpdates.privacy
+    : undefined;
+  const isPrivateProfile = Boolean(incomingPrivacy?.isPrivateProfile);
+  const hideAge = isPrivateProfile || incomingPrivacy?.showAge === false;
+
+  if (incomingPrivacy) {
+    publicUpdates.privacy = sanitizeFirestoreData({
+      ...(incomingPrivacy.showAge !== undefined ? { showAge: Boolean(incomingPrivacy.showAge) } : {}),
+      ...(incomingPrivacy.allowDirectInvites !== undefined
+        ? { allowDirectInvites: Boolean(incomingPrivacy.allowDirectInvites) }
+        : {}),
+      ...(incomingPrivacy.isPrivateProfile !== undefined
+        ? { isPrivateProfile: Boolean(incomingPrivacy.isPrivateProfile) }
+        : {})
+    });
+  }
+
+  const rawAge = publicUpdates.age;
+  if (hideAge) {
+    publicUpdates.age = deleteField();
+  }
+  if (isPrivateProfile) {
+    publicUpdates.bio = deleteField();
+    publicUpdates.favoriteSports = deleteField();
+    publicUpdates.skills = deleteField();
+  } else if (incomingPrivacy) {
+    // Toggling back to public or showAge=true: restore canonical fields from private/account and profileDetails/details if not explicitly provided
+    if (publicUpdates.age === undefined && incomingPrivacy.showAge === true) {
+      try {
+        const privSnap = await getDoc(doc(dbInstance, 'users', uid, 'private', 'account'));
+        if (privSnap.exists() && typeof privSnap.data()?.age === 'number') {
+          publicUpdates.age = privSnap.data()?.age;
+        }
+      } catch {
+        // Non-fatal if private account doc does not exist
+      }
+    }
+    if (
+      incomingPrivacy.isPrivateProfile === false &&
+      (publicUpdates.bio === undefined ||
+        publicUpdates.favoriteSports === undefined ||
+        publicUpdates.skills === undefined)
+    ) {
+      try {
+        const detSnap = await getDoc(doc(dbInstance, 'users', uid, 'profileDetails', 'details'));
+        if (detSnap.exists()) {
+          const det = detSnap.data() || {};
+          if (publicUpdates.bio === undefined && det.bio !== undefined) {
+            publicUpdates.bio = det.bio;
+          }
+          if (publicUpdates.favoriteSports === undefined && det.favoriteSports !== undefined) {
+            publicUpdates.favoriteSports = det.favoriteSports;
+          }
+          if (publicUpdates.skills === undefined && det.skills !== undefined) {
+            publicUpdates.skills = det.skills;
+          }
+        }
+      } catch {
+        // Non-fatal if profileDetails doc does not exist
+      }
     }
   }
 
@@ -1453,14 +1666,37 @@ export async function updateUserProfileInFirestore(
     if (Object.keys(payload).length > 0) {
       await setDoc(userDocRef, payload, { merge: true });
     }
-    // If email is explicitly updated, save it to the private subcollection only
-    if (email !== undefined && email !== '') {
+
+    if (Object.keys(detailsPayload).length > 0) {
+      const detailsDocRef = doc(dbInstance, 'users', uid, 'profileDetails', 'details');
+      await setDoc(
+        detailsDocRef,
+        sanitizeFirestoreData({
+          uid,
+          ...detailsPayload,
+          updatedAt: nowISO
+        }),
+        { merge: true }
+      );
+    }
+
+    // Store private PII (email, phone, hidden age, full privacy preferences including showPhone) in private/account
+    const shouldWritePrivate =
+      (email !== undefined && email !== '') ||
+      phone !== undefined ||
+      incomingPrivacy !== undefined ||
+      (hideAge && rawAge !== undefined);
+
+    if (shouldWritePrivate) {
       const privateDocRef = doc(dbInstance, 'users', uid, 'private', 'account');
       await setDoc(
         privateDocRef,
         sanitizeFirestoreData({
-          email,
           uid,
+          ...(email !== undefined && email !== '' ? { email } : {}),
+          ...(phone !== undefined ? { phone } : {}),
+          ...(rawAge !== undefined ? { age: rawAge } : {}),
+          ...(incomingPrivacy ? { privacy: incomingPrivacy } : {}),
           updatedAt: nowISO
         }),
         { merge: true }
@@ -1473,17 +1709,23 @@ export async function updateUserProfileInFirestore(
 }
 
 // Storage Service Functions & Client Image Compression Helper
-export function compressImageClient(file: File, maxDim = 400, quality = 0.82): Promise<{ blob: Blob; dataUrl: string }> {
+export function compressImageClient(
+  file: File,
+  maxDim = 400,
+  quality = 0.82
+): Promise<{ blob: Blob; dataUrl: string; mimeType: string }> {
   return new Promise((resolve, reject) => {
-    // If not a valid image format, reject early
-    const isImage = file.type.startsWith('image/') || /\.(jpe?g|png|webp|gif|heic|bmp)$/i.test(file.name);
+    const isImage =
+      file.type.startsWith('image/') ||
+      /\.(jpe?g|png|webp|gif|heic|bmp)$/i.test(file.name);
     if (!isImage) {
       reject(new Error('Invalid file type. Only JPEG, PNG, WEBP, and GIF images are supported.'));
       return;
     }
 
+    const fallbackMime = (file.type && file.type.startsWith('image/')) ? file.type : 'image/jpeg';
     if (typeof window === 'undefined' || typeof document === 'undefined') {
-      resolve({ blob: file, dataUrl: '' });
+      resolve({ blob: file, dataUrl: '', mimeType: fallbackMime });
       return;
     }
 
@@ -1514,7 +1756,11 @@ export function compressImageClient(file: File, maxDim = 400, quality = 0.82): P
           canvas.height = Math.max(32, height);
           const ctx = canvas.getContext('2d');
           if (!ctx) {
-            resolve({ blob: file, dataUrl: e.target?.result as string });
+            resolve({
+              blob: file,
+              dataUrl: (e.target?.result as string) || '',
+              mimeType: fallbackMime
+            });
             return;
           }
 
@@ -1522,18 +1768,30 @@ export function compressImageClient(file: File, maxDim = 400, quality = 0.82): P
           const dataUrl = canvas.toDataURL('image/jpeg', quality);
 
           canvas.toBlob(
-            (blob) => {
-              if (blob) {
-                resolve({ blob, dataUrl });
+            (rawBlob) => {
+              if (rawBlob) {
+                const typedBlob =
+                  rawBlob.type && rawBlob.type.startsWith('image/')
+                    ? rawBlob
+                    : new Blob([rawBlob], { type: 'image/jpeg' });
+                resolve({
+                  blob: typedBlob,
+                  dataUrl,
+                  mimeType: typedBlob.type || 'image/jpeg'
+                });
               } else {
-                resolve({ blob: file, dataUrl });
+                resolve({ blob: file, dataUrl, mimeType: fallbackMime });
               }
             },
             'image/jpeg',
             quality
           );
         } catch {
-          resolve({ blob: file, dataUrl: e.target?.result as string });
+          resolve({
+            blob: file,
+            dataUrl: (e.target?.result as string) || '',
+            mimeType: fallbackMime
+          });
         }
       };
       img.src = e.target?.result as string;
@@ -1542,156 +1800,345 @@ export function compressImageClient(file: File, maxDim = 400, quality = 0.82): P
   });
 }
 
-export async function uploadUserProfilePicture(file: File, userId: string): Promise<string> {
-  const currentAuthUser = authInstance?.currentUser;
-  const effectiveUserId = currentAuthUser?.uid || userId;
+/**
+ * Compresses a raster image iteratively until it fits within the server broker's
+ * stored-byte ceiling (`maxStoredBytes`), stepping down quality and dimensions if needed.
+ */
+async function compressImageToMaxBytes(
+  file: File,
+  maxDim: number,
+  maxStoredBytes: number,
+  initialQuality = 0.82
+): Promise<{ blob: Blob; dataUrl: string; mimeType: string }> {
+  const attempts: Array<{ dim: number; quality: number }> = [
+    { dim: maxDim, quality: initialQuality },
+    { dim: maxDim, quality: 0.7 },
+    { dim: Math.max(320, Math.round(maxDim * 0.75)), quality: 0.6 },
+    { dim: Math.max(256, Math.round(maxDim * 0.55)), quality: 0.5 }
+  ];
 
-  if (currentAuthUser?.uid && currentAuthUser.uid !== effectiveUserId) {
+  let best: { blob: Blob; dataUrl: string; mimeType: string } | null = null;
+  for (const step of attempts) {
+    const candidate = await compressImageClient(file, step.dim, step.quality);
+    if (!best || candidate.blob.size < best.blob.size) {
+      best = candidate;
+    }
+    if (candidate.blob.size <= maxStoredBytes) {
+      return candidate;
+    }
+  }
+
+  return (
+    best || {
+      blob: file,
+      dataUrl: '',
+      mimeType: file.type || 'image/jpeg'
+    }
+  );
+}
+
+function toHeaderSafeFileName(rawName: string | undefined, fallback = 'upload.jpg'): string {
+  const cleaned = sanitizeDisplayFileName(rawName, fallback)
+    .replace(/[^\x20-\x7E]/g, '_')
+    .trim();
+  return cleaned || fallback;
+}
+
+async function getAuthenticatedIdToken(): Promise<{ uid: string; token: string }> {
+  const currentAuthUser = authInstance?.currentUser;
+  if (!currentAuthUser?.uid || typeof currentAuthUser.getIdToken !== 'function') {
+    throw new Error('Unauthorized: Please sign in to upload or access protected files.');
+  }
+  const token = await currentAuthUser.getIdToken();
+  if (!token) {
+    throw new Error('Unauthorized: Missing authentication token.');
+  }
+  return { uid: currentAuthUser.uid, token };
+}
+
+async function brokerUploadBinary(params: {
+  category: UploadAssetCategory;
+  targetId: string;
+  fileName: string;
+  contentType: string;
+  body: Blob | File;
+  deferReplace?: boolean;
+}): Promise<{ storagePath: string; downloadUrl?: string; mimeType?: string; fileName?: string }> {
+  const { token } = await getAuthenticatedIdToken();
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': params.contentType || 'application/octet-stream',
+    'X-Storage-Category': params.category,
+    'X-Storage-Target-Id': params.targetId,
+    'X-Storage-File-Name': toHeaderSafeFileName(params.fileName, 'upload')
+  };
+  if (params.deferReplace) {
+    headers['X-Storage-Defer-Replace'] = 'true';
+  }
+
+  const response = await fetch('/api/storage/upload', {
+    method: 'POST',
+    headers,
+    body: params.body
+  });
+
+  const respContentType = (response.headers.get('content-type') || '').toLowerCase();
+  if (respContentType.includes('text/html')) {
+    throw new Error(
+      'Storage API returned HTML instead of JSON. Ensure Cloudflare Pages Functions (/api/storage/*) are running.'
+    );
+  }
+
+  let data: Record<string, any> | null = null;
+  try {
+    data = await response.json();
+  } catch {
+    throw new Error(`Storage upload failed with HTTP ${response.status} (invalid JSON response).`);
+  }
+
+  if (!response.ok || !data?.success) {
+    const errDetail = data?.error || data?.message || `Storage upload failed (${response.status}).`;
+    const errCode = data?.code ? ` [${data.code}]` : '';
+    throw new Error(`${errDetail}${errCode}`);
+  }
+
+  if (!data.storagePath || typeof data.storagePath !== 'string') {
+    throw new Error('Storage upload succeeded but did not return a valid storagePath.');
+  }
+
+  return {
+    storagePath: data.storagePath,
+    downloadUrl: typeof data.downloadUrl === 'string' ? data.downloadUrl : undefined,
+    mimeType: typeof data.mimeType === 'string' ? data.mimeType : params.contentType,
+    fileName: typeof data.fileName === 'string' ? data.fileName : params.fileName
+  };
+}
+
+export async function deleteUserStorageObject(storageUrlOrPath: string): Promise<void> {
+  if (!storageUrlOrPath || typeof storageUrlOrPath !== 'string') return;
+  const trimmed = storageUrlOrPath.trim();
+  if (!trimmed) return;
+
+  const extractedPath =
+    extractLa3ibStoragePathFromUrl(trimmed) ||
+    (!trimmed.startsWith('http') && !trimmed.startsWith('/') && !trimmed.startsWith('data:')
+      ? trimmed
+      : null);
+
+  if (!extractedPath) return;
+
+  const { token } = await getAuthenticatedIdToken();
+  const response = await fetch('/api/storage/delete', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ storagePath: extractedPath })
+  });
+
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`;
+    try {
+      const payload = await response.json();
+      if (payload?.error) detail = String(payload.error);
+    } catch {}
+    throw new Error(`Failed to delete storage object: ${detail}`);
+  }
+}
+
+export async function uploadUserProfilePicture(
+  file: File,
+  userId: string,
+  options?: { deferReplace?: boolean }
+): Promise<string> {
+  const currentAuthUser = authInstance?.currentUser;
+  if (!currentAuthUser?.uid) {
+    throw new Error('Unauthorized: Please sign in to upload a profile photo.');
+  }
+  if (userId && currentAuthUser.uid !== userId) {
     throw new Error('Unauthorized: You can only upload a profile photo for your own account.');
   }
 
-  // Validate format
-  const isImage = file.type.startsWith('image/') || /\.(jpe?g|png|webp|gif|heic|bmp)$/i.test(file.name);
-  if (!isImage) {
-    throw new Error('Invalid file type. Only JPEG, PNG, WEBP, and GIF images are supported.');
+  const validation = validateUploadFile(file, 'avatar');
+  if (!validation.valid) {
+    throw new Error(validation.error || 'Invalid file type or size.');
   }
 
-  const maxSizeBytes = 10 * 1024 * 1024; // 10MB input limit
-  if (file.size > maxSizeBytes) {
-    throw new Error('File size exceeds the limit. Please choose a smaller image (under 10MB).');
-  }
-
-  // 1. Optimize image client-side to ensure lightweight transmission and fast loading
-  let optimizedData: { blob: Blob; dataUrl: string };
+  let optimizedData: { blob: Blob; dataUrl: string; mimeType: string };
   try {
-    optimizedData = await compressImageClient(file, 400, 0.82);
+    optimizedData = await compressImageToMaxBytes(
+      file,
+      400,
+      UPLOAD_LIMITS_BYTES.avatar.maxStoredBytes,
+      0.82
+    );
   } catch (err: any) {
     console.warn('[Avatar Upload] Compression notice, falling back to original file:', err);
-    optimizedData = { blob: file, dataUrl: '' };
+    optimizedData = {
+      blob: file,
+      dataUrl: '',
+      mimeType: validation.normalizedMime || file.type || 'image/jpeg'
+    };
   }
 
-  // 2. If Firebase Storage is configured and authenticated, upload the optimized image
-  if (storageInstance && currentAuthUser) {
-    try {
-      const storageRef = ref(storageInstance, `users/${effectiveUserId}/avatar_${Date.now()}.jpg`);
-      const uploadResult = await uploadBytes(storageRef, optimizedData.blob, {
-        contentType: 'image/jpeg'
-      });
-      const downloadUrl = await getDownloadURL(uploadResult.ref);
-      
-      // Update Auth Profile photoURL if available
-      try {
-        await updateProfile(currentAuthUser, { photoURL: downloadUrl });
-      } catch (authProfileErr) {
-        console.warn('[Avatar Upload] Notice updating auth profile photoURL:', authProfileErr);
-      }
+  const contentType =
+    optimizedData.mimeType ||
+    optimizedData.blob.type ||
+    validation.normalizedMime ||
+    'image/jpeg';
 
-      return downloadUrl;
-    } catch (storageErr) {
-      console.warn('[Avatar Upload] Firebase Storage upload notice, falling back to optimized payload:', storageErr);
-      // Fallback: If Storage has CORS/network issue, return the compact optimized dataUrl (~25KB)
-      if (optimizedData.dataUrl) {
-        try {
-          await updateProfile(currentAuthUser, { photoURL: optimizedData.dataUrl });
-        } catch {}
-        return optimizedData.dataUrl;
-      }
-      throw storageErr;
-    }
-  }
-
-  // 3. Fallback for offline or demonstration mode
-  if (optimizedData.dataUrl) {
-    return optimizedData.dataUrl;
-  }
-
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = (e) => resolve(e.target?.result as string);
-    reader.onerror = () => reject(new Error('Failed to process image file.'));
-    reader.readAsDataURL(file);
+  const result = await brokerUploadBinary({
+    category: 'avatar',
+    targetId: currentAuthUser.uid,
+    fileName: file.name || 'avatar.jpg',
+    contentType,
+    body: optimizedData.blob,
+    deferReplace: Boolean(options?.deferReplace)
   });
+
+  const downloadUrl = result.downloadUrl || `/api/storage/public/${result.storagePath}`;
+  if (!isSafeProfileImageUrl(downloadUrl)) {
+    throw new Error('Uploaded avatar URL failed security validation.');
+  }
+
+  try {
+    await updateProfile(currentAuthUser, { photoURL: downloadUrl });
+  } catch (authProfileErr) {
+    console.warn('[Avatar Upload] Notice updating auth profile photoURL:', authProfileErr);
+  }
+
+  return downloadUrl;
 }
 
 export async function uploadVenuePhoto(file: File, venueId: string): Promise<string> {
-  if (!storageInstance) throw new Error('Firebase Storage is not configured.');
-  const fileExt = file.name.split('.').pop() || 'jpg';
-  const storageRef = ref(storageInstance, `venues/${venueId}/photo_${Date.now()}.${fileExt}`);
-  const uploadResult = await uploadBytes(storageRef, file, {
-    contentType: file.type || 'image/jpeg'
+  const isAdminUser = await checkIsAdminInFirestore();
+  if (!isAdminUser) {
+    throw new Error('Unauthorized: Only users with administrator privileges can upload venue photos.');
+  }
+  if (!isValidStorageResourceId(venueId)) {
+    throw new Error('Invalid venue identifier for photo upload.');
+  }
+  const validation = validateUploadFile(file, 'venue');
+  if (!validation.valid) {
+    throw new Error(validation.error || 'Invalid file type or size.');
+  }
+
+  let optimizedData: { blob: Blob; dataUrl: string; mimeType: string };
+  try {
+    optimizedData = await compressImageToMaxBytes(
+      file,
+      1400,
+      UPLOAD_LIMITS_BYTES.venue.maxStoredBytes,
+      0.84
+    );
+  } catch (err: any) {
+    console.warn('[Venue Upload] Compression notice, falling back to original file:', err);
+    optimizedData = {
+      blob: file,
+      dataUrl: '',
+      mimeType: validation.normalizedMime || file.type || 'image/jpeg'
+    };
+  }
+
+  const result = await brokerUploadBinary({
+    category: 'venue',
+    targetId: venueId,
+    fileName: file.name || 'venue.jpg',
+    contentType:
+      optimizedData.mimeType ||
+      optimizedData.blob.type ||
+      validation.normalizedMime ||
+      'image/jpeg',
+    body: optimizedData.blob
   });
-  return await getDownloadURL(uploadResult.ref);
+
+  return result.downloadUrl || `/api/storage/public/${result.storagePath}`;
 }
 
 /**
- * Uploads a profile banner image (JPG, PNG, WebP) to Firebase Storage (or returns optimized dataUrl fallback).
- * Automatically updates user profile document with bannerUrl.
+ * Uploads a profile banner image (JPG, PNG, WebP) through the server storage broker,
+ * updates Firestore `bannerUrl`, and cleans up replaced/orphaned banner objects.
  */
 export async function uploadUserBanner(file: File, userId: string): Promise<string> {
   const currentAuthUser = authInstance?.currentUser;
-  const effectiveUserId = currentAuthUser?.uid || userId;
-
-  if (currentAuthUser?.uid && currentAuthUser.uid !== effectiveUserId) {
+  if (!currentAuthUser?.uid) {
+    throw new Error('Unauthorized: Please sign in to upload a profile banner.');
+  }
+  if (userId && currentAuthUser.uid !== userId) {
     throw new Error('Unauthorized: You can only upload a profile banner for your own account.');
   }
 
-  const isImage = file.type.startsWith('image/') || /\.(jpe?g|png|webp|gif|heic|bmp)$/i.test(file.name);
-  if (!isImage) {
-    throw new Error('Invalid file type. Only JPEG, PNG, WEBP, and GIF images are supported.');
+  const validation = validateUploadFile(file, 'banner');
+  if (!validation.valid) {
+    throw new Error(validation.error || 'Invalid file type or size.');
   }
 
-  const maxSizeBytes = 15 * 1024 * 1024; // 15MB input limit
-  if (file.size > maxSizeBytes) {
-    throw new Error('File size exceeds the limit. Please choose a smaller image (under 15MB).');
-  }
-
-  // Compress banner horizontally (e.g. 1200px max width, 0.82 quality)
-  let optimizedData: { blob: Blob; dataUrl: string };
+  let optimizedData: { blob: Blob; dataUrl: string; mimeType: string };
   try {
-    optimizedData = await compressImageClient(file, 1200, 0.82);
+    optimizedData = await compressImageToMaxBytes(
+      file,
+      1200,
+      UPLOAD_LIMITS_BYTES.banner.maxStoredBytes,
+      0.82
+    );
   } catch (err: any) {
     console.warn('[Banner Upload] Compression notice, falling back to original file:', err);
-    optimizedData = { blob: file, dataUrl: '' };
+    optimizedData = {
+      blob: file,
+      dataUrl: '',
+      mimeType: validation.normalizedMime || file.type || 'image/jpeg'
+    };
   }
 
-  let finalBannerUrl = '';
-
-  if (storageInstance && currentAuthUser) {
+  let previousBannerUrl = '';
+  if (dbInstance) {
     try {
-      const storageRef = ref(storageInstance, `users/${effectiveUserId}/banner_${Date.now()}.jpg`);
-      const uploadResult = await uploadBytes(storageRef, optimizedData.blob, {
-        contentType: 'image/jpeg'
-      });
-      finalBannerUrl = await getDownloadURL(uploadResult.ref);
-    } catch (storageErr) {
-      console.warn('[Banner Upload] Storage upload notice, using optimized payload:', storageErr);
-      if (optimizedData.dataUrl) {
-        finalBannerUrl = optimizedData.dataUrl;
-      } else {
-        throw storageErr;
+      const snap = await getDoc(doc(dbInstance, 'users', currentAuthUser.uid));
+      if (snap.exists()) {
+        previousBannerUrl = String(snap.data()?.bannerUrl || '');
       }
-    }
-  } else if (optimizedData.dataUrl) {
-    finalBannerUrl = optimizedData.dataUrl;
-  } else {
-    finalBannerUrl = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = (e) => resolve(e.target?.result as string);
-      reader.onerror = () => reject(new Error('Failed to process image file.'));
-      reader.readAsDataURL(file);
-    });
+    } catch {}
   }
 
-  if (dbInstance && effectiveUserId && effectiveUserId !== 'guest') {
+  const result = await brokerUploadBinary({
+    category: 'banner',
+    targetId: currentAuthUser.uid,
+    fileName: file.name || 'banner.jpg',
+    contentType:
+      optimizedData.mimeType ||
+      optimizedData.blob.type ||
+      validation.normalizedMime ||
+      'image/jpeg',
+    body: optimizedData.blob,
+    deferReplace: true
+  });
+
+  const finalBannerUrl = result.downloadUrl || `/api/storage/public/${result.storagePath}`;
+  if (!isSafeBannerImageUrl(finalBannerUrl)) {
+    await deleteUserStorageObject(result.storagePath).catch(() => {});
+    throw new Error('Uploaded banner URL failed security validation.');
+  }
+
+  if (dbInstance) {
     try {
-      const userDocRef = doc(dbInstance, 'users', effectiveUserId);
+      const userDocRef = doc(dbInstance, 'users', currentAuthUser.uid);
       await updateDoc(userDocRef, {
         bannerUrl: finalBannerUrl,
         updatedAt: new Date().toISOString()
       });
     } catch (dbErr) {
-      console.warn('[Banner Upload] Notice updating user doc bannerUrl:', dbErr);
+      await deleteUserStorageObject(result.storagePath).catch(() => {});
+      throw dbErr;
     }
+  }
+
+  if (
+    previousBannerUrl &&
+    previousBannerUrl !== finalBannerUrl &&
+    extractLa3ibStoragePathFromUrl(previousBannerUrl)
+  ) {
+    await deleteUserStorageObject(previousBannerUrl).catch(() => {});
   }
 
   return finalBannerUrl;
@@ -1703,18 +2150,114 @@ export async function uploadUserBanner(file: File, userId: string): Promise<stri
 export async function removeUserBanner(userId: string): Promise<void> {
   const currentAuthUser = authInstance?.currentUser;
   const effectiveUserId = currentAuthUser?.uid || userId;
+  let previousBannerUrl = '';
 
   if (dbInstance && effectiveUserId && effectiveUserId !== 'guest') {
+    const userDocRef = doc(dbInstance, 'users', effectiveUserId);
     try {
-      const userDocRef = doc(dbInstance, 'users', effectiveUserId);
-      await updateDoc(userDocRef, {
-        bannerUrl: '',
-        updatedAt: new Date().toISOString()
-      });
-    } catch (dbErr) {
-      console.warn('[Banner Removal] Notice updating user doc bannerUrl:', dbErr);
-    }
+      const snap = await getDoc(userDocRef);
+      if (snap.exists()) {
+        previousBannerUrl = String(snap.data()?.bannerUrl || '');
+      }
+    } catch {}
+    await updateDoc(userDocRef, {
+      bannerUrl: '',
+      updatedAt: new Date().toISOString()
+    });
   }
+
+  if (previousBannerUrl && extractLa3ibStoragePathFromUrl(previousBannerUrl)) {
+    await deleteUserStorageObject(previousBannerUrl).catch(() => {});
+  }
+}
+
+export async function uploadSupportAttachment(
+  uploaderUid: string,
+  file: File,
+  index = 0
+): Promise<SupportTicketAttachment> {
+  const currentAuthUser = authInstance?.currentUser;
+  if (!currentAuthUser?.uid) {
+    throw new Error('Unauthorized: Please sign in to upload support attachments.');
+  }
+  if (uploaderUid && currentAuthUser.uid !== uploaderUid) {
+    throw new Error('Unauthorized: Cannot upload support attachment for another user.');
+  }
+
+  const validation = validateUploadFile(file, 'support');
+  if (!validation.valid) {
+    throw new Error(validation.error || 'Invalid support attachment file.');
+  }
+
+  let optimizedData: { blob: Blob; dataUrl: string; mimeType: string };
+  try {
+    optimizedData = await compressImageToMaxBytes(
+      file,
+      1200,
+      UPLOAD_LIMITS_BYTES.support.maxStoredBytes,
+      0.82
+    );
+  } catch {
+    optimizedData = {
+      blob: file,
+      dataUrl: '',
+      mimeType: validation.normalizedMime || file.type || 'image/jpeg'
+    };
+  }
+
+  const result = await brokerUploadBinary({
+    category: 'support',
+    targetId: currentAuthUser.uid,
+    fileName: file.name || `attachment_${index}.jpg`,
+    contentType:
+      optimizedData.mimeType ||
+      optimizedData.blob.type ||
+      validation.normalizedMime ||
+      'image/jpeg',
+    body: optimizedData.blob
+  });
+
+  const safePath = result.storagePath;
+  if (!isValidSupportAttachmentStoragePath(safePath, currentAuthUser.uid)) {
+    throw new Error('Invalid support attachment path returned from storage broker.');
+  }
+
+  return {
+    id: `att-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 6)}`,
+    name: sanitizeDisplayFileName(file.name, 'attachment.jpg'),
+    url: buildPrivateSupportAttachmentRef(safePath),
+    size: optimizedData.blob.size,
+    type: optimizedData.mimeType || 'image/jpeg'
+  };
+}
+
+export async function fetchPrivateSupportAttachmentBlob(
+  attachmentRefUrl: string
+): Promise<{ objectUrl: string; revoke: () => void }> {
+  if (!isTrustedSupportStorageUrl(attachmentRefUrl)) {
+    throw new Error('Invalid or untrusted support attachment storage path.');
+  }
+  const { token } = await getAuthenticatedIdToken();
+  const storagePath = extractLa3ibStoragePathFromUrl(attachmentRefUrl);
+  const fetchUrl = storagePath
+    ? `/api/storage/download?path=${encodeURIComponent(storagePath)}`
+    : attachmentRefUrl;
+
+  const response = await fetch(fetchUrl, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${token}`
+    }
+  });
+  if (!response.ok) {
+    throw new Error(`Failed to fetch private support attachment (HTTP ${response.status}).`);
+  }
+  const blob = await response.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  return {
+    objectUrl,
+    revoke: () => URL.revokeObjectURL(objectUrl)
+  };
 }
 
 /**
@@ -2086,7 +2629,6 @@ export async function createGameInFirestore(
     status: gameInput.status || 'Open',
     linkedBookingId: gameInput.linkedBookingId || null,
     bookingRef: gameInput.bookingRef || null,
-    bookingConfirmationUrl: gameInput.bookingConfirmationUrl || null,
     bookingStoragePath: gameInput.bookingStoragePath || null,
     costSharing: gameInput.costSharing ? {
       enabled: Boolean(gameInput.costSharing.enabled),
@@ -2889,23 +3431,11 @@ export function getKuwaitGameEndTimestamp(game: {
  * Returns true if a game has concluded in Kuwait timezone (Asia/Kuwait)
  * or is already marked Completed/Cancelled.
  */
-export function isGameExpiredKuwait(game: {
-  date?: string;
-  startTime?: string;
-  endTime?: string;
-  status?: string;
-}): boolean {
-  if (game.status === 'Completed' || game.status === 'Cancelled') {
-    return true;
-  }
-  const endTimestamp = getKuwaitGameEndTimestamp(game);
-  if (endTimestamp === null) {
-    if (!game.date) return false;
-    const nowInKuwait = new Date(Date.now() + 3 * 3600 * 1000);
-    const todayKuwaitStr = nowInKuwait.toISOString().split('T')[0];
-    return game.date < todayKuwaitStr;
-  }
-  return Date.now() >= endTimestamp;
+export function isGameExpiredKuwait(
+  game: GameScheduleLike,
+  nowMs: number = Date.now()
+): boolean {
+  return isGameExpiredKuwaitLifecycle(game, nowMs);
 }
 
 const activeSyncingGameIds = new Set<string>();
@@ -3359,9 +3889,6 @@ export async function updateGameInFirestore(
 
     if (updates.area !== undefined && updates.area.trim()) {
       payload.area = updates.area.trim();
-    }
-    if ((updates as any).bookingConfirmationUrl !== undefined) {
-      payload.bookingConfirmationUrl = (updates as any).bookingConfirmationUrl || null;
     }
     if ((updates as any).bookingStoragePath !== undefined) {
       payload.bookingStoragePath = (updates as any).bookingStoragePath || null;
@@ -4725,13 +5252,23 @@ export function mapDocToPublicProfile(docId: string, data: Record<string, any>):
     isPrivateProfile: data.privacy?.isPrivateProfile ?? false
   };
 
-  const sports = Array.isArray(data.favoriteSports) && data.favoriteSports.length > 0
-    ? data.favoriteSports
-    : ['Football'];
+  const isPrivateProfile = Boolean(privacy.isPrivateProfile);
 
-  const skills = (typeof data.skills === 'object' && data.skills !== null)
-    ? data.skills
-    : {};
+  const sports = isPrivateProfile
+    ? []
+    : Array.isArray(data.favoriteSports) && data.favoriteSports.length > 0
+      ? data.favoriteSports
+      : ['Football'];
+
+  const skills = isPrivateProfile
+    ? {}
+    : typeof data.skills === 'object' && data.skills !== null
+      ? data.skills
+      : {};
+
+  const safeAvatar = sanitizeRenderableImageUrl(data.avatar || data.photoURL, 'avatar', DEFAULT_GUEST_AVATAR);
+  const safePhotoUrl = sanitizeRenderableImageUrl(data.photoURL, 'avatar', '');
+  const safeBannerUrl = sanitizeRenderableImageUrl(data.bannerUrl, 'banner', '');
 
   return {
     id: docId,
@@ -4739,12 +5276,13 @@ export function mapDocToPublicProfile(docId: string, data: Record<string, any>):
     name: (data.name && String(data.name).trim()) || 'Athlete',
     nameAr: data.nameAr ? String(data.nameAr).trim() : '',
     username: data.username ? String(data.username).trim() : `player_${docId.slice(0, 5)}`,
-    avatar: data.avatar || data.photoURL || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=300&q=80',
-    photoURL: data.photoURL || undefined,
+    avatar: safeAvatar,
+    photoURL: safePhotoUrl && safePhotoUrl !== DEFAULT_GUEST_AVATAR ? safePhotoUrl : undefined,
+    bannerUrl: safeBannerUrl || undefined,
     area: (data.area as KuwaitArea) || 'Kuwait City',
-    bio: data.bio ? String(data.bio).trim() : '',
+    bio: isPrivateProfile ? '' : data.bio ? String(data.bio).trim() : '',
     favoriteSports: sports,
-    skills: skills,
+    skills,
     gamesPlayed: typeof data.gamesPlayed === 'number' ? data.gamesPlayed : 0,
     gamesHosted: typeof data.gamesHosted === 'number' ? data.gamesHosted : 0,
     followerCount: Math.max(0, typeof data.followerCount === 'number' ? data.followerCount : 0),
@@ -4752,8 +5290,8 @@ export function mapDocToPublicProfile(docId: string, data: Record<string, any>):
     friendCount: Math.max(0, typeof data.friendCount === 'number' ? data.friendCount : 0),
     attendanceRate: typeof data.attendanceRate === 'number' ? data.attendanceRate : 100,
     privacy,
-    // Only expose age if privacy setting allows it
-    age: (privacy.showAge && typeof data.age === 'number') ? data.age : undefined,
+    // Only expose age if privacy setting allows it and profile is not private
+    age: (!isPrivateProfile && privacy.showAge && typeof data.age === 'number') ? data.age : undefined,
     isDemoUser: Boolean(data.isDemoUser),
     createdAt: data.createdAt || undefined,
     updatedAt: data.updatedAt || undefined
@@ -6345,42 +6883,53 @@ export async function createReportInFirestore(report: {
 
 /**
  * Checks whether the currently authenticated user has trusted admin privileges.
- * Admin authorization is evaluated against the trusted Firestore `admins/{uid}` document
- * or verified hardcoded admin email matching the project's authorized account.
- * NEVER trusts client-supplied state, localStorage, or user-editable profile fields.
+ * Strictly requires a verified email session AND an active, non-revoked `/admins/{uid}` record.
+ * NEVER trusts client-supplied state, hardcoded emails, or user-editable profile fields.
  */
-export async function checkIsAdminInFirestore(): Promise<boolean> {
-  if (!dbInstance || !authInstance) return false;
-  const currentAuthUser = authInstance.currentUser;
-  if (!currentAuthUser?.uid) return false;
+export async function checkIsAdminInFirestore(
+  userOverride?: { uid?: string | null; emailVerified?: boolean | null } | null
+): Promise<boolean> {
+  if (!dbInstance) return false;
+  const targetUser = userOverride ?? authInstance?.currentUser;
+  const uid = targetUser?.uid;
+  if (!uid) return false;
 
-  const userEmail = (currentAuthUser.email || '').toLowerCase().trim();
-  const isEmailVerified = Boolean(currentAuthUser.emailVerified);
-  if (userEmail === 'khalidalami5555@gmail.com' && isEmailVerified) {
-    // Proactively ensure admins/{uid} document exists for future RBAC lookups
-    try {
-      const adminDocRef = doc(dbInstance, 'admins', currentAuthUser.uid);
-      const snap = await getDoc(adminDocRef);
-      if (!snap.exists()) {
-        await setDoc(adminDocRef, {
-          email: userEmail,
-          uid: currentAuthUser.uid,
-          role: 'admin',
-          createdAt: new Date().toISOString()
-        });
-      }
-    } catch {
-      // Non-blocking if offline or restricted
-    }
-    return true;
+  if (!targetUser?.emailVerified) {
+    console.warn('[Admin Check] Denied: email_not_verified', {
+      uid,
+      databaseId: firebaseConfig.firestoreDatabaseId
+    });
+    return false;
   }
 
   try {
-    const adminDocRef = doc(dbInstance, 'admins', currentAuthUser.uid);
+    const adminDocRef = doc(dbInstance, 'admins', uid);
     const snap = await getDoc(adminDocRef);
-    return snap.exists();
-  } catch (err) {
-    console.warn('[Admin Check] Could not verify admin document:', err);
+    if (!snap.exists()) {
+      console.warn('[Admin Check] Denied: admin_doc_missing', {
+        uid,
+        path: `admins/${uid}`,
+        databaseId: firebaseConfig.firestoreDatabaseId
+      });
+      return false;
+    }
+    const active = isAdminRegistryRecordActive(snap.data() as any, uid, Boolean(targetUser.emailVerified));
+    if (!active) {
+      console.warn('[Admin Check] Denied: admin_doc_inactive_or_revoked', {
+        uid,
+        path: `admins/${uid}`,
+        databaseId: firebaseConfig.firestoreDatabaseId
+      });
+    }
+    return active;
+  } catch (err: any) {
+    const errCode = typeof err?.code === 'string' ? err.code : 'unknown';
+    console.warn('[Admin Check] Denied: firestore_lookup_failed', {
+      uid,
+      path: `admins/${uid}`,
+      databaseId: firebaseConfig.firestoreDatabaseId,
+      code: errCode
+    });
     return false;
   }
 }
@@ -6850,6 +7399,8 @@ export async function fetchModerationLogsFromFirestore(limitCount = 50): Promise
         reportId: data.reportId || undefined,
         reason: data.reason || undefined,
         resolution: data.resolution || undefined,
+        modifiedFields: Array.isArray(data.modifiedFields) ? data.modifiedFields : undefined,
+        details: data.details || undefined,
         createdAt: data.createdAt || new Date().toISOString(),
         createdAtISO: data.createdAtISO || data.createdAt || new Date().toISOString()
       });
@@ -6893,6 +7444,8 @@ export async function fetchTargetModerationHistory(
         reportId: data.reportId || undefined,
         reason: data.reason || undefined,
         resolution: data.resolution || undefined,
+        modifiedFields: Array.isArray(data.modifiedFields) ? data.modifiedFields : undefined,
+        details: data.details || undefined,
         createdAt: data.createdAt || new Date().toISOString(),
         createdAtISO: data.createdAtISO || data.createdAt || new Date().toISOString()
       });
@@ -7153,6 +7706,267 @@ export async function deletePlayerInFirestore(
   } catch (err: any) {
     console.error(`[Moderation] Failed to delete user ${userId}:`, err);
     handleFirestoreError(err, OperationType.DELETE, `users/${userId}`);
+  }
+}
+
+// =====================================================================
+// OFFICIAL PROFILE BADGES SYSTEM
+// Admin-managed badges stored in /users/{userId}/badges/{badgeId}
+// =====================================================================
+
+export function mapFirestoreDocToUserBadge(
+  docId: string,
+  userId: string,
+  data: Record<string, any>
+): AwardedUserBadge {
+  const badgeId = String(data.badgeId || docId);
+  const catalogDef = getBadgeDefinition(badgeId);
+  const awardedAtISO = String(data.awardedAtISO || data.awardedAt || new Date().toISOString());
+
+  return {
+    id: docId,
+    badgeId,
+    userId: String(data.userId || userId),
+    name: String(data.name || catalogDef?.name || badgeId),
+    nameAr: data.nameAr ? String(data.nameAr) : catalogDef?.nameAr,
+    description: String(data.description || catalogDef?.description || ''),
+    descriptionAr: data.descriptionAr ? String(data.descriptionAr) : catalogDef?.descriptionAr,
+    iconUrl: String(data.iconUrl || catalogDef?.iconUrl || ''),
+    category: String(data.category || catalogDef?.category || 'community'),
+    awardedAt: String(data.awardedAt || awardedAtISO),
+    awardedAtISO,
+    awardedByUid: String(data.awardedByUid || ''),
+    awardedByName: data.awardedByName ? String(data.awardedByName) : undefined,
+    reason: data.reason ? String(data.reason) : undefined
+  };
+}
+
+/**
+ * Fetches all official badges awarded to a specific user from `/users/{userId}/badges`.
+ * Returns badges sorted newest-first. Gracefully returns [] if user is unauthenticated or subcollection is empty.
+ */
+export async function fetchUserBadgesFromFirestore(userId: string): Promise<AwardedUserBadge[]> {
+  if (!dbInstance || !userId) return [];
+  if (!authInstance?.currentUser?.uid) return [];
+
+  try {
+    const badgesCol = collection(dbInstance, 'users', userId, 'badges');
+    const q = query(badgesCol, limit(50));
+    const snap = await getDocs(q);
+    const items: AwardedUserBadge[] = [];
+    snap.forEach((docSnap) => {
+      items.push(mapFirestoreDocToUserBadge(docSnap.id, userId, docSnap.data()));
+    });
+    items.sort((a, b) => new Date(b.awardedAtISO).getTime() - new Date(a.awardedAtISO).getTime());
+    return items;
+  } catch (err: any) {
+    console.warn(`[Firestore Badges] Could not load badges for ${userId}:`, err);
+    return [];
+  }
+}
+
+/**
+ * Subscribes to real-time updates for a user's official badges under `/users/{userId}/badges`.
+ */
+export function subscribeToUserBadges(
+  userId: string,
+  onBadges: (badges: AwardedUserBadge[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  if (!dbInstance || !userId || !authInstance?.currentUser?.uid) {
+    onBadges([]);
+    return () => {};
+  }
+
+  const badgesCol = collection(dbInstance, 'users', userId, 'badges');
+  const q = query(badgesCol, limit(50));
+
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items: AwardedUserBadge[] = [];
+      snap.forEach((docSnap) => {
+        items.push(mapFirestoreDocToUserBadge(docSnap.id, userId, docSnap.data()));
+      });
+      items.sort((a, b) => new Date(b.awardedAtISO).getTime() - new Date(a.awardedAtISO).getTime());
+      onBadges(items);
+    },
+    (err) => {
+      console.warn(`[Firestore Badges] Snapshot notice for user ${userId}:`, err);
+      if (onError) onError(err);
+    }
+  );
+}
+
+/**
+ * Manually awards an official badge to a target user.
+ * - Strictly restricted to verified admins (`checkIsAdminInFirestore()`).
+ * - Uses an atomic Firestore transaction to verify target user exists and prevent duplicate active awards.
+ * - Appends an immutable `award_badge` audit entry to `/moderationLogs`.
+ */
+export async function awardUserBadgeInFirestore(
+  input: BadgeAwardInput,
+  awardingAdminName?: string
+): Promise<AwardedUserBadge> {
+  if (!dbInstance) throw new Error('Firestore is not initialized.');
+  const currentAuthUser = authInstance?.currentUser;
+  if (!currentAuthUser?.uid) {
+    throw new Error('Authentication required to award badges.');
+  }
+
+  const isAdminUser = await checkIsAdminInFirestore();
+  if (!isAdminUser) {
+    throw new Error('Unauthorized: Only verified administrators can award badges.');
+  }
+
+  const targetUserId = (input.targetUserId || '').trim();
+  if (!targetUserId) {
+    throw new Error('Target user ID is required.');
+  }
+
+  const badgeDef = getBadgeDefinition(input.badgeId);
+  if (!badgeDef) {
+    throw new Error(`Unknown or unsupported badge ID: ${input.badgeId}`);
+  }
+
+  const cleanReason = sanitizeBadgeReason(input.reason);
+  const resolvedAdminName = (awardingAdminName || currentAuthUser.displayName || currentAuthUser.email || 'Admin')
+    .trim()
+    .slice(0, 100);
+  const nowISO = new Date().toISOString();
+
+  const userDocRef = doc(dbInstance, 'users', targetUserId);
+  const badgeDocRef = doc(dbInstance, 'users', targetUserId, 'badges', badgeDef.id);
+
+  const badgeRecord: AwardedUserBadge = {
+    id: badgeDef.id,
+    badgeId: badgeDef.id,
+    userId: targetUserId,
+    name: badgeDef.name,
+    nameAr: badgeDef.nameAr,
+    description: badgeDef.description,
+    descriptionAr: badgeDef.descriptionAr,
+    iconUrl: badgeDef.iconUrl,
+    category: badgeDef.category,
+    awardedAt: nowISO,
+    awardedAtISO: nowISO,
+    awardedByUid: currentAuthUser.uid,
+    awardedByName: resolvedAdminName,
+    ...(cleanReason ? { reason: cleanReason } : {})
+  };
+
+  try {
+    await runTransaction(dbInstance, async (transaction) => {
+      const userSnap = await transaction.get(userDocRef);
+      if (!userSnap.exists()) {
+        throw new Error('Target player profile not found.');
+      }
+
+      const existingBadgeSnap = await transaction.get(badgeDocRef);
+      if (existingBadgeSnap.exists()) {
+        throw new Error(`Duplicate award blocked: user already holds the "${badgeDef.name}" badge.`);
+      }
+
+      transaction.set(badgeDocRef, badgeRecord);
+    });
+
+    await logModerationAction({
+      action: 'award_badge',
+      targetType: 'user',
+      targetId: targetUserId,
+      reason: cleanReason || `Awarded "${badgeDef.name}" badge after review`,
+      details: JSON.stringify({
+        badgeId: badgeDef.id,
+        badgeName: badgeDef.name,
+        category: badgeDef.category,
+        awardedByUid: currentAuthUser.uid,
+        awardedByName: resolvedAdminName,
+        awardedAtISO: nowISO
+      }),
+      modifiedFields: ['badges', badgeDef.id]
+    });
+
+    return badgeRecord;
+  } catch (err: any) {
+    console.error(`[Firestore Badges] Failed to award badge ${badgeDef.id} to ${targetUserId}:`, err);
+    if (
+      err?.message?.includes('Duplicate award blocked') ||
+      err?.message?.includes('not found') ||
+      err?.message?.includes('Unauthorized')
+    ) {
+      throw err;
+    }
+    handleFirestoreError(err, OperationType.CREATE, `users/${targetUserId}/badges/${badgeDef.id}`);
+  }
+}
+
+/**
+ * Revokes an awarded badge from a target user.
+ * - Strictly restricted to verified admins (`checkIsAdminInFirestore()`).
+ * - Removes active badge doc from `/users/{targetUserId}/badges/{badgeId}` and logs immutable `revoke_badge` entry in `/moderationLogs`.
+ */
+export async function revokeUserBadgeInFirestore(input: BadgeRevokeInput): Promise<void> {
+  if (!dbInstance) throw new Error('Firestore is not initialized.');
+  const currentAuthUser = authInstance?.currentUser;
+  if (!currentAuthUser?.uid) {
+    throw new Error('Authentication required to revoke badges.');
+  }
+
+  const isAdminUser = await checkIsAdminInFirestore();
+  if (!isAdminUser) {
+    throw new Error('Unauthorized: Only verified administrators can revoke badges.');
+  }
+
+  const targetUserId = (input.targetUserId || '').trim();
+  const badgeId = (input.badgeId || '').trim();
+  if (!targetUserId || !badgeId) {
+    throw new Error('Target user ID and badge ID are required.');
+  }
+
+  const cleanReason = sanitizeBadgeReason(input.reason);
+  const nowISO = new Date().toISOString();
+  const badgeDocRef = doc(dbInstance, 'users', targetUserId, 'badges', badgeId);
+
+  try {
+    const existingBadgeData = await runTransaction<Record<string, any> | undefined>(
+      dbInstance,
+      async (transaction) => {
+        const existingSnap = await transaction.get(badgeDocRef);
+        if (!existingSnap.exists()) {
+          throw new Error('This badge is not currently awarded to the selected user.');
+        }
+        const data = existingSnap.data() as Record<string, any> | undefined;
+        transaction.delete(badgeDocRef);
+        return data;
+      }
+    );
+
+    const badgeName = existingBadgeData?.name || getBadgeDefinition(badgeId)?.name || badgeId;
+
+    await logModerationAction({
+      action: 'revoke_badge',
+      targetType: 'user',
+      targetId: targetUserId,
+      reason: cleanReason || `Revoked "${badgeName}" badge`,
+      details: JSON.stringify({
+        badgeId,
+        badgeName,
+        revokedByUid: currentAuthUser.uid,
+        revokedAtISO: nowISO,
+        originallyAwardedByUid: existingBadgeData?.awardedByUid || '',
+        originallyAwardedAtISO: existingBadgeData?.awardedAtISO || ''
+      }),
+      modifiedFields: ['badges', badgeId]
+    });
+  } catch (err: any) {
+    console.error(`[Firestore Badges] Failed to revoke badge ${badgeId} from ${targetUserId}:`, err);
+    if (
+      err?.message?.includes('not currently awarded') ||
+      err?.message?.includes('Unauthorized')
+    ) {
+      throw err;
+    }
+    handleFirestoreError(err, OperationType.DELETE, `users/${targetUserId}/badges/${badgeId}`);
   }
 }
 
@@ -7710,40 +8524,80 @@ export async function fetchGameWamdDetailsFromFirestore(gameId: string): Promise
 }
 
 /**
- * Uploads a private user booking confirmation document (JPEG, PNG, WebP, PDF) to Firebase Storage
- * under /bookings/{userId}/{fileName}.
- * Restricts access to authorized user per storage.rules.
+ * Uploads a private user booking confirmation document (JPEG, PNG, WebP, PDF) via the
+ * server-brokered D1 storage API under `/bookings/{userId}/{fileName}`.
+ * Never returns a public downloadUrl.
  */
 export async function uploadBookingConfirmation(
   file: File,
   userId: string
 ): Promise<{ storagePath: string; fileName: string; mimeType: string; downloadUrl?: string }> {
-  const cleanName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const storagePath = `bookings/${userId}/booking_${Date.now()}_${cleanName}`;
-  const mimeType = file.type || 'application/octet-stream';
-
-  if (storageInstance) {
-    try {
-      const storageRef = ref(storageInstance, storagePath);
-      await uploadBytes(storageRef, file, { contentType: mimeType });
-      const downloadUrl = await getDownloadURL(storageRef).catch(() => undefined);
-      return { storagePath, fileName: file.name, mimeType, downloadUrl };
-    } catch (err) {
-      console.warn('[Storage] Notice uploading booking confirmation, using local document reference:', err);
-    }
+  const currentAuthUser = authInstance?.currentUser;
+  if (!currentAuthUser?.uid) {
+    throw new Error('Unauthorized: Please sign in to upload booking confirmations.');
+  }
+  if (userId && currentAuthUser.uid !== userId) {
+    throw new Error('Unauthorized: You can only upload booking confirmations for your own account.');
   }
 
-  return { storagePath, fileName: file.name, mimeType };
+  const validation = validateUploadFile(file, 'booking');
+  if (!validation.valid) {
+    throw new Error(validation.error || 'Unsupported booking confirmation file.');
+  }
+
+  const result = await brokerUploadBinary({
+    category: 'booking',
+    targetId: currentAuthUser.uid,
+    fileName: file.name || 'booking.pdf',
+    contentType: validation.normalizedMime || file.type || 'application/pdf',
+    body: file
+  });
+
+  return {
+    storagePath: result.storagePath,
+    fileName: file.name,
+    mimeType: validation.normalizedMime || file.type || 'application/pdf'
+  };
 }
 
 /**
- * Deletes a private booking confirmation document from Firebase Storage if present.
+ * Fetches a private booking confirmation file via authenticated `/api/storage/download`
+ * and returns a short-lived local `blob:` URL with an explicit `revoke()` helper.
+ */
+export async function fetchPrivateBookingConfirmationBlob(
+  storagePath: string
+): Promise<{ objectUrl: string; revoke: () => void }> {
+  if (!isValidBookingStoragePath(storagePath)) {
+    throw new Error('Invalid private booking confirmation storage path.');
+  }
+  const { token } = await getAuthenticatedIdToken();
+  const response = await fetch(
+    `/api/storage/download?path=${encodeURIComponent(storagePath.trim())}`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`
+      }
+    }
+  );
+  if (!response.ok) {
+    throw new Error(`Failed to fetch private booking confirmation (HTTP ${response.status}).`);
+  }
+  const blob = await response.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  return {
+    objectUrl,
+    revoke: () => URL.revokeObjectURL(objectUrl)
+  };
+}
+
+/**
+ * Deletes a private booking confirmation document from the D1 storage broker if present.
  */
 export async function deleteBookingConfirmation(storagePath: string): Promise<void> {
-  if (!storageInstance || !storagePath) return;
+  if (!storagePath) return;
   try {
-    const storageRef = ref(storageInstance, storagePath);
-    await deleteObject(storageRef);
+    await deleteUserStorageObject(storagePath);
   } catch (err) {
     console.warn('[Storage] Notice deleting booking confirmation:', err);
   }

@@ -626,6 +626,27 @@ export async function checkAccountLifecycleViaFirestoreRest(options: {
     if (res.status === 404) {
       return { active: true };
     }
+    if (res.status === 403) {
+      // Fallback if deployed Firestore rules do not yet include /accountLifecycle/{uid}:
+      // verify that the authenticated user still has an active /users/{uid} profile document.
+      const userUrl = `${getFirestoreRestBaseUrl(projectId, databaseId)}/users/${encodeURIComponent(uid)}`;
+      const userRes = await fetchImpl(userUrl, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${bearerToken}`,
+          Accept: 'application/json'
+        }
+      });
+      if (userRes.ok) {
+        return { active: true };
+      }
+      return {
+        active: false,
+        statusCode: 503,
+        code: 'LIFECYCLE_CHECK_UNAVAILABLE',
+        error: 'Unable to verify account lifecycle status right now.'
+      };
+    }
     if (!res.ok) {
       return {
         active: false,
@@ -716,7 +737,7 @@ export async function verifyAdminInFirestoreRest(options: {
     const body = (await res.json()) as { fields?: Record<string, any> };
     const data = decodeFirestoreDocumentFields(body?.fields);
 
-    const hasValidUid = data.uid === uid;
+    const hasValidUid = data.uid === undefined || data.uid === uid;
     const hasAdminRole = data.role === 'admin';
     const isActive = data.active === true;
     const isNotRevoked = data.revokedAt === undefined || data.revokedAt === null || data.revokedAt === '';

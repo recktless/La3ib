@@ -94,10 +94,20 @@ vi.mock('firebase/firestore', () => ({
   collection: vi.fn((_db: any, ...segments: string[]) => ({
     path: segments.join('/')
   })),
-  doc: vi.fn((_db: any, ...segments: string[]) => ({
-    path: segments.join('/'),
-    id: segments[segments.length - 1]
-  })),
+  doc: vi.fn((dbOrCol: any, ...segments: string[]) => {
+    if (dbOrCol && typeof dbOrCol.path === 'string') {
+      const id = segments[segments.length - 1] || `auto_${Math.random().toString(36).slice(2, 8)}`;
+      const fullSegments = segments.length > 0 ? [dbOrCol.path, ...segments] : [dbOrCol.path, id];
+      return {
+        path: fullSegments.join('/'),
+        id
+      };
+    }
+    return {
+      path: segments.join('/'),
+      id: segments[segments.length - 1]
+    };
+  }),
   getDoc: mockGetDoc,
   getDocs: vi.fn(async () => ({ docs: [], empty: true })),
   setDoc: mockSetDoc,
@@ -145,17 +155,24 @@ vi.mock('firebase/storage', () => ({
 
 import {
   uploadUserProfilePicture,
+  uploadUserBanner,
+  removeUserBanner,
+  uploadVenuePhoto,
+  uploadSupportAttachment,
+  uploadBookingConfirmation,
   deleteUserStorageObject,
   updateUserProfileInFirestore,
   createOrFetchUserProfile,
   checkIsAdminInFirestore,
   compressImageClient,
+  createGameInFirestore,
   _setTestAuthInstance,
   _setTestDbInstance
 } from '../src/lib/firebase';
 import {
   handleStorageUpload,
   handleStoragePublicRead,
+  handleStorageDownload,
   handleStorageDelete
 } from '../src/lib/storageBroker';
 import {
@@ -898,6 +915,453 @@ describe('PFP Upload Diagnostics, D1 Broker Integration & Admin Access Verificat
       expect(log.action).toBe('grant_admin');
       expect(log.targetType).toBe('admin');
       expect(log.targetId).toBe(TARGET_ADMIN_UID);
+    });
+
+    it('accepts manually provisioned /admins/{uid} without redundant uid field while strictly rejecting mismatched uid', async () => {
+      const consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const authUser = {
+          uid: TARGET_ADMIN_UID,
+          email: TARGET_ADMIN_EMAIL,
+          emailVerified: true,
+          displayName: 'Khalid Alami',
+          photoURL: null
+        };
+
+        // 1. Manually created /admins/{uid} doc in Firebase Console (omits redundant `uid` field)
+        mockStore.set(`admins/${TARGET_ADMIN_UID}`, {
+          role: 'admin',
+          active: true,
+          revokedAt: null
+        });
+        expect(await checkIsAdminInFirestore(authUser)).toBe(true);
+
+        // 2. Mismatched `uid` field MUST still be rejected
+        mockStore.set(`admins/${TARGET_ADMIN_UID}`, {
+          uid: 'different_user_uid',
+          role: 'admin',
+          active: true,
+          revokedAt: null
+        });
+        expect(await checkIsAdminInFirestore(authUser)).toBe(false);
+
+        // 3. Server REST verification mirrors the exact same behavior
+        const key = await createTestRsaKey('kid-admin-omit-uid');
+        const adminToken = await signTestFirebaseToken(key, {
+          sub: TARGET_ADMIN_UID,
+          user_id: TARGET_ADMIN_UID,
+          email: TARGET_ADMIN_EMAIL,
+          email_verified: true
+        });
+        const restFetchOmitUid: typeof fetch = vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes('/accountLifecycle/')) return new Response('{}', { status: 404 });
+          if (url.includes(`/admins/${TARGET_ADMIN_UID}`)) {
+            return new Response(
+              JSON.stringify({
+                fields: encodeFirestoreFields({
+                  role: 'admin',
+                  active: true,
+                  revokedAt: ''
+                })
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          return new Response('{}', { status: 404 });
+        }) as any;
+
+        const okRes = await executeAdminAction({
+          action: 'verify-admin',
+          authHeader: `Bearer ${adminToken}`,
+          body: {},
+          jwksOverride: [key.jwk],
+          fetchImpl: restFetchOmitUid
+        });
+        expect(okRes.status).toBe(200);
+        expect(okRes.body.authorized).toBe(true);
+      } finally {
+        consoleWarnSpy.mockRestore();
+      }
+    });
+  });
+
+  describe('All 5 Upload Workflows & 403 Lifecycle/Moderation Rules-Drift Resilience', () => {
+    const VALID_PDF_BYTES = new TextEncoder().encode('%PDF-1.4\n1 0 obj\n<<>>\nendobj\n');
+
+    it('succeeds across avatar, banner, support, booking, and venue uploads even if /accountLifecycle and /userModeration return 403 (with active /users/{uid} fallback)', async () => {
+      const key = await createTestRsaKey('kid-all-5-uploads');
+      const { db: d1 } = createFakeD1();
+      const adapter = createCloudflareD1StorageAdapter(d1);
+
+      const playerUid = 'player_all_uploads_1';
+      const playerToken = await signTestFirebaseToken(key, {
+        sub: playerUid,
+        user_id: playerUid,
+        email: 'player@la3ibkw.com',
+        email_verified: true
+      });
+      const adminToken = await signTestFirebaseToken(key, {
+        sub: TARGET_ADMIN_UID,
+        user_id: TARGET_ADMIN_UID,
+        email: TARGET_ADMIN_EMAIL,
+        email_verified: true
+      });
+
+      // Simulate live Firestore rules where /accountLifecycle and /userModeration are not yet deployed (403)
+      // while /users/{uid} and /admins/{uid} are readable.
+      const driftFetch: typeof fetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/accountLifecycle/') || url.includes('/userModeration/')) {
+          return new Response(JSON.stringify({ error: { code: 403, status: 'PERMISSION_DENIED' } }), { status: 403 });
+        }
+        if (url.includes(`/users/${playerUid}`)) {
+          return new Response(
+            JSON.stringify({
+              fields: encodeFirestoreFields({
+                uid: playerUid,
+                isBanned: false,
+                canOrganize: true
+              })
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url.includes(`/users/${TARGET_ADMIN_UID}`)) {
+          return new Response(
+            JSON.stringify({
+              fields: encodeFirestoreFields({
+                uid: TARGET_ADMIN_UID,
+                isBanned: false,
+                canOrganize: true
+              })
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url.includes(`/admins/${TARGET_ADMIN_UID}`)) {
+          return new Response(
+            JSON.stringify({
+              fields: encodeFirestoreFields({
+                role: 'admin',
+                active: true
+              })
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response('{}', { status: 404 });
+      }) as any;
+
+      // 1. Avatar upload
+      const avatarRes = await handleStorageUpload({
+        authHeader: `Bearer ${playerToken}`,
+        category: 'avatar',
+        targetId: playerUid,
+        fileName: 'pfp.jpg',
+        contentType: 'image/jpeg',
+        bytes: VALID_JPEG_BYTES,
+        storageAdapter: adapter,
+        jwksOverride: [key.jwk],
+        fetchImpl: driftFetch
+      });
+      expect(avatarRes.status).toBe(200);
+      expect(avatarRes.body.downloadUrl).toMatch(new RegExp(`^/api/storage/public/users/${playerUid}/`));
+
+      // 2. Banner upload
+      const bannerRes = await handleStorageUpload({
+        authHeader: `Bearer ${playerToken}`,
+        category: 'banner',
+        targetId: playerUid,
+        fileName: 'banner.png',
+        contentType: 'image/png',
+        bytes: VALID_PNG_BYTES,
+        storageAdapter: adapter,
+        jwksOverride: [key.jwk],
+        fetchImpl: driftFetch
+      });
+      expect(bannerRes.status).toBe(200);
+      expect(bannerRes.body.downloadUrl).toMatch(new RegExp(`^/api/storage/public/users/${playerUid}/`));
+
+      // 3. Support attachment upload + authenticated private download
+      const supportRes = await handleStorageUpload({
+        authHeader: `Bearer ${playerToken}`,
+        category: 'support',
+        targetId: playerUid,
+        fileName: 'bug.png',
+        contentType: 'image/png',
+        bytes: VALID_PNG_BYTES,
+        storageAdapter: adapter,
+        jwksOverride: [key.jwk],
+        fetchImpl: driftFetch
+      });
+      expect(supportRes.status).toBe(200);
+      expect(supportRes.body.downloadUrl).toBeUndefined();
+      const supportDl = await handleStorageDownload({
+        authHeader: `Bearer ${playerToken}`,
+        storagePath: supportRes.body.storagePath,
+        storageAdapter: adapter,
+        jwksOverride: [key.jwk],
+        fetchImpl: driftFetch
+      });
+      expect(supportDl.status).toBe(200);
+
+      // 4. Booking confirmation upload (PDF) + authenticated private download
+      const bookingRes = await handleStorageUpload({
+        authHeader: `Bearer ${playerToken}`,
+        category: 'booking',
+        targetId: playerUid,
+        fileName: 'receipt.pdf',
+        contentType: 'application/pdf',
+        bytes: VALID_PDF_BYTES,
+        storageAdapter: adapter,
+        jwksOverride: [key.jwk],
+        fetchImpl: driftFetch
+      });
+      expect(bookingRes.status).toBe(200);
+      expect(bookingRes.body.storagePath).toMatch(new RegExp(`^bookings/${playerUid}/booking_`));
+      const bookingDl = await handleStorageDownload({
+        authHeader: `Bearer ${playerToken}`,
+        storagePath: bookingRes.body.storagePath,
+        storageAdapter: adapter,
+        jwksOverride: [key.jwk],
+        fetchImpl: driftFetch
+      });
+      expect(bookingDl.status).toBe(200);
+
+      // 5. Venue photo upload (admin only)
+      const venueDeniedRes = await handleStorageUpload({
+        authHeader: `Bearer ${playerToken}`,
+        category: 'venue',
+        targetId: 'venue-kuwait-1',
+        fileName: 'court.jpg',
+        contentType: 'image/jpeg',
+        bytes: VALID_JPEG_BYTES,
+        storageAdapter: adapter,
+        jwksOverride: [key.jwk],
+        fetchImpl: driftFetch
+      });
+      expect(venueDeniedRes.status).toBe(403);
+
+      const venueAdminRes = await handleStorageUpload({
+        authHeader: `Bearer ${adminToken}`,
+        category: 'venue',
+        targetId: 'venue-kuwait-1',
+        fileName: 'court.jpg',
+        contentType: 'image/jpeg',
+        bytes: VALID_JPEG_BYTES,
+        storageAdapter: adapter,
+        jwksOverride: [key.jwk],
+        fetchImpl: driftFetch
+      });
+      expect(venueAdminRes.status).toBe(200);
+      expect(venueAdminRes.body.downloadUrl).toMatch(/^\/api\/storage\/public\/venues\/venue-kuwait-1\//);
+    });
+
+    it('still blocks banned users and fails closed when /users/{uid} cannot be verified during 403 fallback', async () => {
+      const key = await createTestRsaKey('kid-fallback-security');
+      const { db: d1 } = createFakeD1();
+      const adapter = createCloudflareD1StorageAdapter(d1);
+
+      const bannedUid = 'banned_legacy_user';
+      const bannedToken = await signTestFirebaseToken(key, {
+        sub: bannedUid,
+        user_id: bannedUid,
+        email: 'banned@la3ibkw.com',
+        email_verified: true
+      });
+      const missingUserToken = await signTestFirebaseToken(key, {
+        sub: 'deleted_or_missing_user',
+        user_id: 'deleted_or_missing_user',
+        email: 'missing@la3ibkw.com',
+        email_verified: true
+      });
+
+      const restFetch: typeof fetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/accountLifecycle/') || url.includes('/userModeration/')) {
+          return new Response('{}', { status: 403 });
+        }
+        if (url.includes(`/users/${bannedUid}`)) {
+          return new Response(
+            JSON.stringify({
+              fields: encodeFirestoreFields({
+                uid: bannedUid,
+                isBanned: true,
+                canOrganize: false
+              })
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response('{}', { status: 404 });
+      }) as any;
+
+      const bannedRes = await handleStorageUpload({
+        authHeader: `Bearer ${bannedToken}`,
+        category: 'avatar',
+        targetId: bannedUid,
+        fileName: 'pfp.jpg',
+        contentType: 'image/jpeg',
+        bytes: VALID_JPEG_BYTES,
+        storageAdapter: adapter,
+        jwksOverride: [key.jwk],
+        fetchImpl: restFetch
+      });
+      expect(bannedRes.status).toBe(403);
+      expect(bannedRes.body.code).toBe('USER_BANNED');
+
+      const missingRes = await handleStorageUpload({
+        authHeader: `Bearer ${missingUserToken}`,
+        category: 'avatar',
+        targetId: 'deleted_or_missing_user',
+        fileName: 'pfp.jpg',
+        contentType: 'image/jpeg',
+        bytes: VALID_JPEG_BYTES,
+        storageAdapter: adapter,
+        jwksOverride: [key.jwk],
+        fetchImpl: restFetch
+      });
+      expect(missingRes.status).toBe(503);
+      expect(missingRes.body.code).toBe('LIFECYCLE_CHECK_UNAVAILABLE');
+    });
+
+    it('creates Firestore-rules-compliant new user profiles (no data: avatar, no public showPhone) and omits bookingConfirmationUrl from new games', async () => {
+      const uid = 'brand_new_player_1';
+      mockAuthState.currentUser = {
+        uid,
+        email: 'newplayer@la3ibkw.com',
+        emailVerified: true,
+        displayName: 'New Player',
+        photoURL: null,
+        getIdToken: vi.fn(async () => 'mock-token')
+      };
+
+      await createOrFetchUserProfile(mockAuthState.currentUser as any);
+      const savedUser = mockStore.get(`users/${uid}`);
+      expect(savedUser).toBeDefined();
+      expect(savedUser?.avatar).toBe('');
+      expect(savedUser?.privacy).toEqual({
+        showAge: true,
+        allowDirectInvites: true
+      });
+      expect(savedUser?.privacy?.showPhone).toBeUndefined();
+
+      // Verify createGameInFirestore persists bookingStoragePath without bookingConfirmationUrl
+      _setTestAuthInstance(mockAuthState as any);
+      const futureDate = '2099-12-20';
+      const testGameId = 'game-booking-path-check-1';
+      await createGameInFirestore(
+        {
+          id: testGameId,
+          title: 'Evening Padel',
+          sport: 'Padel',
+          skillLevel: 'Intermediate',
+          date: futureDate,
+          startTime: '19:00',
+          endTime: '20:30',
+          courtName: 'Padel In Salmiya',
+          area: 'Salmiya',
+          address: 'Salmiya Block 4',
+          latitude: 29.334,
+          longitude: 48.076,
+          coordinates: { lat: 29.334, lng: 48.076 },
+          locationLabel: 'Salmiya, Kuwait',
+          isIndoor: true,
+          maxPlayers: 4,
+          totalCourtCostKWD: 16,
+          pricePerPlayerKWD: 4,
+          bookingStoragePath: `bookings/${uid}/booking_123456_abcd.pdf`,
+          bookingConfirmationUrl: 'blob:http://localhost:3000/fake'
+        } as any,
+        mockAuthState.currentUser as any,
+        savedUser as any
+      );
+      const gameKey = Array.from(mockStore.keys()).find((k) => k.startsWith('games/'));
+      const savedGame = gameKey ? mockStore.get(gameKey) : undefined;
+      expect(savedGame).toBeDefined();
+      expect(savedGame?.bookingStoragePath).toBe(`bookings/${uid}/booking_123456_abcd.pdf`);
+      expect('bookingConfirmationUrl' in (savedGame || {})).toBe(false);
+    });
+
+    it('uploadUserBanner, removeUserBanner, uploadSupportAttachment, uploadBookingConfirmation, and uploadVenuePhoto all route through D1 broker cleanly', async () => {
+      const uid = TARGET_ADMIN_UID;
+      mockAuthState.currentUser = {
+        uid,
+        email: TARGET_ADMIN_EMAIL,
+        emailVerified: true,
+        displayName: 'Khalid Alami',
+        photoURL: null,
+        getIdToken: vi.fn(async () => 'mock-admin-token')
+      };
+      _setTestAuthInstance(mockAuthState as any);
+      mockStore.set(`admins/${uid}`, { role: 'admin', active: true });
+      mockStore.set(`users/${uid}`, { uid, name: 'Khalid Alami', bannerUrl: '' });
+
+      const uploadedCategories: string[] = [];
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const headers = new Headers(init?.headers || {});
+        if (url === '/api/storage/upload') {
+          const cat = headers.get('X-Storage-Category') || '';
+          const targetId = headers.get('X-Storage-Target-Id') || '';
+          uploadedCategories.push(cat);
+          const pathByCat: Record<string, { storagePath: string; downloadUrl?: string }> = {
+            banner: {
+              storagePath: `users/${targetId}/banner_1_aa.jpg`,
+              downloadUrl: `/api/storage/public/users/${targetId}/banner_1_aa.jpg`
+            },
+            venue: {
+              storagePath: `venues/${targetId}/venue_1_bb.jpg`,
+              downloadUrl: `/api/storage/public/venues/${targetId}/venue_1_bb.jpg`
+            },
+            support: {
+              storagePath: `supportAttachments/${targetId}/support_1_cc.png`
+            },
+            booking: {
+              storagePath: `bookings/${targetId}/booking_1_dd.pdf`
+            }
+          };
+          const out = pathByCat[cat];
+          return new Response(JSON.stringify({ success: true, ...out }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        if (url === '/api/storage/delete') {
+          return new Response(JSON.stringify({ success: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        return new Response('{}', { status: 404 });
+      });
+
+      const imgFile = new File([VALID_JPEG_BYTES], 'photo.jpg', { type: 'image/jpeg' });
+      const pdfFile = new File([new TextEncoder().encode('%PDF-1.4\n')], 'booking.pdf', {
+        type: 'application/pdf'
+      });
+
+      const bannerUrl = await uploadUserBanner(imgFile, uid);
+      expect(bannerUrl).toBe(`/api/storage/public/users/${uid}/banner_1_aa.jpg`);
+      expect(mockStore.get(`users/${uid}`)?.bannerUrl).toBe(bannerUrl);
+
+      await removeUserBanner(uid);
+      expect(mockStore.get(`users/${uid}`)?.bannerUrl).toBe('');
+
+      const venueUrl = await uploadVenuePhoto(imgFile, 'venue-1');
+      expect(venueUrl).toBe('/api/storage/public/venues/venue-1/venue_1_bb.jpg');
+
+      const supportAtt = await uploadSupportAttachment(uid, imgFile);
+      expect(supportAtt.url).toBe(
+        `/api/storage/download?path=${encodeURIComponent(`supportAttachments/${uid}/support_1_cc.png`)}`
+      );
+
+      const bookingRes = await uploadBookingConfirmation(pdfFile, uid);
+      expect(bookingRes.storagePath).toBe(`bookings/${uid}/booking_1_dd.pdf`);
+      expect(bookingRes.downloadUrl).toBeUndefined();
+
+      expect(uploadedCategories).toEqual(['banner', 'venue', 'support', 'booking']);
     });
   });
 });

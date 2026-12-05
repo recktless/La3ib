@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useMemo, useRef } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { 
   Game, 
   GameParticipant,
@@ -35,8 +35,10 @@ import {
   EffectiveTheme,
   AdminGameEditInput,
   AdminProfileModerationInput,
+  AwardedUserBadge,
   isTicketUnreadByAdmin
 } from '../types';
+import { getBadgeDefinition, sanitizeBadgeReason } from '../config/badges';
 import { subscribeAllTickets } from '../lib/supportService';
 import { 
   CURRENT_USER, 
@@ -141,7 +143,11 @@ import {
   logAuthErrorSafely,
   mapFirebaseAuthError,
   ProfileInitializationError,
-  isProfileInitializationError
+  isProfileInitializationError,
+  fetchUserBadgesFromFirestore,
+  subscribeToUserBadges,
+  awardUserBadgeInFirestore,
+  revokeUserBadgeInFirestore
 } from '../lib/firebase';
 import type { User as FirebaseUser } from 'firebase/auth';
 import confetti from 'canvas-confetti';
@@ -293,6 +299,7 @@ interface AppContextType {
   // Daily Hosting Limit & Cooldown state
   hostingLimitRecord: HostingLimitRecord | null;
   serverTimeOffsetMs: number;
+  authoritativeNowMs: number;
   refreshServerTimeOffset: () => Promise<number>;
 
   // Actions
@@ -394,6 +401,13 @@ interface AppContextType {
   submitPlayerRating: (gameId: string, targetUserId: string, rating: number, sport?: SportType) => Promise<boolean>;
   getUserGameRatings: (gameId: string) => Promise<Record<string, number>>;
 
+  // Official Profile Badges System
+  userBadgesMap: Record<string, AwardedUserBadge[]>;
+  getUserBadges: (userId: string) => AwardedUserBadge[];
+  loadUserBadges: (userId: string, force?: boolean) => Promise<AwardedUserBadge[]>;
+  awardUserBadge: (targetUserId: string, badgeId: string, reason?: string) => Promise<AwardedUserBadge>;
+  revokeUserBadge: (targetUserId: string, badgeId: string, reason?: string) => Promise<void>;
+
   // Interactive Onboarding Tutorial
   isTutorialOpen: boolean;
   setIsTutorialOpen: (open: boolean) => void;
@@ -405,6 +419,43 @@ interface AppContextType {
   isNewlyRegistered: boolean;
   setIsNewlyRegistered: (val: boolean) => void;
   isTutorialPreview: boolean;
+}
+
+export const getOnboardingStorageKey = (uid: string): string => `la3ib_onboarding_${uid}_v1`;
+
+export function shouldAutoStartOnboarding(params: {
+  authStatus: AuthStatus;
+  firebaseUid?: string | null;
+  loadedProfileUid?: string | null;
+  currentUser: UserProfile | null;
+  needsProfileRecovery: boolean;
+  isAccountBanned: boolean;
+  authModalOpen: boolean;
+  evaluatedUid: string | null;
+  completedLocally: boolean;
+}): boolean {
+  const {
+    authStatus,
+    firebaseUid,
+    loadedProfileUid,
+    currentUser,
+    needsProfileRecovery,
+    isAccountBanned,
+    authModalOpen,
+    evaluatedUid,
+    completedLocally
+  } = params;
+
+  if (authStatus !== 'authenticated') return false;
+  if (!firebaseUid || firebaseUid === 'guest') return false;
+  if (loadedProfileUid !== firebaseUid) return false;
+  if (!currentUser || currentUser.id === 'guest') return false;
+  if ((currentUser.uid || currentUser.id) !== firebaseUid) return false;
+  if (needsProfileRecovery || isAccountBanned || authModalOpen) return false;
+  if (evaluatedUid === firebaseUid) return false;
+  if (completedLocally) return false;
+
+  return currentUser.onboardingCompleted === false;
 }
 
 const AppContext = createContext<AppContextType | undefined>(undefined);
@@ -463,12 +514,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const [currentUser, setCurrentUser] = useState<UserProfile>(GUEST_USER);
+  const [loadedProfileUid, setLoadedProfileUid] = useState<string | null>(null);
   const [needsProfileRecovery, setNeedsProfileRecovery] = useState<boolean>(false);
   const [profileRecoveryError, setProfileRecoveryError] = useState<string | null>(null);
   const [isTutorialOpen, setIsTutorialOpen] = useState(false);
   const [tutorialStep, setTutorialStep] = useState(0);
   const [isNewlyRegistered, setIsNewlyRegistered] = useState(false);
   const [isTutorialPreview, setIsTutorialPreview] = useState(false);
+  const authSyncSeqRef = useRef<number>(0);
+  const activeAuthUidRef = useRef<string | null>(null);
+  const evaluatedOnboardingUidRef = useRef<string | null>(null);
 
   const isAccountBanned = useMemo(() => {
     if (!currentUser || currentUser.id === 'guest') return false;
@@ -486,6 +541,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [firestoreHostingLimitRecord, setFirestoreHostingLimitRecord] = useState<HostingLimitRecord | null>(null);
   const [demoHostingLimitRecord, setDemoHostingLimitRecord] = useState<HostingLimitRecord | null>(null);
   const [serverTimeOffsetMs, setServerTimeOffsetMs] = useState<number>(0);
+  const [clockTickMs, setClockTickMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const timer = window.setInterval(() => {
+      setClockTickMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const authoritativeNowMs =
+    clockTickMs + (Number.isFinite(serverTimeOffsetMs) ? serverTimeOffsetMs : 0);
 
   const hostingLimitRecord =
     authStatus === 'authenticated' && !isDemoActive
@@ -495,6 +562,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const refreshServerTimeOffset = async (): Promise<number> => {
     const offset = await fetchAuthoritativeServerTimeOffset();
     setServerTimeOffsetMs(offset);
+    setClockTickMs(Date.now());
     return offset;
   };
 
@@ -1150,27 +1218,57 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Subscribe to real-time Firebase Auth state
   useEffect(() => {
     const unsubscribe = subscribeToAuthState(async (user) => {
+      const seq = ++authSyncSeqRef.current;
       if (user) {
+        const previousUid = activeAuthUidRef.current;
+        if (previousUid && previousUid !== user.uid) {
+          evaluatedOnboardingUidRef.current = null;
+          setIsTutorialOpen(false);
+          setIsTutorialPreview(false);
+          setTutorialStep(0);
+        }
+        activeAuthUidRef.current = user.uid;
+
+        if (!user.emailVerified && typeof user.reload === 'function') {
+          try {
+            await user.reload();
+          } catch {
+            // Non-fatal: continue with current auth snapshot
+          }
+          if (seq !== authSyncSeqRef.current) return;
+        }
         setFirebaseUser(user);
+        setLoadedProfileUid(prev => (prev === user.uid ? prev : null));
         try {
           const profile = await createOrFetchUserProfile(user);
+          if (seq !== authSyncSeqRef.current) return;
           setNeedsProfileRecovery(false);
           setProfileRecoveryError(null);
           setCurrentUser(profile);
+          setLoadedProfileUid(profile.uid || profile.id || user.uid);
           setAuthStatus('authenticated');
           setIsDemoActive(false);
         } catch (err) {
+          if (seq !== authSyncSeqRef.current) return;
           logAuthErrorSafely('auth_state_profile_init', err);
           setNeedsProfileRecovery(true);
           setProfileRecoveryError(mapFirebaseAuthError(err, language));
           setCurrentUser(buildPendingRecoveryUser(user));
+          setLoadedProfileUid(null);
           setAuthStatus('authenticated');
           setIsDemoActive(false);
         }
       } else {
+        activeAuthUidRef.current = null;
+        evaluatedOnboardingUidRef.current = null;
         setFirebaseUser(null);
+        setLoadedProfileUid(null);
         setNeedsProfileRecovery(false);
         setProfileRecoveryError(null);
+        setIsNewlyRegistered(false);
+        setIsTutorialOpen(false);
+        setIsTutorialPreview(false);
+        setTutorialStep(0);
         if (isDemoActive) {
           setAuthStatus('demo');
           setCurrentUser({ ...CURRENT_USER, isDemoUser: true, isAdmin: false });
@@ -1186,20 +1284,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const loginWithEmail = async (email: string, pass: string) => {
     const user = await loginWithEmailPassword(email, pass);
+    const seq = ++authSyncSeqRef.current;
+    if (activeAuthUidRef.current && activeAuthUidRef.current !== user.uid) {
+      evaluatedOnboardingUidRef.current = null;
+    }
+    activeAuthUidRef.current = user.uid;
     setIsDemoActive(false);
     setFirebaseUser(user);
+    setLoadedProfileUid(prev => (prev === user.uid ? prev : null));
     try {
       const profile = await createOrFetchUserProfile(user);
+      if (seq !== authSyncSeqRef.current) return;
       setNeedsProfileRecovery(false);
       setProfileRecoveryError(null);
       setCurrentUser(profile);
+      setLoadedProfileUid(profile.uid || profile.id || user.uid);
       setAuthStatus('authenticated');
     } catch (err) {
+      if (seq !== authSyncSeqRef.current) return;
       logAuthErrorSafely('login_profile_init', err);
       const profileErr = isProfileInitializationError(err) ? err : new ProfileInitializationError('public_profile', true);
       setNeedsProfileRecovery(true);
       setProfileRecoveryError(mapFirebaseAuthError(profileErr, language));
       setCurrentUser(buildPendingRecoveryUser(user));
+      setLoadedProfileUid(null);
       setAuthStatus('authenticated');
       throw profileErr;
     }
@@ -1222,28 +1330,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       throw authErr;
     }
 
+    const seq = ++authSyncSeqRef.current;
+    if (activeAuthUidRef.current && activeAuthUidRef.current !== user.uid) {
+      evaluatedOnboardingUidRef.current = null;
+    }
+    activeAuthUidRef.current = user.uid;
     setIsDemoActive(false);
     setFirebaseUser(user);
+    setLoadedProfileUid(prev => (prev === user.uid ? prev : null));
 
     try {
       const profile = await createOrFetchUserProfile(user, {
         name: cleanName,
         area: chosenArea
       });
+      if (seq !== authSyncSeqRef.current) return;
       setNeedsProfileRecovery(false);
       setProfileRecoveryError(null);
       setCurrentUser(profile);
+      setLoadedProfileUid(profile.uid || profile.id || user.uid);
       setAuthStatus('authenticated');
-      setIsNewlyRegistered(true);
-      try {
-        sessionStorage.setItem('la3ib_just_registered', user.uid);
-      } catch {}
+      if (profile.onboardingCompleted === false) {
+        setIsNewlyRegistered(true);
+      }
     } catch (err) {
+      if (seq !== authSyncSeqRef.current) return;
       logAuthErrorSafely('register_profile_init', err);
       const profileErr = isProfileInitializationError(err) ? err : new ProfileInitializationError('public_profile', true);
       setNeedsProfileRecovery(true);
       setProfileRecoveryError(mapFirebaseAuthError(profileErr, language));
       setCurrentUser(buildPendingRecoveryUser(user));
+      setLoadedProfileUid(null);
       setAuthStatus('authenticated');
       throw profileErr;
     }
@@ -1251,20 +1368,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const loginWithGoogleAuth = async () => {
     const user = await loginWithGoogle();
+    const seq = ++authSyncSeqRef.current;
+    if (activeAuthUidRef.current && activeAuthUidRef.current !== user.uid) {
+      evaluatedOnboardingUidRef.current = null;
+    }
+    activeAuthUidRef.current = user.uid;
     setIsDemoActive(false);
     setFirebaseUser(user);
+    setLoadedProfileUid(prev => (prev === user.uid ? prev : null));
     try {
       const profile = await createOrFetchUserProfile(user);
+      if (seq !== authSyncSeqRef.current) return;
       setNeedsProfileRecovery(false);
       setProfileRecoveryError(null);
       setCurrentUser(profile);
+      setLoadedProfileUid(profile.uid || profile.id || user.uid);
       setAuthStatus('authenticated');
+      if (profile.onboardingCompleted === false) {
+        setIsNewlyRegistered(true);
+      }
     } catch (err) {
+      if (seq !== authSyncSeqRef.current) return;
       logAuthErrorSafely('google_profile_init', err);
       const profileErr = isProfileInitializationError(err) ? err : new ProfileInitializationError('public_profile', true);
       setNeedsProfileRecovery(true);
       setProfileRecoveryError(mapFirebaseAuthError(profileErr, language));
       setCurrentUser(buildPendingRecoveryUser(user));
+      setLoadedProfileUid(null);
       setAuthStatus('authenticated');
       throw profileErr;
     }
@@ -1274,41 +1404,50 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!firebaseUser) {
       throw new ProfileInitializationError('unknown', false);
     }
+    const seq = ++authSyncSeqRef.current;
     setProfileRecoveryError(null);
     try {
       const profile = await createOrFetchUserProfile(firebaseUser, {
         ...(info?.name?.trim() ? { name: info.name.trim() } : {}),
         ...(info?.area ? { area: info.area } : {})
       });
+      if (seq !== authSyncSeqRef.current) return;
       setNeedsProfileRecovery(false);
       setProfileRecoveryError(null);
       setCurrentUser(profile);
+      setLoadedProfileUid(profile.uid || profile.id || firebaseUser.uid);
       setAuthStatus('authenticated');
-      if (!profile.onboardingCompleted) {
+      if (profile.onboardingCompleted === false) {
         setIsNewlyRegistered(true);
-        try {
-          sessionStorage.setItem('la3ib_just_registered', firebaseUser.uid);
-        } catch {}
       }
     } catch (err) {
+      if (seq !== authSyncSeqRef.current) return;
       logAuthErrorSafely('profile_recovery', err);
       const profileErr = isProfileInitializationError(err) ? err : new ProfileInitializationError('public_profile', true);
       setNeedsProfileRecovery(true);
       setProfileRecoveryError(mapFirebaseAuthError(profileErr, language));
+      setLoadedProfileUid(null);
       throw profileErr;
     }
   };
 
-  const completeTutorial = async () => {
+  const completeTutorial = useCallback(async () => {
     setIsTutorialOpen(false);
     if (isTutorialPreview) {
       setIsTutorialPreview(false);
       return;
     }
-    const uid = currentUser?.uid || currentUser?.id;
+    const uid = firebaseUser?.uid || (currentUser?.id !== 'guest' ? (currentUser?.uid || currentUser?.id) : null);
     if (uid && uid !== 'guest') {
+      evaluatedOnboardingUidRef.current = uid;
+      setIsNewlyRegistered(false);
+      setCurrentUser(prev =>
+        prev && (prev.uid === uid || prev.id === uid)
+          ? { ...prev, onboardingCompleted: true, onboardingVersion: 1 }
+          : prev
+      );
       try {
-        localStorage.setItem(`la3ib_onboarding_${uid}_v1`, 'true');
+        localStorage.setItem(getOnboardingStorageKey(uid), 'true');
         sessionStorage.removeItem('la3ib_just_registered');
       } catch {}
       if (isFirebaseConfigured && authStatus === 'authenticated') {
@@ -1322,65 +1461,129 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
     }
-  };
+  }, [isTutorialPreview, firebaseUser?.uid, currentUser?.uid, currentUser?.id, authStatus]);
 
-  const skipTutorial = async () => {
+  const skipTutorial = useCallback(async () => {
     setIsTutorialOpen(false);
     if (isTutorialPreview) {
       setIsTutorialPreview(false);
       return;
     }
     await completeTutorial();
-  };
+  }, [isTutorialPreview, completeTutorial]);
 
-  const startTutorial = (isPreview?: boolean) => {
+  const startTutorial = useCallback((isPreview?: boolean) => {
     setIsTutorialPreview(Boolean(isPreview));
     setTutorialStep(0);
     setIsTutorialOpen(true);
-  };
+  }, []);
 
-  // Trigger tutorial automatically ONCE for newly registered users after app is ready
+  // Trigger tutorial automatically ONCE per onboarding session after Firebase Auth and Firestore profile fully load
   useEffect(() => {
-    if (authStatus === 'authenticated' && !needsProfileRecovery && currentUser && currentUser.id && currentUser.id !== 'guest') {
-      const uid = currentUser.uid || currentUser.id;
-      let isCompleted = false;
-      try {
-        isCompleted = localStorage.getItem(`la3ib_onboarding_${uid}_v1`) === 'true';
-      } catch {}
-      if (!isCompleted && currentUser.onboardingCompleted) {
-        isCompleted = true;
-      }
-      const justRegistered = isNewlyRegistered || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('la3ib_just_registered') === uid);
-      if (justRegistered && !isCompleted && !isTutorialOpen) {
-        setIsNewlyRegistered(false);
-        try {
-          sessionStorage.removeItem('la3ib_just_registered');
-        } catch {}
-        const timer = setTimeout(() => {
-          setIsTutorialOpen(true);
-          setTutorialStep(0);
-        }, 500);
-        return () => clearTimeout(timer);
-      }
+    const uid = firebaseUser?.uid || null;
+    if (
+      authStatus !== 'authenticated' ||
+      !uid ||
+      uid === 'guest' ||
+      loadedProfileUid !== uid ||
+      needsProfileRecovery ||
+      isAccountBanned ||
+      authModalOpen ||
+      !currentUser ||
+      currentUser.id === 'guest' ||
+      (currentUser.uid || currentUser.id) !== uid
+    ) {
+      return;
     }
-  }, [authStatus, needsProfileRecovery, currentUser, isNewlyRegistered, isTutorialOpen]);
+
+    if (evaluatedOnboardingUidRef.current === uid) {
+      return;
+    }
+
+    const storageKey = getOnboardingStorageKey(uid);
+    let completedLocally = false;
+    try {
+      completedLocally = localStorage.getItem(storageKey) === 'true';
+    } catch {}
+
+    const shouldStart = shouldAutoStartOnboarding({
+      authStatus,
+      firebaseUid: uid,
+      loadedProfileUid,
+      currentUser,
+      needsProfileRecovery,
+      isAccountBanned,
+      authModalOpen,
+      evaluatedUid: evaluatedOnboardingUidRef.current,
+      completedLocally
+    });
+
+    // Lock evaluation for this UID in the current authenticated session so React re-renders never re-trigger it
+    evaluatedOnboardingUidRef.current = uid;
+    setIsNewlyRegistered(false);
+    try {
+      sessionStorage.removeItem('la3ib_just_registered');
+    } catch {}
+
+    if (shouldStart) {
+      setActiveTab('home');
+      startTutorial();
+      return;
+    }
+
+    // Keep localStorage and Firestore consistent if one side already recorded completion
+    if (currentUser.onboardingCompleted === true && !completedLocally) {
+      try {
+        localStorage.setItem(storageKey, 'true');
+      } catch {}
+    } else if (completedLocally && currentUser.onboardingCompleted === false && isFirebaseConfigured) {
+      setCurrentUser(prev =>
+        prev && (prev.uid === uid || prev.id === uid)
+          ? { ...prev, onboardingCompleted: true, onboardingVersion: 1 }
+          : prev
+      );
+      updateUserProfileInFirestore(uid, {
+        onboardingCompleted: true,
+        onboardingVersion: 1
+      }).catch((err) => {
+        console.warn('[Tutorial] Background onboarding sync failed:', err);
+      });
+    }
+  }, [
+    authStatus,
+    firebaseUser?.uid,
+    loadedProfileUid,
+    needsProfileRecovery,
+    isAccountBanned,
+    authModalOpen,
+    currentUser,
+    startTutorial
+  ]);
 
   const logout = async () => {
+    authSyncSeqRef.current += 1;
+    activeAuthUidRef.current = null;
+    evaluatedOnboardingUidRef.current = null;
     setIsDemoActive(false);
     try {
       sessionStorage.removeItem('la3ib_open_admin_modal');
+      sessionStorage.removeItem('la3ib_just_registered');
     } catch {}
     if (firebaseUser) {
       await logoutUser();
     }
     // Complete teardown of all user-specific state to prevent any stale state leak between accounts
     setFirebaseUser(null);
+    setLoadedProfileUid(null);
     setNeedsProfileRecovery(false);
     setProfileRecoveryError(null);
     setAuthStatus('unauthenticated');
     setCurrentUser(GUEST_USER);
     setAdminModalOpen(false);
+    setIsNewlyRegistered(false);
     setIsTutorialOpen(false);
+    setIsTutorialPreview(false);
+    setTutorialStep(0);
     setFirestoreFollowingIds(new Set());
     setFirestoreFriendIds(new Set());
     setFirestoreFriendsList([]);
@@ -1535,6 +1738,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [firestoreReports, setFirestoreReports] = useState<ReportDocument[]>([]);
   const [isModerationLoading, setIsModerationLoading] = useState<boolean>(false);
   const [moderationLogs, setModerationLogs] = useState<ModerationLogEntry[]>([]);
+  const [userBadgesMap, setUserBadgesMap] = useState<Record<string, AwardedUserBadge[]>>({});
+  const loadedBadgeUsersRef = useRef<Set<string>>(new Set());
+
+  // Subscribe to current authenticated user's official badges in real time
+  useEffect(() => {
+    const uid = firebaseUser?.uid;
+    if (authStatus !== 'authenticated' || isDemoActive || !uid || !isFirebaseConfigured) {
+      return;
+    }
+
+    const unsubscribeBadges = subscribeToUserBadges(
+      uid,
+      (badges) => {
+        loadedBadgeUsersRef.current.add(uid);
+        setUserBadgesMap(prev => ({ ...prev, [uid]: badges }));
+      },
+      (err) => {
+        console.warn('[AppContext] Current user badges listener notice:', err);
+      }
+    );
+
+    return () => {
+      unsubscribeBadges();
+    };
+  }, [authStatus, isDemoActive, firebaseUser?.uid]);
 
   // Real-time listener for moderation queue when user is an authorized admin
   useEffect(() => {
@@ -1699,12 +1927,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Real-time unread support tickets count for authorized administrators
   useEffect(() => {
-    const userEmail = (firebaseUser?.email || '').toLowerCase().trim();
     const isStaff = Boolean(
       firebaseUser &&
+      firebaseUser.emailVerified &&
       authStatus === 'authenticated' &&
       !currentUser.isDemoUser &&
-      (userEmail === 'khalidalami5555@gmail.com' || currentUser.isAdmin)
+      currentUser.isAdmin
     );
 
     if (!isStaff) {
@@ -1725,7 +1953,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => {
       unsubscribe();
     };
-  }, [authStatus, currentUser.isAdmin, currentUser.isDemoUser, currentUser.email, firebaseUser?.email]);
+  }, [authStatus, currentUser.isAdmin, currentUser.isDemoUser, firebaseUser?.uid, firebaseUser?.emailVerified]);
 
   // Pending game invitation state (for direct URLs /game/:gameId or ?game=:gameId)
   const [pendingInviteGameId, setPendingInviteGameId] = useState<string | null>(() => {
@@ -3788,12 +4016,187 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
+  const userBadgesMapRef = useRef(userBadgesMap);
+  userBadgesMapRef.current = userBadgesMap;
+
+  const getUserBadges = useCallback((userId: string): AwardedUserBadge[] => {
+    if (!userId) return [];
+    if (userBadgesMap[userId]) return userBadgesMap[userId];
+    if (userId === currentUser.id || userId === currentUser.uid) {
+      return currentUser.badges || [];
+    }
+    const matched = players.find(p => p.id === userId || p.uid === userId);
+    return matched?.badges || [];
+  }, [userBadgesMap, currentUser.id, currentUser.uid, currentUser.badges, players]);
+
+  const loadUserBadges = useCallback(async (userId: string, force = false): Promise<AwardedUserBadge[]> => {
+    if (!userId) return [];
+    if (!force && loadedBadgeUsersRef.current.has(userId)) {
+      return userBadgesMapRef.current[userId] || [];
+    }
+
+    if (authStatus === 'authenticated' && !isDemoActive && isFirebaseConfigured) {
+      const badges = await fetchUserBadgesFromFirestore(userId);
+      loadedBadgeUsersRef.current.add(userId);
+      setUserBadgesMap(prev => ({ ...prev, [userId]: badges }));
+      return badges;
+    }
+
+    return userBadgesMapRef.current[userId] || [];
+  }, [authStatus, isDemoActive]);
+
+  const awardUserBadge = async (
+    targetUserId: string,
+    badgeId: string,
+    reason?: string
+  ): Promise<AwardedUserBadge> => {
+    if (!currentUser.isAdmin) {
+      throw new Error(language === 'ar' ? 'غير مصرح: صلاحيات المسؤول مطلوبة' : 'Unauthorized: Administrator privileges required');
+    }
+
+    if (authStatus === 'authenticated' && !isDemoActive && isFirebaseConfigured) {
+      const createdBadge = await awardUserBadgeInFirestore(
+        { targetUserId, badgeId, reason },
+        currentUser.name
+      );
+      loadedBadgeUsersRef.current.add(targetUserId);
+      setUserBadgesMap(prev => {
+        const existing = prev[targetUserId] || [];
+        const filtered = existing.filter(b => b.badgeId !== createdBadge.badgeId);
+        return { ...prev, [targetUserId]: [createdBadge, ...filtered] };
+      });
+      const updatedLogs = await fetchModerationLogsFromFirestore(50);
+      setModerationLogs(updatedLogs);
+      return createdBadge;
+    }
+
+    if (isDemoActive && currentUser.isAdmin) {
+      const badgeDef = getBadgeDefinition(badgeId);
+      if (!badgeDef) {
+        throw new Error(`Unknown or unsupported badge ID: ${badgeId}`);
+      }
+      const existing = userBadgesMap[targetUserId] || [];
+      if (existing.some(b => b.badgeId === badgeDef.id)) {
+        throw new Error(`Duplicate award blocked: user already holds the "${badgeDef.name}" badge.`);
+      }
+      const cleanReason = sanitizeBadgeReason(reason);
+      const nowISO = new Date().toISOString();
+      const adminUid = currentUser.uid || currentUser.id || 'admin-demo';
+      const newBadge: AwardedUserBadge = {
+        id: badgeDef.id,
+        badgeId: badgeDef.id,
+        userId: targetUserId,
+        name: badgeDef.name,
+        nameAr: badgeDef.nameAr,
+        description: badgeDef.description,
+        descriptionAr: badgeDef.descriptionAr,
+        iconUrl: badgeDef.iconUrl,
+        category: badgeDef.category,
+        awardedAt: nowISO,
+        awardedAtISO: nowISO,
+        awardedByUid: adminUid,
+        awardedByName: currentUser.name,
+        ...(cleanReason ? { reason: cleanReason } : {})
+      };
+      loadedBadgeUsersRef.current.add(targetUserId);
+      setUserBadgesMap(prev => ({
+        ...prev,
+        [targetUserId]: [newBadge, ...(prev[targetUserId] || [])]
+      }));
+      setModerationLogs(prev => [
+        {
+          id: `log-badge-${Date.now()}`,
+          moderatorId: adminUid,
+          action: 'award_badge',
+          targetType: 'user',
+          targetId: targetUserId,
+          reason: cleanReason || `Awarded "${badgeDef.name}" badge after review`,
+          details: JSON.stringify({
+            badgeId: badgeDef.id,
+            badgeName: badgeDef.name,
+            category: badgeDef.category,
+            awardedByUid: adminUid,
+            awardedByName: currentUser.name,
+            awardedAtISO: nowISO
+          }),
+          modifiedFields: ['badges', badgeDef.id],
+          createdAt: nowISO,
+          createdAtISO: nowISO
+        },
+        ...prev
+      ]);
+      return newBadge;
+    }
+
+    throw new Error(language === 'ar' ? 'غير مصرح: صلاحيات المسؤول مطلوبة' : 'Unauthorized: Administrator privileges required');
+  };
+
+  const revokeUserBadge = async (
+    targetUserId: string,
+    badgeId: string,
+    reason?: string
+  ): Promise<void> => {
+    if (!currentUser.isAdmin) {
+      throw new Error(language === 'ar' ? 'غير مصرح: صلاحيات المسؤول مطلوبة' : 'Unauthorized: Administrator privileges required');
+    }
+
+    if (authStatus === 'authenticated' && !isDemoActive && isFirebaseConfigured) {
+      await revokeUserBadgeInFirestore({ targetUserId, badgeId, reason });
+      loadedBadgeUsersRef.current.add(targetUserId);
+      setUserBadgesMap(prev => {
+        const existing = prev[targetUserId] || [];
+        return { ...prev, [targetUserId]: existing.filter(b => b.badgeId !== badgeId) };
+      });
+      const updatedLogs = await fetchModerationLogsFromFirestore(50);
+      setModerationLogs(updatedLogs);
+      return;
+    }
+
+    if (isDemoActive && currentUser.isAdmin) {
+      const existing = userBadgesMap[targetUserId] || [];
+      const targetBadge = existing.find(b => b.badgeId === badgeId);
+      if (!targetBadge) {
+        throw new Error('This badge is not currently awarded to the selected user.');
+      }
+      const cleanReason = sanitizeBadgeReason(reason);
+      const nowISO = new Date().toISOString();
+      const adminUid = currentUser.uid || currentUser.id || 'admin-demo';
+      setUserBadgesMap(prev => ({
+        ...prev,
+        [targetUserId]: (prev[targetUserId] || []).filter(b => b.badgeId !== badgeId)
+      }));
+      setModerationLogs(prev => [
+        {
+          id: `log-badge-revoke-${Date.now()}`,
+          moderatorId: adminUid,
+          action: 'revoke_badge',
+          targetType: 'user',
+          targetId: targetUserId,
+          reason: cleanReason || `Revoked "${targetBadge.name}" badge`,
+          details: JSON.stringify({
+            badgeId,
+            badgeName: targetBadge.name,
+            revokedByUid: adminUid,
+            revokedAtISO: nowISO
+          }),
+          modifiedFields: ['badges', badgeId],
+          createdAt: nowISO,
+          createdAtISO: nowISO
+        },
+        ...prev
+      ]);
+      return;
+    }
+
+    throw new Error(language === 'ar' ? 'غير مصرح: صلاحيات المسؤول مطلوبة' : 'Unauthorized: Administrator privileges required');
+  };
+
   const updateCurrentUserProfile = async (updates: Partial<UserProfile>) => {
     if (isAccountBanned) {
       throw new Error('Your account is currently suspended and restricted from updating profile details.');
     }
     // Strip privileged fields that cannot be self-assigned by a normal user
-    const { isAdmin: _omitAdmin, role: _omitRole, canOrganize: _omitOrganize, ...safeUpdates } = updates as any;
+    const { isAdmin: _omitAdmin, role: _omitRole, canOrganize: _omitOrganize, badges: _omitBadges, ...safeUpdates } = updates as any;
     setCurrentUser(prev => {
       const next = { ...prev, ...safeUpdates, isAdmin: prev.isAdmin };
       if (authStatus !== 'authenticated' || isDemoActive) {
@@ -4405,6 +4808,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         unreadSupportTicketsCount,
         hostingLimitRecord,
         serverTimeOffsetMs,
+        authoritativeNowMs,
         refreshServerTimeOffset,
         bookCourtViaLi3ib,
         postBookingAsGame,
@@ -4502,7 +4906,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         adminEditGame,
         adminModeratePlayerProfile,
         pendingInviteGameId,
-        setPendingInviteGameId
+        setPendingInviteGameId,
+        userBadgesMap,
+        getUserBadges,
+        loadUserBadges,
+        awardUserBadge,
+        revokeUserBadge
       }}
     >
       {children}

@@ -73,7 +73,7 @@ export function isAdminRegistryRecordActive(
   emailVerified: boolean
 ): boolean {
   if (!emailVerified || !expectedUid || !record) return false;
-  if (record.uid !== expectedUid) return false;
+  if (record.uid !== undefined && record.uid !== expectedUid) return false;
   if (record.role !== 'admin') return false;
   if (record.active !== true) return false;
   if (record.revokedAt !== undefined && record.revokedAt !== null && record.revokedAt !== '') {

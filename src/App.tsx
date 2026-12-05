@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import { AppProvider, useApp } from './context/AppContext';
 import { Header } from './components/Header';
 import { Sidebar } from './components/Sidebar';
@@ -33,26 +33,12 @@ import { NotificationsModal } from './components/NotificationsModal';
 import { PlayerProfileModal } from './components/PlayerProfileModal';
 import { OnboardingTutorial } from './components/OnboardingTutorial';
 import { LogIn, Ban, AlertCircle, X, LifeBuoy } from 'lucide-react';
-import { 
-  COMING_SOON_MODE, 
-  ADMIN_BYPASS_STORAGE_KEY, 
-  AdminAuthState,
-  getStoredAdminToken,
-  setStoredAdminToken, 
-  clearStoredAdminToken,
-  isTokenLocallyExpired,
-  validateAdminSessionWithServer,
-  logoutAdminSession
-} from './config/launchMode';
-import { ComingSoonPage } from './components/coming-soon/ComingSoonPage';
-import { AdminBypassBanner } from './components/coming-soon/AdminBypassBanner';
 
-export const AppContent: React.FC<{ onReturnToComingSoon?: () => void }> = ({ onReturnToComingSoon }) => {
+export const AppContent: React.FC = () => {
   const { 
     activeTab, 
     language, 
     authStatus, 
-    firebaseUser,
     setAuthModalOpen, 
     setAuthModalMode, 
     isAccountBanned,
@@ -216,14 +202,6 @@ export const AppContent: React.FC<{ onReturnToComingSoon?: () => void }> = ({ on
           </aside>
         )}
 
-        {/* Pre-launch Preview Top Banner (with Return to Coming Soon action) */}
-        {COMING_SOON_MODE && onReturnToComingSoon && (
-          <AdminBypassBanner
-            onReturnToComingSoon={onReturnToComingSoon}
-            adminEmail={firebaseUser?.email || undefined}
-          />
-        )}
-
         {/* Top Universal App Header */}
         <Header />
 
@@ -346,88 +324,9 @@ export const AppContent: React.FC<{ onReturnToComingSoon?: () => void }> = ({ on
 };
 
 export default function App() {
-  const [adminAuthState, setAdminAuthState] = useState<AdminAuthState>(() => {
-    if (!COMING_SOON_MODE) return 'authenticated';
-    try {
-      const stored = getStoredAdminToken();
-      if (!stored) return 'unauthenticated';
-      if (isTokenLocallyExpired(stored)) {
-        clearStoredAdminToken();
-        return 'unauthenticated';
-      }
-      return 'checking';
-    } catch {
-      return 'unauthenticated';
-    }
-  });
-
-  const validationEpochRef = useRef(0);
-
-  // Validate stored website access session on initial load if in 'checking' state
-  useEffect(() => {
-    if (!COMING_SOON_MODE || adminAuthState !== 'checking') return;
-
-    const currentEpoch = ++validationEpochRef.current;
-    const token = getStoredAdminToken();
-
-    if (!token) {
-      setAdminAuthState('unauthenticated');
-      return;
-    }
-
-    validateAdminSessionWithServer(token)
-      .then((res) => {
-        // Prevent older asynchronous check from overwriting newer login
-        if (validationEpochRef.current !== currentEpoch) return;
-
-        if (res.status === 'valid') {
-          setAdminAuthState('authenticated');
-        } else if (res.status === 'invalid') {
-          clearStoredAdminToken();
-          setAdminAuthState('unauthenticated');
-        } else {
-          // Indeterminate (network offline / proxy restart / HTML fallback):
-          // Maintain existing session without logging out
-          setAdminAuthState('authenticated');
-        }
-      })
-      .catch(() => {
-        if (validationEpochRef.current !== currentEpoch) return;
-        setAdminAuthState('authenticated');
-      });
-  }, [adminAuthState]);
-
-  const handleBypassSuccess = (token: string) => {
-    // Invalidate any older in-flight validation requests
-    validationEpochRef.current += 1;
-    try {
-      setStoredAdminToken(token);
-    } catch {}
-    setAdminAuthState('authenticated');
-  };
-
-  const handleReturnToComingSoon = async () => {
-    validationEpochRef.current += 1;
-    try {
-      await logoutAdminSession();
-    } catch {}
-    setAdminAuthState('unauthenticated');
-  };
-
-  // 1. Loading / verifying existing session on initial visit
-  if (COMING_SOON_MODE && adminAuthState === 'checking') {
-    return <BrandedLoader mode="fullscreen" />;
-  }
-
-  // 2. Unauthenticated pre-launch visitors see the Coming Soon landing page
-  if (COMING_SOON_MODE && adminAuthState === 'unauthenticated') {
-    return <ComingSoonPage onBypassSuccess={handleBypassSuccess} />;
-  }
-
-  // 3. Full application rendered for authorized visitors or post-launch
   return (
     <AppProvider>
-      <AppContent onReturnToComingSoon={handleReturnToComingSoon} />
+      <AppContent />
     </AppProvider>
   );
 }

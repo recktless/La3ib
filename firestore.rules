@@ -37,9 +37,12 @@ service cloud.firestore {
         ? get(/databases/$(database)/documents/admins/$(request.auth.uid)).data
         : null;
       return adminData != null
+        && (!('uid' in adminData) || adminData.uid == request.auth.uid)
+        && ('role' in adminData)
         && adminData.role == 'admin'
+        && ('active' in adminData)
         && adminData.active == true
-        && (!('revokedAt' in adminData) || adminData.revokedAt == null);
+        && (!('revokedAt' in adminData) || adminData.revokedAt == null || adminData.revokedAt == '');
     }
 
     function isAuthAccountDeleted() {
@@ -261,6 +264,24 @@ service cloud.firestore {
         && (!('avatar' in data) || isSafePublicAvatarValue(data.avatar))
         && (!('photoURL' in data) || isSafePublicAvatarValue(data.photoURL))
         && (!('bannerUrl' in data) || isSafePublicBannerValue(data.bannerUrl));
+    }
+
+    function isValidPublicUserUpdatePrivacyAndMedia(data, changedKeys) {
+      let hasPriv = ('privacy' in data) && data.privacy is map;
+      let privHideAge = hasPriv && ('showAge' in data.privacy) && data.privacy.showAge == false;
+      let privPrivate = hasPriv && ('isPrivateProfile' in data.privacy) && data.privacy.isPrivateProfile == true;
+      return (!changedKeys.hasAny(['privacy']) || !hasPriv || data.privacy.keys().hasOnly(['showAge', 'allowDirectInvites', 'isPrivateProfile']))
+        && (!changedKeys.hasAny(['privacy', 'age']) || !privHideAge || !('age' in data) || data.age == null)
+        && (!changedKeys.hasAny(['privacy', 'age', 'bio', 'favoriteSports', 'skills']) || !privPrivate || (
+          (!('age' in data) || data.age == null)
+          && (!('bio' in data) || data.bio == null || data.bio == '')
+          && (!('favoriteSports' in data) || data.favoriteSports == null || (data.favoriteSports is list && data.favoriteSports.size() == 0))
+          && (!('skills' in data) || data.skills == null || (data.skills is map && data.skills.size() == 0))
+        ))
+        && (!changedKeys.hasAny(['age']) || !('age' in data) || data.age == null || (data.age is int && data.age >= 10 && data.age <= 99))
+        && (!changedKeys.hasAny(['avatar']) || !('avatar' in data) || isSafePublicAvatarValue(data.avatar))
+        && (!changedKeys.hasAny(['photoURL']) || !('photoURL' in data) || isSafePublicAvatarValue(data.photoURL))
+        && (!changedKeys.hasAny(['bannerUrl']) || !('bannerUrl' in data) || isSafePublicBannerValue(data.bannerUrl));
     }
 
     function isValidPrivateAccountDoc(data, userId) {
@@ -560,9 +581,9 @@ service cloud.firestore {
             'hostingRestrictionExpiresAt', 'hostingRestrictionExpiresAtTs',
             'gamesPlayed', 'gamesHosted', 'mvpCount', 'rating', 'ratingAverage', 'ratingCount', 'ratingSum',
             'followerCount', 'followingCount', 'friendCount', 'lastRatingId', 'lastSocialTargetId',
-            'email', 'phone', 'showPhone'
+            'email', 'phone', 'showPhone', 'badges'
           ])
-          && isValidPublicUserPrivacyAndMedia(request.resource.data)
+          && isValidPublicUserUpdatePrivacyAndMedia(request.resource.data, changedKeys)
         ) || (
           isValidRatingAggregateUpdate(userId)
         ) || (
@@ -625,6 +646,61 @@ service cloud.firestore {
         );
         allow create, update: if isOwner(userId) && isActiveUser() && isValidProfileDetailsDoc(request.resource.data, userId);
         allow delete: if isAdmin() || isOwner(userId);
+      }
+
+      // Official Admin-Awarded User Badges (/users/{userId}/badges/{badgeId})
+      match /badges/{badgeId} {
+        function isSafeBadgeIconUrl(url) {
+          return url is string
+            && url.size() > 0
+            && url.size() <= 500
+            && !url.matches('.*\\.\\..*')
+            && !url.matches('(?i)^\\s*(javascript:|data:|vbscript:|blob:).*')
+            && (
+              url.matches('^/assets/[a-zA-Z0-9_\\-/.]+\\.(png|jpg|jpeg|webp|svg)$')
+              || url.matches('^https://(www\\.)?la3ibkw\\.com/assets/[a-zA-Z0-9_\\-/.]+\\.(png|jpg|jpeg|webp|svg)$')
+              || isSafePublicMediaUrl(url)
+            );
+        }
+
+        function isValidUserBadgeDoc(data, targetUid, targetBadgeId) {
+          return data.keys().hasAll([
+              'id', 'badgeId', 'userId', 'name', 'description',
+              'iconUrl', 'category', 'awardedAtISO', 'awardedByUid'
+            ])
+            && data.keys().hasOnly([
+              'id', 'badgeId', 'userId', 'name', 'nameAr', 'description', 'descriptionAr',
+              'iconUrl', 'category', 'awardedAt', 'awardedAtISO', 'awardedByUid', 'awardedByName', 'reason'
+            ])
+            && data.id == targetBadgeId
+            && data.badgeId == targetBadgeId
+            && data.userId == targetUid
+            && data.name is string && data.name.size() > 0 && data.name.size() <= 100
+            && (!('nameAr' in data) || data.nameAr == null || (data.nameAr is string && data.nameAr.size() <= 100))
+            && data.description is string && data.description.size() > 0 && data.description.size() <= 500
+            && (!('descriptionAr' in data) || data.descriptionAr == null || (data.descriptionAr is string && data.descriptionAr.size() <= 500))
+            && isSafeBadgeIconUrl(data.iconUrl)
+            && data.category is string && data.category.size() > 0 && data.category.size() <= 64
+            && data.awardedAtISO is string && data.awardedAtISO.size() > 0 && data.awardedAtISO.size() <= 64
+            && (!('awardedAt' in data) || data.awardedAt == null || (data.awardedAt is string && data.awardedAt.size() <= 64))
+            && data.awardedByUid is string && data.awardedByUid == request.auth.uid
+            && (!('awardedByName' in data) || data.awardedByName == null || (data.awardedByName is string && data.awardedByName.size() <= 100))
+            && (!('reason' in data) || data.reason == null || (data.reason is string && data.reason.size() <= 300));
+        }
+
+        allow read: if isSignedIn() && (isAdmin() || !isAuthAccountDeleted());
+        allow create: if isAdmin()
+          && isValidId(badgeId)
+          && badgeId.size() <= 64
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidUserBadgeDoc(request.resource.data, userId, badgeId);
+        allow update: if isAdmin()
+          && isValidId(badgeId)
+          && badgeId.size() <= 64
+          && isValidUserBadgeDoc(request.resource.data, userId, badgeId)
+          && request.resource.data.awardedByUid == resource.data.awardedByUid
+          && request.resource.data.awardedAtISO == resource.data.awardedAtISO;
+        allow delete: if isAdmin();
       }
 
       // Following Subcollection (/users/{userId}/following/{targetUserId})
@@ -844,8 +920,7 @@ service cloud.firestore {
           && !(request.auth.uid in oldIds)
           && nextIds.hasAll(oldIds)
           && nextIds.size() == oldIds.size() + 1
-          && request.resource.data.status == expectedStatusForCount(nextCount, maxP)
-          && existsAfter(/databases/$(database)/documents/games/$(gameId)/participants/$(request.auth.uid));
+          && request.resource.data.status == expectedStatusForCount(nextCount, maxP);
       }
 
       function isValidGameLeaveParticipantRemoval() {
@@ -887,10 +962,15 @@ service cloud.firestore {
           ))
           && (!scheduleChanged || (
             isValidScheduleStrings(request.resource.data.date, request.resource.data.startTime, request.resource.data.endTime)
-            && ('endAt' in request.resource.data)
-            && request.resource.data.endAt is timestamp
-            && request.resource.data.endAt == computeKuwaitGameEndAt(request.resource.data.date, request.resource.data.startTime, request.resource.data.endTime)
-            && request.resource.data.endAt > request.time
+            && (
+              ('endAt' in request.resource.data && request.resource.data.endAt != null)
+                ? (
+                  request.resource.data.endAt is timestamp
+                  && request.resource.data.endAt == computeKuwaitGameEndAt(request.resource.data.date, request.resource.data.startTime, request.resource.data.endTime)
+                  && request.resource.data.endAt > request.time
+                )
+                : computeKuwaitGameEndAt(request.resource.data.date, request.resource.data.startTime, request.resource.data.endTime) > request.time
+            )
           ))
           && (!diffKeys.hasAny(['title']) || (request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 150))
           && (!diffKeys.hasAny(['sport']) || request.resource.data.sport in ['Football', 'Padel', 'Basketball', 'Volleyball', 'Tennis', 'Badminton', 'Other'])
@@ -916,7 +996,7 @@ service cloud.firestore {
           && isGameActionable(resource.data)
           && !diffKeys.hasAny(['organizerId', 'moderated', 'participants', 'participantIds', 'currentPlayers', 'createdAt'])
           && (!diffKeys.hasAny(['status']) || request.resource.data.status in ['Open', 'Almost Full', 'Full', 'Cancelled'])
-          && !('bookingConfirmationUrl' in request.resource.data)
+          && (!('bookingConfirmationUrl' in request.resource.data) || request.resource.data.bookingConfirmationUrl == null)
           && (!diffKeys.hasAny(['bookingStoragePath']) || request.resource.data.bookingStoragePath == null || request.resource.data.bookingStoragePath == '' || isValidBookingStoragePathForUser(request.resource.data.bookingStoragePath, request.auth.uid))
           && isValidOrganizerGameEdit(diffKeys)
         ) || (
@@ -947,10 +1027,15 @@ service cloud.firestore {
         && request.resource.data.sport in ['Football', 'Padel', 'Basketball', 'Volleyball', 'Tennis', 'Badminton', 'Other']
         && (!('skillLevel' in request.resource.data) || request.resource.data.skillLevel in ['Beginner', 'Casual', 'Intermediate', 'Advanced', 'Competitive', 'Any level'])
         && isValidScheduleStrings(request.resource.data.date, request.resource.data.startTime, request.resource.data.endTime)
-        && ('endAt' in request.resource.data)
-        && request.resource.data.endAt is timestamp
-        && request.resource.data.endAt == computeKuwaitGameEndAt(request.resource.data.date, request.resource.data.startTime, request.resource.data.endTime)
-        && request.resource.data.endAt > request.time
+        && (
+          ('endAt' in request.resource.data && request.resource.data.endAt != null)
+            ? (
+              request.resource.data.endAt is timestamp
+              && request.resource.data.endAt == computeKuwaitGameEndAt(request.resource.data.date, request.resource.data.startTime, request.resource.data.endTime)
+              && request.resource.data.endAt > request.time
+            )
+            : computeKuwaitGameEndAt(request.resource.data.date, request.resource.data.startTime, request.resource.data.endTime) > request.time
+        )
         && request.resource.data.courtName is string && request.resource.data.courtName.size() > 0
         && request.resource.data.area is string && request.resource.data.area.size() > 0
         && (!('latitude' in request.resource.data) || request.resource.data.latitude == null || (request.resource.data.latitude is number && request.resource.data.latitude >= 28.50 && request.resource.data.latitude <= 30.15))
@@ -962,7 +1047,7 @@ service cloud.firestore {
         && (!('pricePerPlayerKWD' in request.resource.data) || (request.resource.data.pricePerPlayerKWD is number && request.resource.data.pricePerPlayerKWD >= 0))
         && (!('totalCourtCostKWD' in request.resource.data) || (request.resource.data.totalCourtCostKWD is number && request.resource.data.totalCourtCostKWD >= 0))
         && hasValidCostSharingLimit(request.resource.data)
-        && !('bookingConfirmationUrl' in request.resource.data)
+        && (!('bookingConfirmationUrl' in request.resource.data) || request.resource.data.bookingConfirmationUrl == null)
         && (!('bookingStoragePath' in request.resource.data) || request.resource.data.bookingStoragePath == null || request.resource.data.bookingStoragePath == '' || isValidBookingStoragePathForUser(request.resource.data.bookingStoragePath, request.auth.uid))
         && request.resource.data.createdAt == request.time
         && existsAfter(/databases/$(database)/documents/hostingLimits/$(request.auth.uid))
@@ -1403,9 +1488,10 @@ service cloud.firestore {
         && request.resource.data.action in [
           'review_report', 'resolve_report', 'dismiss_report', 'cancel_game', 'disable_game',
           'ban_user', 'unban_user', 'delete_user', 'delete_player', 'edit_game', 'moderate_profile',
-          'restrict_organizer', 'restore_organizer', 'grant_admin', 'revoke_admin', 'update_payment'
+          'restrict_organizer', 'restore_organizer', 'grant_admin', 'revoke_admin', 'update_payment',
+          'award_badge', 'revoke_badge'
         ]
-        && request.resource.data.targetType in ['user', 'game', 'report', 'admin', 'payment']
+        && request.resource.data.targetType in ['user', 'game', 'report', 'admin', 'payment', 'badge']
         && isValidId(request.resource.data.targetId)
         && request.resource.data.createdAt is string
         && (!('outcome' in request.resource.data) || request.resource.data.outcome in ['success', 'failed', 'denied'])

@@ -28,6 +28,8 @@
         "followerCount": { "type": "number" },
         "followingCount": { "type": "number" },
         "friendCount": { "type": "number" },
+        "onboardingCompleted": { "type": "boolean" },
+        "onboardingVersion": { "type": "number" },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }
       },
@@ -428,6 +430,28 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "dailyCount", "lastPublishedAt", "lastGameId", "updatedAt"]
+    },
+    "AwardedBadge": {
+      "title": "AwardedBadge",
+      "description": "Official admin-awarded profile badge stored under /users/{userId}/badges/{badgeId}",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "badgeId": { "type": "string", "maxLength": 64 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 100 },
+        "nameAr": { "type": "string", "maxLength": 100 },
+        "description": { "type": "string", "maxLength": 500 },
+        "descriptionAr": { "type": "string", "maxLength": 500 },
+        "iconUrl": { "type": "string", "maxLength": 500 },
+        "category": { "type": "string", "maxLength": 64 },
+        "awardedAt": { "type": "string" },
+        "awardedAtISO": { "type": "string", "format": "date-time" },
+        "awardedByUid": { "type": "string", "maxLength": 128 },
+        "awardedByName": { "type": "string", "maxLength": 100 },
+        "reason": { "type": "string", "maxLength": 300 }
+      },
+      "required": ["id", "badgeId", "userId", "name", "description", "iconUrl", "category", "awardedAtISO", "awardedByUid"]
     }
   },
   "firestore": {
@@ -462,6 +486,10 @@
     "/users/{userId}/private/{docId}": {
       "schema": { "$ref": "#/entities/PrivateAccount" },
       "description": "Private account data including sensitive email"
+    },
+    "/users/{userId}/badges/{badgeId}": {
+      "schema": { "$ref": "#/entities/AwardedBadge" },
+      "description": "Admin-awarded official user badges"
     },
     "/games/{gameId}": {
       "schema": { "$ref": "#/entities/Game" },

@@ -75,9 +75,17 @@ import {
   MigrationStatus 
 } from '../lib/migration';
 import { formatTime12Hour, formatTimeRange12Hour } from '../types';
+import { BadgeIcon } from './BadgeSystemUI';
+import {
+  BUG_TESTER_BADGE_ID,
+  getAllBadgeDefinitions,
+  getBadgeCategoryLabel,
+  getBadgeDefinition
+} from '../config/badges';
+import { subscribeAllTickets } from '../lib/supportService';
 
 interface AdminPanelModalProps {
-  initialSection?: 'overview' | 'reports' | 'games' | 'users' | 'audit';
+  initialSection?: 'overview' | 'reports' | 'games' | 'users' | 'badges' | 'audit';
 }
 
 export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection = 'overview' }) => {
@@ -113,10 +121,15 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
     unbanPlayer,
     deletePlayer,
     adminEditGame,
-    adminModeratePlayerProfile
+    adminModeratePlayerProfile,
+    setSelectedPlayerProfile,
+    getUserBadges,
+    loadUserBadges,
+    awardUserBadge,
+    revokeUserBadge
   } = useApp();
 
-  const [activeAdminSection, setActiveAdminSection] = useState<'overview' | 'reports' | 'games' | 'users' | 'audit'>(initialSection);
+  const [activeAdminSection, setActiveAdminSection] = useState<'overview' | 'reports' | 'games' | 'users' | 'badges' | 'audit'>(initialSection);
   const [resolvedReportIds, setResolvedReportIds] = useState<string[]>([]);
   const [dismissedReportIds, setDismissedReportIds] = useState<string[]>([]);
   const [reportFilter, setReportFilter] = useState<'all' | 'open' | 'reviewing' | 'resolved' | 'dismissed'>('all');
@@ -209,7 +222,52 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
   const [firebaseTestResult, setFirebaseTestResult] = useState<FirebaseTestReport | null>(null);
   const [migrationStatus, setMigrationStatus] = useState<MigrationStatus | null>(null);
 
+  // Official Profile Badges Management State
+  const badgeCatalog = useMemo(() => getAllBadgeDefinitions(), []);
+  const [badgeUserSearchTerm, setBadgeUserSearchTerm] = useState('');
+  const [selectedBadgeUserId, setSelectedBadgeUserId] = useState<string | null>(null);
+  const [selectedBadgeCatalogId, setSelectedBadgeCatalogId] = useState<string>(BUG_TESTER_BADGE_ID);
+  const [awardBadgeReason, setAwardBadgeReason] = useState('');
+  const [isLoadingUserBadges, setIsLoadingUserBadges] = useState(false);
+  const [userBadgesLoadError, setUserBadgesLoadError] = useState<string | null>(null);
+  const [isBadgeActionSubmitting, setIsBadgeActionSubmitting] = useState(false);
+  const [badgeUserEmailsByUid, setBadgeUserEmailsByUid] = useState<Record<string, string>>({});
+  const [revokingBadgeState, setRevokingBadgeState] = useState<{
+    badgeId: string;
+    badgeName: string;
+    reason: string;
+  } | null>(null);
+
   const isRealAdmin = Boolean(firebaseUser && authStatus === 'authenticated' && currentUser.isAdmin && !currentUser.isDemoUser);
+
+  // Enrich known user emails for authorized admins when browsing the Badges management tab
+  useEffect(() => {
+    if (!adminModalOpen || activeAdminSection !== 'badges' || !isRealAdmin || !isFirebaseConfigured) {
+      return;
+    }
+    let unsubscribe = () => {};
+    try {
+      unsubscribe = subscribeAllTickets(
+        (tickets) => {
+          const emailMap: Record<string, string> = {};
+          tickets.forEach((ticket) => {
+            if (ticket.userId && ticket.userEmail) {
+              emailMap[ticket.userId] = ticket.userEmail;
+            }
+          });
+          setBadgeUserEmailsByUid(emailMap);
+        },
+        () => {
+          // Non-fatal if ticket email lookup fails
+        }
+      );
+    } catch {
+      // Non-fatal in isolated test environments
+    }
+    return () => {
+      unsubscribe();
+    };
+  }, [adminModalOpen, activeAdminSection, isRealAdmin]);
 
   // Active reports list based on active mode
   const activeReportsList: (ReportDocument | ReportItem)[] = useMemo(() => {
@@ -810,6 +868,135 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
     });
   }, [players, userSearchTerm, userRoleFilter]);
 
+  const badgeDirectoryUsers = useMemo(() => {
+    const map = new Map<string, UserProfile>();
+    players.forEach((p) => {
+      const key = p.uid || p.id;
+      if (key) map.set(key, p);
+    });
+    const myKey = currentUser.uid || currentUser.id;
+    if (myKey && myKey !== 'guest' && !map.has(myKey)) {
+      map.set(myKey, currentUser);
+    }
+    return Array.from(map.values());
+  }, [players, currentUser]);
+
+  const filteredBadgeUsers = useMemo(() => {
+    const q = badgeUserSearchTerm.trim().toLowerCase();
+    if (!q) return badgeDirectoryUsers;
+    return badgeDirectoryUsers.filter((u) => {
+      const uid = (u.uid || u.id || '').toLowerCase();
+      const resolvedEmail = (u.email || badgeUserEmailsByUid[u.uid || u.id] || '').toLowerCase();
+      return (
+        u.name.toLowerCase().includes(q) ||
+        (u.nameAr && u.nameAr.toLowerCase().includes(q)) ||
+        u.username.toLowerCase().includes(q) ||
+        (resolvedEmail && resolvedEmail.includes(q)) ||
+        u.area.toLowerCase().includes(q) ||
+        uid.includes(q)
+      );
+    });
+  }, [badgeDirectoryUsers, badgeUserSearchTerm, badgeUserEmailsByUid]);
+
+  const selectedBadgeUser = useMemo(() => {
+    if (!selectedBadgeUserId) return null;
+    return (
+      badgeDirectoryUsers.find((u) => (u.uid || u.id) === selectedBadgeUserId || u.id === selectedBadgeUserId) ||
+      null
+    );
+  }, [badgeDirectoryUsers, selectedBadgeUserId]);
+
+  const selectedBadgeUserBadges = selectedBadgeUser && getUserBadges
+    ? getUserBadges(selectedBadgeUser.uid || selectedBadgeUser.id)
+    : [];
+
+  const badgeAuditLogs = useMemo(
+    () => moderationLogs.filter((l) => l.action === 'award_badge' || l.action === 'revoke_badge'),
+    [moderationLogs]
+  );
+
+  const handleSelectBadgeUser = async (user: UserProfile) => {
+    const targetUid = user.uid || user.id;
+    setSelectedBadgeUserId(targetUid);
+    setUserBadgesLoadError(null);
+    setRevokingBadgeState(null);
+    setActionError(null);
+    if (!loadUserBadges) return;
+    setIsLoadingUserBadges(true);
+    try {
+      await loadUserBadges(targetUid, true);
+    } catch (err: any) {
+      setUserBadgesLoadError(err?.message || t('Failed to load user badges.', 'فشل تحميل شارات المستخدم.'));
+    } finally {
+      setIsLoadingUserBadges(false);
+    }
+  };
+
+  const handleAwardBadgeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedBadgeUser) return;
+    const targetUid = selectedBadgeUser.uid || selectedBadgeUser.id;
+    const badgeDef = getBadgeDefinition(selectedBadgeCatalogId);
+    if (!badgeDef) {
+      setActionError(t('Selected badge is invalid.', 'الشارة المختارة غير صالحة.'));
+      return;
+    }
+
+    if (selectedBadgeUserBadges.some((b) => b.badgeId === badgeDef.id)) {
+      setActionError(
+        t(
+          `Duplicate award prevented: ${selectedBadgeUser.name} already has the "${badgeDef.name}" badge.`,
+          `تم منع التكرار: يمتلك ${selectedBadgeUser.name} شارة "${badgeDef.nameAr}" بالفعل.`
+        )
+      );
+      return;
+    }
+
+    setIsBadgeActionSubmitting(true);
+    setActionError(null);
+    try {
+      await awardUserBadge(targetUid, badgeDef.id, awardBadgeReason.trim() || undefined);
+      setAwardBadgeReason('');
+      setActionFeedback(
+        t(
+          `Awarded "${badgeDef.name}" badge to ${selectedBadgeUser.name}.`,
+          `تم منح شارة "${badgeDef.nameAr}" إلى ${selectedBadgeUser.name} بنجاح.`
+        )
+      );
+      setTimeout(() => setActionFeedback(null), 4000);
+    } catch (err: any) {
+      setActionError(err?.message || t('Failed to award badge.', 'فشل منح الشارة.'));
+    } finally {
+      setIsBadgeActionSubmitting(false);
+    }
+  };
+
+  const handleConfirmRevokeBadge = async () => {
+    if (!selectedBadgeUser || !revokingBadgeState) return;
+    const targetUid = selectedBadgeUser.uid || selectedBadgeUser.id;
+    setIsBadgeActionSubmitting(true);
+    setActionError(null);
+    try {
+      await revokeUserBadge(
+        targetUid,
+        revokingBadgeState.badgeId,
+        revokingBadgeState.reason.trim() || undefined
+      );
+      setRevokingBadgeState(null);
+      setActionFeedback(
+        t(
+          `Revoked "${revokingBadgeState.badgeName}" badge from ${selectedBadgeUser.name}.`,
+          `تم سحب شارة "${revokingBadgeState.badgeName}" من ${selectedBadgeUser.name}.`
+        )
+      );
+      setTimeout(() => setActionFeedback(null), 4000);
+    } catch (err: any) {
+      setActionError(err?.message || t('Failed to revoke badge.', 'فشل سحب الشارة.'));
+    } finally {
+      setIsBadgeActionSubmitting(false);
+    }
+  };
+
   // Filtered audit logs
   const filteredAuditLogs = useMemo(() => {
     return moderationLogs.filter(log => {
@@ -970,6 +1157,21 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
             <span>{t('Athletes & Permissions', 'اللاعبين والصلاحيات')}</span>
             <span className="text-[10px] bg-slate-200 dark:bg-[#1B253D] text-slate-700 dark:text-slate-300 px-1.5 py-0.5 rounded-full font-mono">
               {players.length}
+            </span>
+          </button>
+
+          <button
+            onClick={() => setActiveAdminSection('badges')}
+            className={`py-3 px-4 text-xs font-bold border-b-2 transition-all flex items-center gap-2 shrink-0 cursor-pointer ${
+              activeAdminSection === 'badges'
+                ? 'border-[#1246DF] text-[#1246DF] dark:text-[#05BCD1]'
+                : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <Award className="w-3.5 h-3.5" />
+            <span>{t('Badges', 'الشارات')}</span>
+            <span className="text-[10px] bg-slate-200 dark:bg-[#1B253D] text-slate-700 dark:text-slate-300 px-1.5 py-0.5 rounded-full font-mono">
+              {badgeCatalog.length}
             </span>
           </button>
 
@@ -1873,6 +2075,519 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
           )}
 
           {/* ========================================================================= */}
+          {/* SECTION 4.5: OFFICIAL PROFILE BADGES MANAGEMENT                           */}
+          {/* ========================================================================= */}
+          {activeAdminSection === 'badges' && (
+            <div className="space-y-5" data-testid="admin-badges-section">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    {t('Official Profile Badges Management', 'إدارة الشارات الرسمية للملفات الشخصية')}
+                  </h4>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {t(
+                      'Review and manually award verified recognition badges to athletes. All badge awards and revocations are logged.',
+                      'مراجعة ومنح الشارات الرسمية الموثقة للاعبين يدوياً. جميع عمليات المنح والسحب موثقة في سجل التدقيق.'
+                    )}
+                  </p>
+                </div>
+              </div>
+
+              {/* Official Badge Catalog Preview */}
+              <div className="grid grid-cols-1 gap-3">
+                {badgeCatalog.map((def) => (
+                  <div
+                    key={def.id}
+                    className="p-4 rounded-2xl bg-[#EEF3F9]/70 dark:bg-[#0D1C68]/40 border border-[#B9C9E0] dark:border-[#1F3590] flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="flex items-start sm:items-center gap-3.5 min-w-0">
+                      <div className="w-14 h-14 rounded-2xl bg-white dark:bg-[#131C31] border border-[#B9C9E0] dark:border-[#22304E] flex items-center justify-center shrink-0">
+                        <BadgeIcon
+                          badgeId={def.id}
+                          iconUrl={def.iconUrl}
+                          name={language === 'ar' ? def.nameAr : def.name}
+                          size="lg"
+                        />
+                      </div>
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h5 className="text-sm font-extrabold text-[#06135B] dark:text-white">
+                            {language === 'ar' ? def.nameAr : def.name}
+                          </h5>
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-lg bg-white dark:bg-[#131C31] border border-[#B9C9E0] dark:border-[#22304E] text-[#3A60AA] dark:text-[#05BCD1]">
+                            {getBadgeCategoryLabel(def.category, language)}
+                          </span>
+                          <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                            ID: {def.id}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-700 dark:text-slate-200 leading-relaxed">
+                          {language === 'ar' ? def.descriptionAr : def.description}
+                        </p>
+                        {(def.awardCriteria || def.awardCriteriaAr) && (
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            <strong>{t('Award Criteria:', 'معايير المنح:')}</strong>{' '}
+                            {language === 'ar' ? def.awardCriteriaAr : def.awardCriteria}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Search & Manage User Badges */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                {/* Left Column: Search User */}
+                <div className="lg:col-span-5 space-y-3 bg-slate-50 dark:bg-[#1B253D] p-3.5 rounded-2xl border border-slate-200 dark:border-[#22304E]">
+                  <div className="flex items-center justify-between">
+                    <h5 className="text-xs font-bold text-slate-800 dark:text-white">
+                      {t('1. Select Athlete', '١. اختر اللاعب')}
+                    </h5>
+                    <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                      {filteredBadgeUsers.length} {t('users', 'مستخدم')}
+                    </span>
+                  </div>
+
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                    <input
+                      type="text"
+                      value={badgeUserSearchTerm}
+                      onChange={(e) => setBadgeUserSearchTerm(e.target.value)}
+                      placeholder={t('Search by username, email, name, or UID...', 'ابحث باسم المستخدم، البريد الإلكتروني، الاسم، أو المعرف...')}
+                      data-testid="badge-user-search-input"
+                      className="w-full bg-white dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E] rounded-xl pl-9 pr-3 py-2 text-xs text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:border-[#1246DF]"
+                    />
+                  </div>
+
+                  {filteredBadgeUsers.length === 0 ? (
+                    <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                      {t('No users found matching your search.', 'لم يتم العثور على مستخدمين مطابقين للبحث.')}
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5 max-h-80 overflow-y-auto pr-1">
+                      {filteredBadgeUsers.map((u) => {
+                        const uid = u.uid || u.id;
+                        const isSelected = selectedBadgeUserId === uid;
+                        const cachedBadges = getUserBadges ? getUserBadges(uid) : [];
+                        const resolvedEmail = u.email || badgeUserEmailsByUid[uid];
+
+                        return (
+                          <div
+                            key={uid}
+                            className={`p-2.5 rounded-xl border transition-colors flex items-center justify-between gap-2 ${
+                              isSelected
+                                ? 'bg-blue-50 dark:bg-blue-950/40 border-[#1246DF] dark:border-[#05BCD1]'
+                                : 'bg-white dark:bg-[#131C31] border-slate-200 dark:border-[#22304E] hover:border-slate-300 dark:hover:border-slate-600'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => handleSelectBadgeUser(u)}
+                              data-testid={`badge-select-user-${uid}`}
+                              className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+                            >
+                              <img
+                                src={resolvePlayerAvatar(u)}
+                                alt={u.name}
+                                onError={handleAvatarImageError}
+                                className="w-8 h-8 rounded-full object-cover ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
+                              />
+                              <div className="min-w-0">
+                                <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                                  {u.name}
+                                </p>
+                                <p className="text-[10px] text-slate-500 dark:text-slate-400 font-mono truncate">
+                                  @{u.username}{resolvedEmail ? ` • ${resolvedEmail}` : ''}
+                                </p>
+                              </div>
+                            </button>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {cachedBadges.length > 0 && (
+                                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-[#EEF3F9] dark:bg-[#0D1C68] text-[#3A60AA] dark:text-[#05BCD1] border border-[#B9C9E0] dark:border-[#1F3590]">
+                                  {cachedBadges.length}
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setSelectedPlayerProfile(u)}
+                                title={t('Open public profile', 'فتح الملف الشخصي')}
+                                aria-label={t(`Open profile for ${u.name}`, `فتح ملف ${u.name}`)}
+                                className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-[#1B253D] dark:hover:bg-[#253452] text-slate-600 dark:text-slate-300 cursor-pointer"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Right Column: Selected User Badges & Award / Revoke */}
+                <div className="lg:col-span-7 bg-slate-50 dark:bg-[#1B253D] p-4 rounded-2xl border border-slate-200 dark:border-[#22304E] space-y-4">
+                  {!selectedBadgeUser ? (
+                    <div className="h-full min-h-[220px] flex flex-col items-center justify-center text-center px-4 space-y-2">
+                      <Award className="w-8 h-8 text-slate-400" />
+                      <p className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                        {t('No Athlete Selected', 'لم يتم اختيار لاعب')}
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xs">
+                        {t(
+                          'Select a user from the directory to view their current badges, award new badges, or revoke existing ones.',
+                          'اختر لاعباً من القائمة لعرض شاراته الحالية أو منح شارة جديدة أو سحب شارة حالية.'
+                        )}
+                      </p>
+                    </div>
+                  ) : (
+                    <>
+                      {/* Selected User Header */}
+                      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-[#22304E]">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <img
+                            src={resolvePlayerAvatar(selectedBadgeUser)}
+                            alt={selectedBadgeUser.name}
+                            onError={handleAvatarImageError}
+                            className="w-10 h-10 rounded-full object-cover ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
+                          />
+                          <div className="min-w-0 space-y-0.5">
+                            <p className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                              {selectedBadgeUser.name}
+                            </p>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono truncate">
+                              @{selectedBadgeUser.username}
+                              {(selectedBadgeUser.email || badgeUserEmailsByUid[selectedBadgeUser.uid || selectedBadgeUser.id])
+                                ? ` • ${selectedBadgeUser.email || badgeUserEmailsByUid[selectedBadgeUser.uid || selectedBadgeUser.id]}`
+                                : ''}
+                            </p>
+                            <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                              {getKuwaitAreaLabel(selectedBadgeUser.area, language)} • UID:{' '}
+                              <span className="font-mono">{selectedBadgeUser.uid || selectedBadgeUser.id}</span>
+                            </p>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => setSelectedPlayerProfile(selectedBadgeUser)}
+                          className="px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 dark:bg-[#131C31] dark:hover:bg-[#253452] border border-slate-200 dark:border-[#22304E] text-xs font-bold text-[#1246DF] dark:text-[#05BCD1] flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>{t('Open Profile', 'عرض الملف')}</span>
+                        </button>
+                      </div>
+
+                      {/* Existing Badges on User */}
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between">
+                          <h5 className="text-xs font-bold text-slate-800 dark:text-white">
+                            {t('Awarded Badges', 'الشارات الممنوحة')}
+                          </h5>
+                          <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                            {selectedBadgeUserBadges.length}
+                          </span>
+                        </div>
+
+                        {isLoadingUserBadges ? (
+                          <div className="p-4 rounded-xl bg-white dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E] text-xs text-slate-500 flex items-center justify-center gap-2">
+                            <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#1246DF] dark:text-[#05BCD1]" />
+                            <span>{t('Loading badges...', 'جارٍ تحميل الشارات...')}</span>
+                          </div>
+                        ) : userBadgesLoadError ? (
+                          <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-2">
+                            <span>{userBadgesLoadError}</span>
+                            <button
+                              type="button"
+                              onClick={() => handleSelectBadgeUser(selectedBadgeUser)}
+                              className="px-2 py-1 rounded-lg bg-white dark:bg-[#131C31] font-bold text-[11px] cursor-pointer"
+                            >
+                              {t('Retry', 'إعادة المحاولة')}
+                            </button>
+                          </div>
+                        ) : selectedBadgeUserBadges.length === 0 ? (
+                          <div className="p-4 rounded-xl bg-white dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E] text-xs text-slate-500 dark:text-slate-400 text-center">
+                            {t('This user does not have any official badges yet.', 'لا يمتلك هذا المستخدم أي شارات رسمية بعد.')}
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            {selectedBadgeUserBadges.map((b) => {
+                              const def = getBadgeDefinition(b.badgeId);
+                              const displayName = language === 'ar' ? (b.nameAr || def?.nameAr || b.name) : b.name;
+                              const isRevokingThis = revokingBadgeState?.badgeId === b.badgeId;
+
+                              return (
+                                <div
+                                  key={b.id || b.badgeId}
+                                  className="p-3 rounded-xl bg-white dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E] space-y-2"
+                                  data-testid={`admin-awarded-badge-${b.badgeId}`}
+                                >
+                                  <div className="flex flex-wrap items-start justify-between gap-2">
+                                    <div className="flex items-start gap-2.5 min-w-0">
+                                      <BadgeIcon
+                                        badgeId={b.badgeId}
+                                        iconUrl={b.iconUrl}
+                                        name={displayName}
+                                        size="md"
+                                      />
+                                      <div className="min-w-0 space-y-0.5 text-xs">
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          <span className="font-bold text-slate-900 dark:text-white">
+                                            {displayName}
+                                          </span>
+                                          <span className="text-[10px] font-semibold text-[#3A60AA] dark:text-[#05BCD1]">
+                                            {getBadgeCategoryLabel(b.category, language)}
+                                          </span>
+                                        </div>
+                                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                          {t('Awarded:', 'تاريخ المنح:')}{' '}
+                                          <span className="font-mono">
+                                            {new Date(b.awardedAtISO).toLocaleString()}
+                                          </span>
+                                        </p>
+                                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                          {t('Admin UID:', 'معرف المسؤول:')}{' '}
+                                          <span className="font-mono text-slate-700 dark:text-slate-300">
+                                            {b.awardedByUid}
+                                          </span>
+                                          {b.awardedByName && ` (${b.awardedByName})`}
+                                        </p>
+                                        {b.reason && (
+                                          <p className="text-[11px] text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-[#1B253D] px-2 py-1 rounded-lg border border-slate-200 dark:border-[#22304E] mt-1">
+                                            {t('Reason:', 'السبب:')} {b.reason}
+                                          </p>
+                                        )}
+                                      </div>
+                                    </div>
+
+                                    {!isRevokingThis && (
+                                      <button
+                                        type="button"
+                                        disabled={isBadgeActionSubmitting}
+                                        onClick={() =>
+                                          setRevokingBadgeState({
+                                            badgeId: b.badgeId,
+                                            badgeName: displayName,
+                                            reason: ''
+                                          })
+                                        }
+                                        data-testid={`revoke-badge-btn-${b.badgeId}`}
+                                        className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/60 dark:hover:bg-rose-900/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 cursor-pointer shrink-0 disabled:opacity-50"
+                                      >
+                                        {t('Revoke', 'سحب الشارة')}
+                                      </button>
+                                    )}
+                                  </div>
+
+                                  {isRevokingThis && (
+                                    <div className="pt-2 border-t border-slate-100 dark:border-[#22304E] space-y-2">
+                                      <input
+                                        type="text"
+                                        maxLength={300}
+                                        value={revokingBadgeState.reason}
+                                        onChange={(e) =>
+                                          setRevokingBadgeState((prev) =>
+                                            prev ? { ...prev, reason: e.target.value } : null
+                                          )
+                                        }
+                                        placeholder={t('Optional reason for revocation...', 'سبب سحب الشارة (اختياري)...')}
+                                        data-testid="revoke-badge-reason-input"
+                                        className="w-full bg-slate-50 dark:bg-[#1B253D] border border-slate-200 dark:border-[#22304E] rounded-lg px-2.5 py-1.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-rose-500"
+                                      />
+                                      <div className="flex items-center justify-end gap-2">
+                                        <button
+                                          type="button"
+                                          disabled={isBadgeActionSubmitting}
+                                          onClick={() => setRevokingBadgeState(null)}
+                                          className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-100 dark:bg-[#1B253D] text-slate-700 dark:text-slate-300 cursor-pointer"
+                                        >
+                                          {t('Cancel', 'إلغاء')}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={isBadgeActionSubmitting}
+                                          onClick={handleConfirmRevokeBadge}
+                                          data-testid="confirm-revoke-badge-btn"
+                                          className="px-3 py-1 rounded-lg text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white cursor-pointer disabled:opacity-50"
+                                        >
+                                          {isBadgeActionSubmitting ? t('Revoking...', 'جارٍ السحب...') : t('Confirm Revoke', 'تأكيد السحب')}
+                                        </button>
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Manual Award Badge Form */}
+                      <form
+                        onSubmit={handleAwardBadgeSubmit}
+                        className="p-3.5 rounded-xl bg-white dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E] space-y-3"
+                      >
+                        <h5 className="text-xs font-bold text-slate-800 dark:text-white">
+                          {t('2. Manually Award Badge', '٢. منح شارة يدوياً')}
+                        </h5>
+
+                        {(() => {
+                          const alreadyHasSelectedBadge = selectedBadgeUserBadges.some(
+                            (b) => b.badgeId === selectedBadgeCatalogId
+                          );
+                          return (
+                            <>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                <div>
+                                  <label className="block text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1">
+                                    {t('Official Badge', 'الشارة الرسمية')}
+                                  </label>
+                                  <select
+                                    value={selectedBadgeCatalogId}
+                                    onChange={(e) => setSelectedBadgeCatalogId(e.target.value)}
+                                    data-testid="award-badge-select"
+                                    className="w-full bg-slate-50 dark:bg-[#1B253D] border border-slate-200 dark:border-[#22304E] rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#1246DF]"
+                                  >
+                                    {badgeCatalog.map((def) => (
+                                      <option key={def.id} value={def.id}>
+                                        {language === 'ar' ? def.nameAr : def.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+
+                                <div>
+                                  <label className="block text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1">
+                                    {t('Award Reason (Optional)', 'سبب المنح (اختياري)')}
+                                  </label>
+                                  <input
+                                    type="text"
+                                    maxLength={300}
+                                    value={awardBadgeReason}
+                                    onChange={(e) => setAwardBadgeReason(e.target.value)}
+                                    placeholder={t('e.g. Verified bug report on game creation', 'مثال: بلاغ خطأ مؤكد في إنشاء المباريات')}
+                                    data-testid="award-badge-reason-input"
+                                    className="w-full bg-slate-50 dark:bg-[#1B253D] border border-slate-200 dark:border-[#22304E] rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:border-[#1246DF]"
+                                  />
+                                </div>
+                              </div>
+
+                              {alreadyHasSelectedBadge && (
+                                <p className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg px-2.5 py-1.5">
+                                  {t(
+                                    'This user already holds this badge. Duplicate awards of the same badge are blocked.',
+                                    'يمتلك هذا المستخدم هذه الشارة بالفعل. لا يمكن منح نفس الشارة مرتين.'
+                                  )}
+                                </p>
+                              )}
+
+                              <div className="flex justify-end">
+                                <button
+                                  type="submit"
+                                  disabled={alreadyHasSelectedBadge || isBadgeActionSubmitting}
+                                  data-testid="award-badge-submit-btn"
+                                  className="px-4 py-2 rounded-xl bg-[#1246DF] hover:bg-[#0E38B8] text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                                >
+                                  <Award className="w-3.5 h-3.5" />
+                                  <span>
+                                    {isBadgeActionSubmitting
+                                      ? t('Awarding...', 'جارٍ المنح...')
+                                      : t('Award Badge', 'منح الشارة')}
+                                  </span>
+                                </button>
+                              </div>
+                            </>
+                          );
+                        })()}
+                      </form>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {/* Badge Award & Revocation Audit History */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h5 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    {t('Badge Award & Revocation History', 'سجل منح وسحب الشارات')}
+                  </h5>
+                  <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                    {badgeAuditLogs.length} {t('records', 'سجل')}
+                  </span>
+                </div>
+
+                {badgeAuditLogs.length === 0 ? (
+                  <div className="p-4 rounded-xl bg-slate-50 dark:bg-[#1B253D] border border-slate-200 dark:border-[#22304E] text-center text-xs text-slate-500 dark:text-slate-400">
+                    {t('No badge award or revocation history recorded yet.', 'لا يوجد سجل لمنح أو سحب الشارات حتى الآن.')}
+                  </div>
+                ) : (
+                  <div className="space-y-2 max-h-64 overflow-y-auto pr-1" data-testid="badge-audit-history">
+                    {badgeAuditLogs.map((log) => {
+                      let parsedBadgeName = '';
+                      try {
+                        if (log.details) {
+                          const parsed = JSON.parse(log.details);
+                          parsedBadgeName = parsed.badgeName || parsed.badgeId || '';
+                        }
+                      } catch {
+                        // ignore parse error
+                      }
+                      const targetUser = badgeDirectoryUsers.find(
+                        (u) => u.id === log.targetId || u.uid === log.targetId
+                      );
+
+                      return (
+                        <div
+                          key={log.id}
+                          className="p-3 rounded-xl bg-slate-50 dark:bg-[#1B253D] border border-slate-200 dark:border-[#22304E] text-xs space-y-1"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span
+                                className={`px-2 py-0.5 rounded-md text-[10px] font-bold font-mono border ${
+                                  log.action === 'award_badge'
+                                    ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                                    : 'bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                                }`}
+                              >
+                                {log.action === 'award_badge' ? t('AWARDED', 'تم المنح') : t('REVOKED', 'تم السحب')}
+                              </span>
+                              {parsedBadgeName && (
+                                <span className="font-bold text-slate-900 dark:text-white">
+                                  {parsedBadgeName}
+                                </span>
+                              )}
+                            </div>
+                            <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                              {new Date(log.createdAtISO || log.createdAt).toLocaleString()}
+                            </span>
+                          </div>
+
+                          <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                            <strong>{t('User:', 'المستخدم:')}</strong>{' '}
+                            {targetUser ? `${targetUser.name} (@${targetUser.username})` : log.targetId}{' '}
+                            <span className="mx-1">•</span>
+                            <strong>{t('Admin UID:', 'معرف المسؤول:')}</strong>{' '}
+                            <span className="font-mono">{log.moderatorId}</span>
+                          </p>
+
+                          {log.reason && (
+                            <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                              <strong>{t('Reason:', 'السبب:')}</strong> {log.reason}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* ========================================================================= */}
           {/* SECTION 5: COMPLIANCE AUDIT TRAIL                                        */}
           {/* ========================================================================= */}
           {activeAdminSection === 'audit' && (
@@ -1907,6 +2622,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
                   className="bg-slate-50 dark:bg-[#1B253D] border border-slate-200 dark:border-[#22304E] rounded-xl px-3 py-1.5 text-xs text-slate-700 dark:text-slate-300 focus:outline-none"
                 >
                   <option value="all">{t('All Actions', 'جميع الإجراءات')}</option>
+                  <option value="award_badge">{t('Award Badge', 'منح شارة')}</option>
+                  <option value="revoke_badge">{t('Revoke Badge', 'سحب شارة')}</option>
                   <option value="review_report">{t('Review Report', 'مراجعة البلاغ')}</option>
                   <option value="resolve_report">{t('Resolve Report', 'حل البلاغ')}</option>
                   <option value="dismiss_report">{t('Dismiss Report', 'رفض البلاغ')}</option>

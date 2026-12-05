@@ -764,7 +764,6 @@ export const CreateGameModal: React.FC = () => {
 
     try {
       // Upload booking confirmation file if present and user has an identity
-      let finalBookingUrl = (createGamePrefill as any)?.bookingConfirmationUrl || (confirmedBookingData?.storagePath ? previewUrl : undefined);
       let finalStoragePath = (createGamePrefill as any)?.bookingStoragePath || confirmedBookingData?.storagePath;
 
       if (uploadedFile) {
@@ -772,10 +771,18 @@ export const CreateGameModal: React.FC = () => {
         if (targetUid && targetUid !== 'guest') {
           try {
             const uploadRes = await uploadBookingConfirmation(uploadedFile, targetUid);
-            finalBookingUrl = uploadRes.downloadUrl;
             finalStoragePath = uploadRes.storagePath;
-          } catch (uploadErr) {
-            console.warn('Booking file storage upload warning:', uploadErr);
+          } catch (uploadErr: any) {
+            console.error('Booking confirmation upload failed:', uploadErr);
+            setErrorMessage(
+              uploadErr?.message ||
+                t(
+                  'Could not upload your booking confirmation file. Please try again.',
+                  'تعذر رفع ملف تأكيد الحجز. يرجى المحاولة مرة أخرى.'
+                )
+            );
+            setSubmitting(false);
+            return;
           }
         }
       }
@@ -816,7 +823,6 @@ export const CreateGameModal: React.FC = () => {
           gender,
           visibility,
           description: description.trim() || undefined,
-          bookingConfirmationUrl: attachedBookingRemoved ? (null as unknown as string) : finalBookingUrl,
           bookingStoragePath: attachedBookingRemoved ? (null as unknown as string) : finalStoragePath,
           costSharing: {
             enabled: costSharingEnabled,
@@ -853,7 +859,6 @@ export const CreateGameModal: React.FC = () => {
           description: description.trim() || undefined,
           linkedBookingId: createGamePrefill?.linkedBookingId,
           bookingRef: createGamePrefill?.bookingRef,
-          bookingConfirmationUrl: finalBookingUrl,
           bookingStoragePath: finalStoragePath,
           cancellationPolicy: 'Free cancellation up to 4 hours before kickoff.',
           costSharing: {

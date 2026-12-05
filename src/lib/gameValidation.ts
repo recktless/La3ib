@@ -1,11 +1,27 @@
 import {
   CostSharingMethod,
   isValidKuwaitMobile,
+  KuwaitArea,
   SkillLevel,
   SportType
 } from '../types';
 import { isLocationInKuwait } from './kuwaitGeo';
 import { coordinatesToLatLng } from './location';
+
+export const KUWAIT_AREAS: readonly KuwaitArea[] = [
+  'Kuwait City',
+  'Salmiya',
+  'Shuwaikh',
+  'Hawalli',
+  'Mishref',
+  'Yarmouk',
+  'Jabriya',
+  'Sabhan',
+  'Mahboula',
+  'Abu Hasaniya',
+  'Jahra',
+  'Ardhiya'
+] as const;
 
 export const SUPPORTED_SPORTS: readonly SportType[] = [
   'Football',

@@ -37,6 +37,7 @@ import {
 } from '../types';
 import { fetchAuthorizedUserProfileDetails } from '../lib/firebase';
 import { sanitizeRenderableImageUrl } from '../lib/storageSecurity';
+import { ProfileBadgesRow } from './BadgeSystemUI';
 
 const REPORT_REASONS: { key: ReportReason; en: string; ar: string }[] = [
   { key: 'spam', en: 'Spam or advertising', ar: 'إعلانات مزعجة أو سبام' },
@@ -71,6 +72,8 @@ export const PlayerProfileModal: React.FC = () => {
     isDemoActive,
     setAuthModalOpen,
     setAuthModalMode,
+    getUserBadges,
+    loadUserBadges,
     language,
     t 
   } = useApp();
@@ -163,6 +166,11 @@ export const PlayerProfileModal: React.FC = () => {
       isSubscribed = false;
     };
   }, [targetId, loadPlayerActivity]);
+
+  useEffect(() => {
+    if (!targetId || !loadUserBadges) return;
+    loadUserBadges(targetId).catch(() => {});
+  }, [targetId, loadUserBadges]);
 
   // SEC-14: When viewing a private profile as an authorized viewer (owner, accepted friend, or admin),
   // fetch privacy-gated extended details (bio, favoriteSports, skills) from /users/{uid}/profileDetails/details.
@@ -597,7 +605,18 @@ export const PlayerProfileModal: React.FC = () => {
             )}
           </div>
 
-
+          {/* Official Awarded Profile Badges */}
+          {(() => {
+            const playerBadges = getUserBadges ? getUserBadges(targetId) : [];
+            if (!playerBadges || playerBadges.length === 0) return null;
+            return (
+              <ProfileBadgesRow
+                badges={playerBadges}
+                language={language}
+                t={t}
+              />
+            );
+          })()}
 
           {/* Social Activity & Player Stats */}
           <div className="space-y-3.5">

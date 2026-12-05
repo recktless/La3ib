@@ -94,8 +94,9 @@ export async function checkUserModerationViaFirestoreRest(
 
     if (modRes.status === 'found') {
       modFields = decodeFirestoreRestModerationFields(modRes.fields);
-    } else if (modRes.status === 'not_found') {
+    } else if (modRes.status === 'not_found' || (modRes.status === 'error' && modRes.httpStatus === 403)) {
       // 2. Dual-source fallback: inspect unmigrated legacy /users/{uid}
+      // (also covers live environments where /userModeration rules have not yet been deployed)
       const userRes = await fetchFirestoreRestDoc(`${baseDocUrl}/users/${encodedUid}`, idToken, fetchImpl);
       if (userRes.status === 'found') {
         legacyFields = decodeFirestoreRestModerationFields(userRes.fields);

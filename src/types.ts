@@ -103,10 +103,94 @@ export interface UserProfile {
   onboardingCompleted?: boolean;
   onboardingVersion?: number;
   isBanned?: boolean;
+  isSuspended?: boolean;
   banReason?: string;
   bannedAt?: string;
   banExpiresAt?: string | null;
   bannedBy?: string;
+  hostingRestrictionReason?: string;
+  hostingRestrictedAt?: string | null;
+  hostingRestrictionExpiresAt?: string | null;
+  badges?: AwardedUserBadge[];
+}
+
+export interface UserModerationRecord {
+  uid: string;
+  isBanned?: boolean;
+  isSuspended?: boolean;
+  banReason?: string | null;
+  bannedAt?: string | null;
+  banExpiresAt?: string | null;
+  banExpiresAtTs?: unknown;
+  bannedBy?: string | null;
+  unbannedAt?: string | null;
+  unbannedBy?: string | null;
+  canOrganize?: boolean;
+  hostingRestrictionReason?: string | null;
+  hostingRestrictedAt?: string | null;
+  hostingRestrictionExpiresAt?: string | null;
+  hostingRestrictionExpiresAtTs?: unknown;
+  hostingRestrictedBy?: string | null;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface UserProfileDetailsData {
+  bio?: string;
+  favoriteSports?: SportType[];
+  skills?: { [key in SportType]?: SkillLevel };
+  updatedAt?: string;
+}
+
+export type BadgeCategory =
+  | 'testing'
+  | 'community'
+  | 'fair_play'
+  | 'organizer'
+  | 'milestone';
+
+export interface BadgeDefinition {
+  id: string;
+  name: string;
+  nameAr: string;
+  description: string;
+  descriptionAr: string;
+  iconUrl: string;
+  category: BadgeCategory;
+  categoryLabel: string;
+  categoryLabelAr: string;
+  awardCriteria?: string;
+  awardCriteriaAr?: string;
+  manualOnly: boolean;
+}
+
+export interface AwardedUserBadge {
+  id: string; // matches badgeId (e.g. 'bug_tester')
+  badgeId: string;
+  userId: string;
+  name: string;
+  nameAr?: string;
+  description: string;
+  descriptionAr?: string;
+  iconUrl: string;
+  category: BadgeCategory | string;
+  awardedAt: string;
+  awardedAtISO: string;
+  awardedByUid: string;
+  awardedByName?: string;
+  reason?: string;
+}
+
+export interface BadgeAwardInput {
+  targetUserId: string;
+  badgeId: string;
+  reason?: string;
+}
+
+export interface BadgeRevokeInput {
+  targetUserId: string;
+  badgeId: string;
+  reason?: string;
 }
 
 export interface PlayerRating {
@@ -130,10 +214,89 @@ export type PublicPlayerProfile = Omit<UserProfile, 'gamesHosted' | 'attendanceR
 export const DEFAULT_GUEST_AVATAR = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect width='128' height='128' fill='%23262626'/%3E%3Ccircle cx='64' cy='46' r='22' fill='%23737373'/%3E%3Cpath d='M28 108c0-19.882 16.118-36 36-36s36 16.118 36 36' fill='%23737373'/%3E%3C/svg%3E";
 
 /**
+ * Checks whether an avatar URL candidate is safe to render in <img> tags.
+ * Allows DEFAULT_GUEST_AVATAR, safe local /assets/* paths, La3ib D1 public user avatars,
+ * La3ib Firebase Storage users/ URLs, Google OAuth avatar hosts, and curated Unsplash photos.
+ * Rejects javascript:, vbscript:, arbitrary data: URIs, private booking/support routes, and untrusted hosts.
+ */
+export const isSafeRenderableAvatarCandidate = (rawUrl: unknown): boolean => {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2048) return false;
+  if (trimmed === DEFAULT_GUEST_AVATAR) return true;
+  if (trimmed.includes('..') || trimmed.includes('\\')) return false;
+
+  if (/^\/assets\/[A-Za-z0-9/._-]{1,200}$/.test(trimmed)) {
+    return true;
+  }
+
+  if (
+    /^\/api\/storage\/public\/users\/[a-zA-Z0-9_\-]+\/[a-zA-Z0-9_\-.]+\.(jpg|jpeg|png|webp|gif)$/i.test(
+      trimmed
+    )
+  ) {
+    return true;
+  }
+
+  if (!trimmed.startsWith('https://')) {
+    return false;
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+
+    if (
+      (host === 'la3ibkw.com' || host === 'www.la3ibkw.com') &&
+      /^\/api\/storage\/public\/users\/[a-zA-Z0-9_\-]+\/[a-zA-Z0-9_\-.]+\.(jpg|jpeg|png|webp|gif)$/i.test(
+        parsed.pathname
+      ) &&
+      !parsed.search &&
+      !parsed.hash
+    ) {
+      return true;
+    }
+
+    if (host === 'firebasestorage.googleapis.com') {
+      const bucketMatch = /^\/v0\/b\/([^/]+)\/o\/(.+)$/.exec(parsed.pathname);
+      if (!bucketMatch) return false;
+      const [, bucket, encodedPath] = bucketMatch;
+      if (
+        bucket !== 'influential-odyssey-hggh3.firebasestorage.app' &&
+        bucket !== 'influential-odyssey-hggh3.appspot.com'
+      ) {
+        return false;
+      }
+      if (/%2e/i.test(encodedPath) || encodedPath.includes('..')) return false;
+      const decoded = decodeURIComponent(encodedPath);
+      return decoded.startsWith('users/') && !decoded.includes('..') && !decoded.includes('\\');
+    }
+
+    if (
+      host === 'lh3.googleusercontent.com' ||
+      host === 'lh4.googleusercontent.com' ||
+      host === 'lh5.googleusercontent.com' ||
+      host === 'lh6.googleusercontent.com' ||
+      host.endsWith('.googleusercontent.com')
+    ) {
+      return true;
+    }
+
+    if (host === 'images.unsplash.com') {
+      return true;
+    }
+
+    return false;
+  } catch {
+    return false;
+  }
+};
+
+/**
  * Resolves an avatar URL for any player or profile.
  * Ensures guest accounts (unauthenticated, guest ID, or guest username) always display a neutral
  * default profile picture with no human face.
- * Real registered/authenticated users preserve their Google photo, custom uploaded avatar, or profile photo.
+ * Real registered/authenticated users preserve their validated Google photo, custom uploaded avatar, or profile photo.
  */
 export const resolvePlayerAvatar = (user?: Partial<UserProfile> | null): string => {
   if (!user) return DEFAULT_GUEST_AVATAR;
@@ -142,9 +305,57 @@ export const resolvePlayerAvatar = (user?: Partial<UserProfile> | null): string 
     if (!user.avatar || user.avatar.includes('photo-1535713875002') || user.avatar.includes('photo-1534528741775')) {
       return DEFAULT_GUEST_AVATAR;
     }
-    return user.avatar;
+    return isSafeRenderableAvatarCandidate(user.avatar) ? user.avatar : DEFAULT_GUEST_AVATAR;
   }
-  return user.avatar || user.photoURL || DEFAULT_GUEST_AVATAR;
+  if (isSafeRenderableAvatarCandidate(user.avatar)) return user.avatar!.trim();
+  if (isSafeRenderableAvatarCandidate(user.photoURL)) return user.photoURL!.trim();
+  return DEFAULT_GUEST_AVATAR;
+};
+
+/**
+ * Resolves a player's or game organizer's live avatar from currentUser/players state,
+ * falling back to the embedded snapshot avatar or neutral guest silhouette.
+ */
+export const resolveLivePlayerAvatar = (
+  playerOrOrganizer?: {
+    id?: string;
+    uid?: string;
+    userId?: string;
+    username?: string;
+    avatar?: string;
+    photoURL?: string;
+  } | null,
+  players?: UserProfile[] | null,
+  currentUser?: UserProfile | null
+): string => {
+  if (!playerOrOrganizer) return DEFAULT_GUEST_AVATAR;
+  const targetId = playerOrOrganizer.id || playerOrOrganizer.uid || playerOrOrganizer.userId;
+  if (
+    targetId &&
+    currentUser &&
+    (currentUser.id === targetId || currentUser.uid === targetId)
+  ) {
+    return resolvePlayerAvatar(currentUser);
+  }
+  if (targetId && Array.isArray(players)) {
+    const liveMatch = players.find((p) => p.id === targetId || p.uid === targetId);
+    if (liveMatch) {
+      return resolvePlayerAvatar(liveMatch);
+    }
+  }
+  return resolvePlayerAvatar(playerOrOrganizer as Partial<UserProfile>);
+};
+
+/**
+ * Fallback onError handler for <img> avatar tags so broken URLs safely render DEFAULT_GUEST_AVATAR.
+ */
+export const handleAvatarImageError = (
+  e: { currentTarget: HTMLImageElement }
+): void => {
+  const img = e.currentTarget;
+  if (img.dataset.avatarFallbackApplied === 'true') return;
+  img.dataset.avatarFallbackApplied = 'true';
+  img.src = DEFAULT_GUEST_AVATAR;
 };
 
 /**
@@ -448,7 +659,7 @@ export interface ReportDocument {
   reviewedAt?: string;
 }
 
-export type ModerationTargetType = 'user' | 'game' | 'report';
+export type ModerationTargetType = 'user' | 'game' | 'report' | 'badge';
 
 export type ModerationAction = 
   | 'review_report'
@@ -462,7 +673,9 @@ export type ModerationAction =
   | 'edit_game'
   | 'moderate_profile'
   | 'restrict_organizer'
-  | 'restore_organizer';
+  | 'restore_organizer'
+  | 'award_badge'
+  | 'revoke_badge';
 
 export interface ModerationLogEntry {
   id: string;

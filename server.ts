@@ -2,7 +2,6 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
-import crypto from 'crypto';
 import { moderateText } from './src/lib/contentModeration.ts';
 import { sendSupportEmail } from './src/lib/supportMail.ts';
 import {
@@ -199,11 +198,6 @@ app.use((req, res, next) => {
   }
 
   const origin = req.headers.origin;
-  const isComingSoonCookieRoute =
-    req.path === '/api/admin/verify-coming-soon-bypass' ||
-    req.path === '/api/admin/check-coming-soon-bypass' ||
-    req.path === '/api/admin/logout';
-
   res.setHeader('Vary', 'Origin');
 
   const originEval = evaluateOrigin(origin, {
@@ -222,9 +216,6 @@ app.use((req, res, next) => {
       'Content-Type, Authorization, Accept, X-Storage-Category, X-Storage-Target-Id, X-Storage-File-Name, X-Storage-Defer-Replace'
     );
     res.setHeader('Access-Control-Max-Age', '86400');
-    if (isComingSoonCookieRoute) {
-      res.setHeader('Access-Control-Allow-Credentials', 'true');
-    }
   }
 
   if (req.method === 'OPTIONS') {
@@ -471,136 +462,6 @@ app.post('/api/moderate-content', (req, res) => {
     serverLogger.error('moderate_content_error', { error: err }, res.locals?.requestId as string | undefined);
     return res.status(500).json({ success: false, error: 'Moderation check failed.' });
   }
-});
-
-/* ============================================================================
- * TEMPORARY PRE-LAUNCH COMING SOON BYPASS ROUTES (DELETE AT PUBLIC LAUNCH)
- * Strictly isolated to website early-access preview ONLY.
- * NEVER grants administrator privileges or authorizes any /api/admin/* action.
- * ============================================================================ */
-const bypassAttemptMap = new Map<string, { attempts: number; blockedUntil: number }>();
-const BYPASS_SECRET = process.env.ADMIN_BYPASS_SECRET || 'la3ib_admin_bypass_secret_4709_kw_secure';
-
-function getClientIp(req: express.Request): string {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string') return forwarded.split(',')[0].trim();
-  return req.socket.remoteAddress || 'unknown';
-}
-
-function generateComingSoonBypassToken(): string {
-  const payload = {
-    role: 'website_visitor',
-    access: true,
-    exp: Date.now() + 24 * 60 * 60 * 1000
-  };
-  const data = Buffer.from(JSON.stringify(payload)).toString('base64url');
-  const signature = crypto.createHmac('sha256', BYPASS_SECRET).update(data).digest('base64url');
-  return `${data}.${signature}`;
-}
-
-function verifyComingSoonBypassToken(token: string): { valid: boolean } {
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 2) return { valid: false };
-    const [data, signature] = parts;
-    const expectedSignature = crypto.createHmac('sha256', BYPASS_SECRET).update(data).digest('base64url');
-    if (signature.length !== expectedSignature.length) return { valid: false };
-    if (!crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expectedSignature))) {
-      return { valid: false };
-    }
-    const payload = JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
-    if (Date.now() > payload.exp) return { valid: false };
-    return { valid: true };
-  } catch {
-    return { valid: false };
-  }
-}
-
-app.post('/api/admin/verify-coming-soon-bypass', async (req, res) => {
-  res.setHeader('Content-Type', 'application/json');
-  try {
-    const clientIp = getClientIp(req);
-    const now = Date.now();
-    const record = bypassAttemptMap.get(clientIp);
-
-    if (record && record.blockedUntil > now) {
-      const remainingMinutes = Math.ceil((record.blockedUntil - now) / 60000);
-      return res.status(429).json({
-        success: false,
-        rateLimited: true,
-        error: `Too many failed attempts. Please wait ${remainingMinutes} minute(s) before trying again.`,
-        errorAr: `محاولات خاطئة متكررة. يرجى الانتظار لمدة ${remainingMinutes} دقيقة قبل المحاولة مرة أخرى.`
-      });
-    }
-
-    const { password } = req.body || {};
-
-    if (password !== '4709') {
-      const current = record || { attempts: 0, blockedUntil: 0 };
-      current.attempts += 1;
-      if (current.attempts >= 5) {
-        current.blockedUntil = now + 15 * 60 * 1000;
-      }
-      bypassAttemptMap.set(clientIp, current);
-      return res.status(401).json({
-        success: false,
-        error: 'Incorrect administrator bypass password.',
-        errorAr: 'رمز الدخول الخاص بالإدارة غير صحيح.'
-      });
-    }
-
-    bypassAttemptMap.delete(clientIp);
-
-    const bypassToken = generateComingSoonBypassToken();
-    const isSecure = req.secure || req.headers['x-forwarded-proto'] === 'https';
-    res.setHeader(
-      'Set-Cookie',
-      `la3ib_admin_session=${bypassToken}; Path=/; SameSite=Lax; Max-Age=86400; HttpOnly${isSecure ? '; Secure' : ''}`
-    );
-
-    return res.status(200).json({
-      success: true,
-      bypassToken,
-      message: 'Website access granted.'
-    });
-  } catch (err) {
-    serverLogger.error('coming_soon_verify_error', { error: err }, res.locals.requestId as string);
-    return res.status(500).json({
-      success: false,
-      error: 'An unexpected server error occurred during password verification.',
-      errorAr: 'حدث خطأ غير متوقع في الخادم أثناء التحقق.'
-    });
-  }
-});
-
-app.post('/api/admin/check-coming-soon-bypass', (req, res) => {
-  res.setHeader('Content-Type', 'application/json');
-  try {
-    const cookieMatch = req.headers.cookie?.match(/la3ib_admin_session=([^;]+)/);
-    const cookieToken = cookieMatch ? cookieMatch[1].trim() : null;
-    const token =
-      req.body?.token ||
-      (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7).trim() : null) ||
-      cookieToken;
-
-    if (!token || typeof token !== 'string') {
-      return res.status(200).json({ valid: false });
-    }
-    const result = verifyComingSoonBypassToken(token);
-    return res.status(200).json({ valid: result.valid });
-  } catch {
-    return res.status(200).json({ valid: false });
-  }
-});
-
-app.post('/api/admin/logout', (req, res) => {
-  res.setHeader('Content-Type', 'application/json');
-  const isSecure = req.secure || req.headers['x-forwarded-proto'] === 'https';
-  res.setHeader(
-    'Set-Cookie',
-    `la3ib_admin_session=; Path=/; SameSite=Lax; Max-Age=0; HttpOnly; Expires=Thu, 01 Jan 1970 00:00:00 GMT${isSecure ? '; Secure' : ''}`
-  );
-  return res.status(200).json({ success: true, message: 'Preview session cleared successfully.' });
 });
 
 /* ============================================================================

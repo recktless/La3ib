@@ -24,6 +24,27 @@ import {
   SUPPORTED_SKILL_LEVELS,
   KUWAIT_AREAS
 } from '../lib/gameValidation';
+import { MOCK_PLAYERS } from '../data/mockData';
+
+const MOCK_DEMO_USER_IDS = new Set(MOCK_PLAYERS.map((p) => p.id));
+
+function formatAdminActionError(raw: unknown, fallback: string): string {
+  const msg = raw instanceof Error ? raw.message : typeof raw === 'string' ? raw : '';
+  if (!msg) return fallback;
+  if (msg.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(msg) as { error?: string; operationType?: string; path?: string };
+      if (parsed && typeof parsed.error === 'string') {
+        const op = parsed.operationType ? ` [${parsed.operationType}` : '';
+        const pathPart = parsed.path ? ` ${parsed.path}]` : op ? ']' : '';
+        return `${parsed.error}${op}${pathPart}`;
+      }
+    } catch {
+      // Fall through to raw message
+    }
+  }
+  return msg;
+}
 import { 
   ShieldCheck, 
   Shield,
@@ -670,9 +691,18 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
     if (!banPlayerDialog) return;
     const { userId, isPermanent, expiresAt, reason } = banPlayerDialog;
 
-    if (!isPermanent && !expiresAt) {
-      setActionError(t('Please select an expiration date and time for temporary ban.', 'يرجى تحديد تاريخ ووقت انتهاء الحظر المؤقت.'));
-      return;
+    let normalizedExpiresAt: string | null = null;
+    if (!isPermanent) {
+      if (!expiresAt) {
+        setActionError(t('Please select an expiration date and time for temporary ban.', 'يرجى تحديد تاريخ ووقت انتهاء الحظر المؤقت.'));
+        return;
+      }
+      const parsedMs = new Date(expiresAt).getTime();
+      if (Number.isNaN(parsedMs) || parsedMs <= Date.now()) {
+        setActionError(t('Temporary ban expiration must be a valid future date and time.', 'يجب أن يكون تاريخ انتهاء الحظر المؤقت في المستقبل.'));
+        return;
+      }
+      normalizedExpiresAt = new Date(parsedMs).toISOString();
     }
 
     setActionLoadingMap(prev => ({ ...prev, [userId]: true }));
@@ -680,7 +710,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
     try {
       await banPlayer(userId, {
         isPermanent,
-        expiresAt: isPermanent ? null : expiresAt,
+        expiresAt: normalizedExpiresAt,
         reason: reason.trim() || undefined
       });
       setBanPlayerDialog(null);
@@ -688,7 +718,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
       setTimeout(() => setActionFeedback(null), 4000);
     } catch (err: any) {
       console.error('Failed to ban player:', err);
-      setActionError(err?.message || t('Failed to ban player.', 'فشل تطبيق الحظر على اللاعب.'));
+      setActionError(formatAdminActionError(err, t('Failed to ban player.', 'فشل تطبيق الحظر على اللاعب.')));
     } finally {
       setActionLoadingMap(prev => ({ ...prev, [userId]: false }));
     }
@@ -704,7 +734,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
       setTimeout(() => setActionFeedback(null), 4000);
     } catch (err: any) {
       console.error('Failed to lift suspension:', err);
-      setActionError(err?.message || t('Failed to lift suspension.', 'فشل رفع الحظر عن اللاعب.'));
+      setActionError(formatAdminActionError(err, t('Failed to lift suspension.', 'فشل رفع الحظر عن اللاعب.')));
     } finally {
       setActionLoadingMap(prev => ({ ...prev, [userId]: false }));
     }
@@ -850,9 +880,18 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
     });
   }, [games, gameSearchTerm, gameSportFilter, gameStatusFilter]);
 
-  // Filtered players list
-  const filteredPlayers = useMemo(() => {
+  const manageablePlayers = useMemo(() => {
     return players.filter(u => {
+      if (isRealAdmin && (u.isDemoUser || MOCK_DEMO_USER_IDS.has(u.id) || (u.uid && MOCK_DEMO_USER_IDS.has(u.uid)))) {
+        return false;
+      }
+      return true;
+    });
+  }, [players, isRealAdmin]);
+
+  // Filtered players list — exclude local mock/demo profiles in live authenticated Admin Panel
+  const filteredPlayers = useMemo(() => {
+    return manageablePlayers.filter(u => {
       const matchSearch = userSearchTerm === '' ||
         u.name.toLowerCase().includes(userSearchTerm.toLowerCase()) ||
         u.username.toLowerCase().includes(userSearchTerm.toLowerCase()) ||
@@ -866,11 +905,11 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
 
       return matchSearch && matchRole;
     });
-  }, [players, userSearchTerm, userRoleFilter]);
+  }, [manageablePlayers, userSearchTerm, userRoleFilter]);
 
   const badgeDirectoryUsers = useMemo(() => {
     const map = new Map<string, UserProfile>();
-    players.forEach((p) => {
+    manageablePlayers.forEach((p) => {
       const key = p.uid || p.id;
       if (key) map.set(key, p);
     });
@@ -879,7 +918,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
       map.set(myKey, currentUser);
     }
     return Array.from(map.values());
-  }, [players, currentUser]);
+  }, [manageablePlayers, currentUser]);
 
   const filteredBadgeUsers = useMemo(() => {
     const q = badgeUserSearchTerm.trim().toLowerCase();
@@ -1156,7 +1195,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
             <Users className="w-3.5 h-3.5" />
             <span>{t('Athletes & Permissions', 'اللاعبين والصلاحيات')}</span>
             <span className="text-[10px] bg-slate-200 dark:bg-[#1B253D] text-slate-700 dark:text-slate-300 px-1.5 py-0.5 rounded-full font-mono">
-              {players.length}
+              {manageablePlayers.length}
             </span>
           </button>
 
@@ -2006,7 +2045,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
                               <button
                                 type="button"
                                 onClick={() => setAthletePrivilegeDialog({
-                                  userId: u.id,
+                                  userId: u.uid || u.id,
                                   userName: u.name,
                                   currentCanOrganize: !isRestricted,
                                   reason: isRestricted ? 'Host privilege restored after review' : 'Restricted host privilege due to community guidelines'
@@ -2023,24 +2062,27 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
                               {isBanned ? (
                                 <button
                                   type="button"
-                                  onClick={() => handleUnbanPlayer(u.id, u.name)}
-                                  disabled={Boolean(actionLoadingMap[u.id])}
+                                  onClick={() => handleUnbanPlayer(u.uid || u.id, u.name)}
+                                  disabled={Boolean(actionLoadingMap[u.uid || u.id])}
                                   className="flex-1 sm:flex-none justify-center px-2.5 py-1 rounded-lg text-xs font-bold bg-amber-100 hover:bg-amber-200 dark:bg-amber-950/80 dark:hover:bg-amber-900 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800 transition-colors cursor-pointer"
                                 >
-                                  {actionLoadingMap[u.id] ? t('Unbanning...', 'جارٍ الإلغاء...') : t('Unban Player', 'رفع الحظر')}
+                                  {actionLoadingMap[u.uid || u.id] ? t('Unbanning...', 'جارٍ الإلغاء...') : t('Unban Player', 'رفع الحظر')}
                                 </button>
                               ) : (
                                 <button
                                   type="button"
-                                  onClick={() => setBanPlayerDialog({
-                                    userId: u.id,
-                                    userName: u.name,
-                                    accountHandle: u.username,
-                                    isPermanent: true,
-                                    expiresAt: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 16),
-                                    reason: ''
-                                  })}
-                                  disabled={Boolean(actionLoadingMap[u.id])}
+                                  onClick={() => {
+                                    setActionError(null);
+                                    setBanPlayerDialog({
+                                      userId: u.uid || u.id,
+                                      userName: u.name,
+                                      accountHandle: u.username,
+                                      isPermanent: true,
+                                      expiresAt: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 16),
+                                      reason: ''
+                                    });
+                                  }}
+                                  disabled={Boolean(actionLoadingMap[u.uid || u.id])}
                                   className="flex-1 sm:flex-none justify-center px-2.5 py-1 rounded-lg text-xs font-bold bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/60 dark:hover:bg-rose-900/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 transition-colors cursor-pointer"
                                 >
                                   {t('Ban Player', 'حظر اللاعب')}
@@ -2050,13 +2092,13 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
                               <button
                                 type="button"
                                 onClick={() => setDeletePlayerDialog({
-                                  userId: u.id,
+                                  userId: u.uid || u.id,
                                   userName: u.name,
                                   accountHandle: u.username,
                                   confirmationText: '',
                                   reason: ''
                                 })}
-                                disabled={Boolean(actionLoadingMap[u.id])}
+                                disabled={Boolean(actionLoadingMap[u.uid || u.id])}
                                 className="flex-1 sm:flex-none justify-center px-2 py-1 rounded-lg text-xs font-bold bg-red-600 hover:bg-red-700 text-white transition-colors cursor-pointer flex items-center gap-1"
                                 title={t('Permanently Delete Player Account', 'حذف حساب اللاعب نهائياً')}
                               >
@@ -3384,11 +3426,25 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
               />
             </div>
 
+            {/* Inline Error Banner inside Ban Dialog (visible above z-[75] backdrop) */}
+            {actionError && (
+              <div className="p-3 bg-red-50 dark:bg-red-950/80 border border-red-200 dark:border-red-800 rounded-xl text-xs text-red-800 dark:text-red-200 flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <p className="font-bold">{t('Operation Failed', 'فشلت العملية')}</p>
+                  <p className="text-[11px] text-red-700 dark:text-red-300 break-words">{actionError}</p>
+                </div>
+              </div>
+            )}
+
             {/* Actions */}
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-[#22304E]">
               <button
                 type="button"
-                onClick={() => setBanPlayerDialog(null)}
+                onClick={() => {
+                  setActionError(null);
+                  setBanPlayerDialog(null);
+                }}
                 className="px-3.5 py-1.5 bg-slate-100 hover:bg-slate-200 dark:bg-[#1B253D] dark:hover:bg-[#22304E] text-slate-700 dark:text-slate-300 font-bold text-xs rounded-lg cursor-pointer"
               >
                 {t('Cancel', 'إلغاء')}

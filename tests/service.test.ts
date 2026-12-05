@@ -1106,6 +1106,30 @@ describe('Phase 4: Service-Level Firestore Integration Tests', () => {
       let moderationPayload: any = null;
       let auditLogPayload: any = null;
 
+      _setTestAuthInstance({
+        currentUser: { uid: 'user-auth-1', email: 'admin@la3ib.kw', emailVerified: true }
+      } as any);
+
+      mocks.getDoc.mockImplementation(async (ref: any) => {
+        const refPath = String(ref?.path || '');
+        if (refPath === 'admins/user-auth-1') {
+          return createDocSnap('user-auth-1', true, {
+            uid: 'user-auth-1',
+            role: 'admin',
+            active: true,
+            revokedAt: null
+          });
+        }
+        if (refPath === 'users/target-athlete-1') {
+          return createDocSnap('target-athlete-1', true, {
+            id: 'target-athlete-1',
+            uid: 'target-athlete-1',
+            canOrganize: true
+          });
+        }
+        return createDocSnap(ref?.id || 'missing', false);
+      });
+
       mocks.updateDoc.mockImplementation(async (_ref: any, payload: any) => {
         updatePayload = payload;
       });

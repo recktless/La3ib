@@ -114,6 +114,12 @@ import {
   type GameScheduleLike
 } from './gameLifecycle';
 import {
+  evaluateModerationStatus,
+  mergeModerationIntoProfile,
+  parseModerationExpiryMs,
+  type UserModerationRecord
+} from './userModeration';
+import {
   buildPrivateSupportAttachmentRef,
   extractLa3ibStoragePathFromUrl,
   isSafeBannerImageUrl,
@@ -845,15 +851,31 @@ export async function deleteCurrentUserAccount(reauthPassword?: string): Promise
     throw new Error('Please enter your password to confirm account deletion.');
   }
 
-  // 2. Fetch user's current username to release the username reservation
+  // 2. Enforce authoritative moderation checks & fetch user's current username
   let currentUsername: string | null = null;
+  let existingUserData: Record<string, any> | null = null;
+  let authoritativeModData: Record<string, any> | null = null;
   try {
-    const userSnap = await getDoc(doc(dbInstance, 'users', uid));
+    const [modSnap, userSnap] = await Promise.all([
+      getDoc(doc(dbInstance, 'userModeration', uid)).catch(() => null),
+      getDoc(doc(dbInstance, 'users', uid))
+    ]);
+    if (modSnap && modSnap.exists()) {
+      authoritativeModData = modSnap.data() as Record<string, any>;
+    }
     if (userSnap.exists()) {
-      currentUsername = userSnap.data()?.username || null;
+      existingUserData = userSnap.data() as Record<string, any>;
+      currentUsername = existingUserData?.username || null;
     }
   } catch (err) {
-    console.warn('[Account Deletion] Could not fetch username for release:', err);
+    console.warn('[Account Deletion] Could not fetch user or moderation state:', err);
+  }
+
+  const deletionModerationStatus = evaluateModerationStatus(authoritativeModData, existingUserData, Date.now());
+  if (deletionModerationStatus.isBanned || deletionModerationStatus.isHostingRestricted) {
+    throw new Error(
+      'Account deletion is blocked while an active moderation restriction or suspension is in effect. Please contact support.'
+    );
   }
 
   // 3. Safe cleanup of user-owned collections & subcollections
@@ -1308,6 +1330,47 @@ async function _executeCreateOrFetchUserProfile(
     throw new ProfileInitializationError('public_profile', true);
   }
 
+  // 1b. Read authoritative moderation record (/userModeration/{uid}) before profile recovery/creation
+  let authoritativeModData: UserModerationRecord | null = null;
+  try {
+    const modSnap = await getDoc(doc(dbInstance, 'userModeration', uid));
+    if (modSnap && modSnap.exists()) {
+      authoritativeModData = modSnap.data() as UserModerationRecord;
+    }
+  } catch (modErr) {
+    logAuthErrorSafely('profile_read_moderation', modErr);
+  }
+
+  const initialModerationStatus = evaluateModerationStatus(authoritativeModData, existingPublicData, Date.now());
+
+  // If the public profile is missing AND the user has an active ban in /userModeration/{uid},
+  // refuse to recreate an unrestricted /users/{uid} document.
+  const initialEmail = authEmail || legacyEmailOnPublicDoc || '';
+  if (!existingPublicData && initialModerationStatus.isBanned) {
+    const fallbackName = (firebaseUser.displayName || (initialEmail ? initialEmail.split('@')[0] : 'Athlete')).trim() || 'Athlete';
+    const syntheticProfile: UserProfile = {
+      id: uid,
+      uid,
+      name: fallbackName,
+      username: buildSanitizedUsernameBase(initialEmail.split('@')[0] || 'athlete', uid),
+      avatar: validPhotoURL || DEFAULT_GUEST_AVATAR,
+      area: 'Kuwait City',
+      bio: '',
+      favoriteSports: ['Football', 'Padel'],
+      skills: { Football: 'Intermediate', Padel: 'Beginner' },
+      gamesPlayed: 0,
+      gamesHosted: 0,
+      attendanceRate: 100,
+      isOrganizer: false,
+      canOrganize: false,
+      isAdmin: false,
+      email: initialEmail,
+      privacy: { showAge: true, showPhone: false, allowDirectInvites: true },
+      isDemoUser: false
+    };
+    return mergeModerationIntoProfile(syntheticProfile, authoritativeModData, Date.now());
+  }
+
   // 2. Fetch or initialize private account data (email, sensitive data)
   let resolvedEmail = authEmail || legacyEmailOnPublicDoc || '';
   let privateDocExists = false;
@@ -1357,10 +1420,11 @@ async function _executeCreateOrFetchUserProfile(
   // NEVER trust profile fields, client state, initialInfo, or hardcoded emails.
   const isUserAdmin = await checkIsAdminInFirestore(firebaseUser);
 
-  // If public profile already existed, return normalized existing profile without overwriting it
+  // If public profile already existed, return normalized existing profile merged with authoritative moderation
   if (existingPublicData) {
     if (emailKey) clearPendingRegistrationProfile(emailKey);
-    return normalizeExistingUserProfile(uid, existingPublicData, resolvedEmail, isUserAdmin, validPhotoURL);
+    const normalizedProfile = normalizeExistingUserProfile(uid, existingPublicData, resolvedEmail, isUserAdmin, validPhotoURL);
+    return mergeModerationIntoProfile(normalizedProfile, authoritativeModData, Date.now());
   }
 
   // 4. Initialize missing public profile (new registration OR recovering a partially created account)
@@ -1461,7 +1525,7 @@ async function _executeCreateOrFetchUserProfile(
     friendCount: 0,
     attendanceRate: 100,
     isOrganizer: false,
-    canOrganize: true,
+    ...(initialModerationStatus.isHostingRestricted ? {} : { canOrganize: true }),
     role: isUserAdmin ? 'admin' : 'player',
     isAdmin: isUserAdmin,
     age: resolvedAge,
@@ -1502,14 +1566,15 @@ async function _executeCreateOrFetchUserProfile(
 
   if (emailKey) clearPendingRegistrationProfile(emailKey);
 
-  return {
+  const createdProfile: UserProfile = {
     ...sanitizedPublicProfile,
     privacy: {
       ...sanitizedPublicProfile.privacy,
       showPhone: false
     },
     email: resolvedEmail
-  } as UserProfile;
+  };
+  return mergeModerationIntoProfile(createdProfile, authoritativeModData, Date.now());
 }
 
 export async function updateUserProfileInFirestore(
@@ -2691,9 +2756,11 @@ export async function createGameInFirestore(
 
   try {
     // 15-second write timeout protection to prevent infinite hanging if connection stalls
+    const userModerationDocRef = doc(dbInstance, 'userModeration', organizerUser.uid);
     const writeOperation = runTransaction(dbInstance, async (transaction) => {
-      // 1. Read user moderation flags, hosting limit record, and target game doc inside transaction
-      const [userSnap, limitSnap, existingGameSnap] = await Promise.all([
+      // 1. Read authoritative moderation doc, legacy user doc, hosting limit record, and target game doc inside transaction
+      const [modSnap, userSnap, limitSnap, existingGameSnap] = await Promise.all([
+        transaction.get(userModerationDocRef),
         transaction.get(userDocRef),
         transaction.get(hostingLimitDocRef),
         transaction.get(gameDocRef)
@@ -2703,14 +2770,16 @@ export async function createGameInFirestore(
         throw new Error('A game with this identifier already exists. Please try again.');
       }
 
-      if (userSnap.exists()) {
-        const userData = userSnap.data() as Record<string, any>;
-        if (userData.isBanned === true) {
-          throw new Error('Your account is currently suspended and restricted from organizing matches.');
-        }
-        if (userData.canOrganize === false) {
-          throw new Error('Your account is currently not allowed to organize games or book pitches. Please contact an administrator for assistance.');
-        }
+      const modData = modSnap && modSnap.exists() ? (modSnap.data() as Record<string, any>) : null;
+      const userData = userSnap && userSnap.exists() ? (userSnap.data() as Record<string, any>) : null;
+      const authoritativeNowMs = Date.now() + effectiveTimeOffsetMs;
+      const moderationStatus = evaluateModerationStatus(modData, userData, authoritativeNowMs);
+
+      if (moderationStatus.isBanned) {
+        throw new Error('Your account is currently suspended and restricted from organizing matches.');
+      }
+      if (!moderationStatus.canOrganize) {
+        throw new Error('Your account is currently not allowed to organize games or book pitches. Please contact an administrator for assistance.');
       }
 
       const existingLimitRecord = limitSnap.exists()
@@ -2720,7 +2789,6 @@ export async function createGameInFirestore(
           )
         : null;
 
-      const authoritativeNowMs = Date.now() + effectiveTimeOffsetMs;
       const { nextDailyCount } = computeNextHostingLimitWrite(existingLimitRecord, authoritativeNowMs);
 
       // 2. Atomically create the game and update the authoritative hosting limit counter
@@ -7507,11 +7575,102 @@ export async function fetchAthleteDirectory(limitCount = 60): Promise<UserProfil
 }
 
 /**
- * Sets an athlete's match-organizing privilege (`canOrganize`).
- * Authorized for trusted administrators only.
+ * Reads a user's authoritative moderation record from `/userModeration/{userId}`.
+ */
+export async function fetchUserModerationRecord(userId: string): Promise<UserModerationRecord | null> {
+  if (!dbInstance || !userId) return null;
+  try {
+    const snap = await getDoc(doc(dbInstance, 'userModeration', userId));
+    if (!snap || !snap.exists()) return null;
+    return snap.data() as UserModerationRecord;
+  } catch (err) {
+    console.warn(`[Moderation] Could not read userModeration/${userId}:`, err);
+    return null;
+  }
+}
+
+/**
+ * Subscribes in real time to a user's authoritative moderation record `/userModeration/{userId}`.
+ * Authorized for the user themselves (`isOwner(userId)`) or an active administrator (`isAdmin()`).
+ */
+export function subscribeToUserModeration(
+  userId: string,
+  onModeration: (record: UserModerationRecord | null) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  if (!dbInstance || !userId) {
+    onModeration(null);
+    return () => {};
+  }
+  const modDocRef = doc(dbInstance, 'userModeration', userId);
+  return onSnapshot(
+    modDocRef,
+    (snap) => {
+      onModeration(snap.exists() ? (snap.data() as UserModerationRecord) : null);
+    },
+    (err) => {
+      console.warn(`[Moderation] Listener error on userModeration/${userId}:`, err);
+      onError?.(err);
+    }
+  );
+}
+
+/**
+ * Subscribes in real time to all authoritative moderation records `/userModeration`.
+ * Authorized exclusively for verified active administrators (`allow list: if isAdmin()`).
+ */
+export function subscribeToAllUserModeration(
+  onRecords: (recordsByUid: Record<string, UserModerationRecord>) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  if (!dbInstance) {
+    onRecords({});
+    return () => {};
+  }
+  const modColRef = collection(dbInstance, 'userModeration');
+  return onSnapshot(
+    modColRef,
+    (snap) => {
+      const map: Record<string, UserModerationRecord> = {};
+      snap.forEach((d) => {
+        const data = d.data() as Partial<UserModerationRecord>;
+        map[d.id] = {
+          ...data,
+          uid: data.uid || d.id
+        } as UserModerationRecord;
+      });
+      onRecords(map);
+    },
+    (err) => {
+      console.warn('[Moderation] Listener error on userModeration collection:', err);
+      onError?.(err);
+    }
+  );
+}
+
+/**
+ * Helper to check whether a target UID holds an active admin record in `/admins/{uid}`.
+ */
+async function isTargetActiveAdminInFirestore(targetUserId: string): Promise<boolean> {
+  if (!dbInstance || !targetUserId) return false;
+  try {
+    const adminSnap = await getDoc(doc(dbInstance, 'admins', targetUserId));
+    if (adminSnap && typeof adminSnap.exists === 'function' && adminSnap.exists()) {
+      return isAdminRegistryRecordActive(adminSnap.data() as any, targetUserId, true);
+    }
+  } catch {
+    // Ignore read failures on non-existent target admin records
+  }
+  return false;
+}
+
+/**
+ * Sets an athlete's match-organizing privilege (`canOrganize`) in authoritative `/userModeration/{userId}`
+ * and scrubs legacy public fields from `/users/{userId}` if the public profile exists.
+ * Authorized for verified active administrators only.
  */
 export async function setAthleteOrganizingStatus(
-  userId: string, 
+  userId: string,
   canOrganize: boolean,
   reason?: string
 ): Promise<void> {
@@ -7521,31 +7680,106 @@ export async function setAthleteOrganizingStatus(
     throw new Error('User must be authenticated to update athlete privileges.');
   }
 
+  const isAdminUser = await checkIsAdminInFirestore();
+  if (!isAdminUser) {
+    throw new Error('Missing or insufficient permissions. Verified administrator privileges are required.');
+  }
+
+  if (!canOrganize && userId === currentAuthUser.uid) {
+    throw new Error('Administrators cannot restrict their own organizing privileges.');
+  }
+
+  const moderationDocRef = doc(dbInstance, 'userModeration', userId);
   const userDocRef = doc(dbInstance, 'users', userId);
   const nowISO = new Date().toISOString();
+  const cleanReason =
+    reason?.trim() ||
+    (canOrganize
+      ? 'Organizer privilege restored by administrator'
+      : 'Organizer privilege restricted due to policy violation');
 
   try {
-    await updateDoc(userDocRef, {
-      canOrganize,
-      updatedAt: nowISO
-    });
+    if (!canOrganize) {
+      const targetIsAdmin = await isTargetActiveAdminInFirestore(userId);
+      if (targetIsAdmin) {
+        throw new Error('Cannot restrict another active administrator account.');
+      }
+    }
+
+    let existingMod: Record<string, any> | null = null;
+    try {
+      const modSnap = await getDoc(moderationDocRef);
+      if (modSnap && typeof modSnap.exists === 'function' && modSnap.exists()) {
+        existingMod = modSnap.data() as Record<string, any>;
+      }
+    } catch {
+      existingMod = null;
+    }
+
+    await setDoc(
+      moderationDocRef,
+      {
+        userId,
+        uid: userId,
+        isBanned: Boolean(existingMod?.isBanned),
+        isSuspended: Boolean(existingMod?.isSuspended || existingMod?.isBanned),
+        canOrganize,
+        hostingRestrictionReason: canOrganize ? null : cleanReason,
+        hostingRestrictedAt: canOrganize ? null : nowISO,
+        hostingRestrictedBy: canOrganize ? null : currentAuthUser.uid,
+        hostingRestrictionExpiresAt: null,
+        hostingRestrictionExpiresAtTs: null,
+        updatedAt: nowISO,
+        updatedBy: currentAuthUser.uid
+      },
+      { merge: true }
+    );
+
+    // Scrub legacy public moderation fields only if users/{userId} exists (non-fatal if absent)
+    let userSnap: any = null;
+    try {
+      userSnap = await getDoc(userDocRef);
+    } catch {
+      userSnap = null;
+    }
+    const shouldScrubUserDoc =
+      !userSnap || typeof userSnap.exists !== 'function' || userSnap.exists();
+    if (shouldScrubUserDoc) {
+      try {
+        await updateDoc(userDocRef, {
+          canOrganize: deleteField(),
+          hostingRestrictionReason: deleteField(),
+          hostingRestrictedAt: deleteField(),
+          hostingRestrictedBy: deleteField(),
+          hostingRestrictionExpiresAt: deleteField(),
+          hostingRestrictionExpiresAtTs: deleteField(),
+          updatedAt: nowISO
+        });
+      } catch (scrubErr: any) {
+        if (scrubErr?.code !== 'not-found') {
+          console.warn(`[Moderation] Non-fatal legacy scrub notice for users/${userId}:`, scrubErr);
+        }
+      }
+    }
 
     await logModerationAction({
-      action: 'resolve_report',
+      action: canOrganize ? 'restore_organizer' : 'restrict_organizer',
       targetType: 'user',
       targetId: userId,
-      reason: reason || (canOrganize ? 'Organizer privilege restored' : 'Organizer privilege restricted due to policy violation')
+      reason: cleanReason
     });
 
-    console.log(`[Moderation] Set canOrganize = ${canOrganize} for user ${userId}`);
+    console.log(`[Moderation] Set authoritative canOrganize = ${canOrganize} in userModeration/${userId}`);
   } catch (err: any) {
     console.error(`[Moderation] Failed to set organizing status for ${userId}:`, err);
-    handleFirestoreError(err, OperationType.UPDATE, `users/${userId}`);
+    handleFirestoreError(err, OperationType.WRITE, `userModeration/${userId}`);
   }
 }
 
 /**
- * Bans a player account with permanent or temporary expiration and audit logging.
+ * Bans a player account by writing the authoritative moderation record to `/userModeration/{userId}`
+ * (with real Date/Timestamp expiry for temporary bans), scrubbing legacy public moderation fields
+ * from `/users/{userId}` if it exists, and writing an immutable `/moderationLogs` entry.
  * Admin-only operation. Prevents self-ban or banning fellow administrators.
  */
 export async function banPlayerInFirestore(
@@ -7562,45 +7796,105 @@ export async function banPlayerInFirestore(
     throw new Error('User must be authenticated to ban player accounts.');
   }
 
+  const isAdminUser = await checkIsAdminInFirestore();
+  if (!isAdminUser) {
+    throw new Error('Missing or insufficient permissions. Verified administrator privileges are required.');
+  }
+
   if (userId === currentAuthUser.uid) {
     throw new Error('Administrators cannot ban their own account.');
   }
 
+  let normalizedExpiresAt: string | null = null;
+  let normalizedExpiresAtTs: Date | null = null;
+  if (!params.isPermanent) {
+    const expiryMs = parseModerationExpiryMs(params.expiresAt);
+    if (expiryMs === null || expiryMs <= Date.now()) {
+      throw new Error('Temporary bans require a valid future expiration date/time.');
+    }
+    normalizedExpiresAt = new Date(expiryMs).toISOString();
+    normalizedExpiresAtTs = new Date(expiryMs);
+  }
+
+  const moderationDocRef = doc(dbInstance, 'userModeration', userId);
   const userDocRef = doc(dbInstance, 'users', userId);
   const nowISO = new Date().toISOString();
+  const cleanReason = params.reason?.trim() || 'Account suspended for policy violations';
 
   try {
-    const targetSnap = await getDoc(userDocRef);
-    if (targetSnap.exists() && targetSnap.data()?.isAdmin) {
+    const targetIsAdmin = await isTargetActiveAdminInFirestore(userId);
+    if (targetIsAdmin) {
       throw new Error('Cannot ban another administrator account.');
     }
 
-    await updateDoc(userDocRef, {
-      isBanned: true,
-      banReason: params.reason?.trim() || 'Account suspended for policy violations',
-      bannedAt: nowISO,
-      banExpiresAt: params.isPermanent ? null : (params.expiresAt || null),
-      bannedBy: currentAuthUser.uid,
-      canOrganize: false,
-      updatedAt: nowISO
-    });
+    let targetSnap: any = null;
+    try {
+      targetSnap = await getDoc(userDocRef);
+    } catch {
+      targetSnap = null;
+    }
+    if (targetSnap && typeof targetSnap.exists === 'function' && targetSnap.exists() && targetSnap.data()?.isAdmin) {
+      throw new Error('Cannot ban another administrator account.');
+    }
+
+    await setDoc(
+      moderationDocRef,
+      {
+        userId,
+        uid: userId,
+        isBanned: true,
+        isSuspended: true,
+        banReason: cleanReason,
+        bannedAt: nowISO,
+        banExpiresAt: normalizedExpiresAt,
+        banExpiresAtTs: normalizedExpiresAtTs,
+        bannedBy: currentAuthUser.uid,
+        canOrganize: false,
+        updatedAt: nowISO,
+        updatedBy: currentAuthUser.uid
+      },
+      { merge: true }
+    );
+
+    // Scrub prohibited legacy moderation fields from public /users/{userId} ONLY if it exists
+    if (targetSnap && typeof targetSnap.exists === 'function' && targetSnap.exists()) {
+      try {
+        await updateDoc(userDocRef, {
+          isBanned: deleteField(),
+          isSuspended: deleteField(),
+          banReason: deleteField(),
+          bannedAt: deleteField(),
+          banExpiresAt: deleteField(),
+          banExpiresAtTs: deleteField(),
+          bannedBy: deleteField(),
+          canOrganize: deleteField(),
+          updatedAt: nowISO
+        });
+      } catch (scrubErr: any) {
+        if (scrubErr?.code !== 'not-found') {
+          console.warn(`[Moderation] Non-fatal legacy scrub notice for users/${userId}:`, scrubErr);
+        }
+      }
+    }
 
     await logModerationAction({
       action: 'ban_user',
       targetType: 'user',
       targetId: userId,
-      reason: `[${params.isPermanent ? 'Permanent' : 'Temporary until ' + params.expiresAt}] ${params.reason || 'Account suspended'}`
+      reason: `[${params.isPermanent ? 'Permanent' : 'Temporary until ' + normalizedExpiresAt}] ${cleanReason}`
     });
 
-    console.log(`[Moderation] Banned user ${userId} (permanent=${params.isPermanent})`);
+    console.log(`[Moderation] Banned user in userModeration/${userId} (permanent=${params.isPermanent})`);
   } catch (err: any) {
     console.error(`[Moderation] Failed to ban user ${userId}:`, err);
-    handleFirestoreError(err, OperationType.UPDATE, `users/${userId}`);
+    handleFirestoreError(err, OperationType.WRITE, `userModeration/${userId}`);
   }
 }
 
 /**
- * Unbans a player account, clearing active ban restrictions and logging the audit event.
+ * Unbans a player account in authoritative `/userModeration/{userId}`, preserving any
+ * independent hosting restriction, scrubbing legacy ban fields from `/users/{userId}` if it exists,
+ * and logging the audit event.
  * Admin-only operation.
  */
 export async function unbanPlayerInFirestore(
@@ -7613,29 +7907,90 @@ export async function unbanPlayerInFirestore(
     throw new Error('User must be authenticated to unban player accounts.');
   }
 
+  const isAdminUser = await checkIsAdminInFirestore();
+  if (!isAdminUser) {
+    throw new Error('Missing or insufficient permissions. Verified administrator privileges are required.');
+  }
+
+  const moderationDocRef = doc(dbInstance, 'userModeration', userId);
   const userDocRef = doc(dbInstance, 'users', userId);
   const nowISO = new Date().toISOString();
+  const cleanReason = reason?.trim() || 'Account suspension lifted by administrator';
 
   try {
-    await updateDoc(userDocRef, {
-      isBanned: false,
-      banExpiresAt: null,
-      unbannedAt: nowISO,
-      unbannedBy: currentAuthUser.uid,
-      updatedAt: nowISO
-    });
+    let existingMod: Record<string, any> | null = null;
+    try {
+      const modSnap = await getDoc(moderationDocRef);
+      if (modSnap && typeof modSnap.exists === 'function' && modSnap.exists()) {
+        existingMod = modSnap.data() as Record<string, any>;
+      }
+    } catch {
+      existingMod = null;
+    }
+
+    const hasIndependentHostingRestriction = Boolean(
+      existingMod?.hostingRestrictedAt ||
+      existingMod?.hostingRestrictionReason ||
+      existingMod?.hostingRestrictionExpiresAt ||
+      existingMod?.hostingRestrictionExpiresAtTs
+    );
+
+    await setDoc(
+      moderationDocRef,
+      {
+        userId,
+        uid: userId,
+        isBanned: false,
+        isSuspended: false,
+        banReason: null,
+        banExpiresAt: null,
+        banExpiresAtTs: null,
+        unbannedAt: nowISO,
+        unbannedBy: currentAuthUser.uid,
+        canOrganize: hasIndependentHostingRestriction ? false : true,
+        updatedAt: nowISO,
+        updatedBy: currentAuthUser.uid
+      },
+      { merge: true }
+    );
+
+    // Scrub legacy ban fields from public /users/{userId} ONLY if it exists
+    let targetSnap: any = null;
+    try {
+      targetSnap = await getDoc(userDocRef);
+    } catch {
+      targetSnap = null;
+    }
+    if (targetSnap && typeof targetSnap.exists === 'function' && targetSnap.exists()) {
+      try {
+        await updateDoc(userDocRef, {
+          isBanned: deleteField(),
+          isSuspended: deleteField(),
+          banReason: deleteField(),
+          bannedAt: deleteField(),
+          banExpiresAt: deleteField(),
+          banExpiresAtTs: deleteField(),
+          bannedBy: deleteField(),
+          updatedAt: nowISO
+        });
+      } catch (scrubErr: any) {
+        if (scrubErr?.code !== 'not-found') {
+          console.warn(`[Moderation] Non-fatal legacy scrub notice for users/${userId}:`, scrubErr);
+        }
+      }
+    }
 
     await logModerationAction({
       action: 'unban_user',
       targetType: 'user',
       targetId: userId,
-      reason: reason?.trim() || 'Account suspension lifted by administrator'
+      reason: cleanReason
     });
 
-    console.log(`[Moderation] Unbanned user ${userId}`);
+    console.log(`[Moderation] Unbanned user in userModeration/${userId}`);
   } catch (err: any) {
     console.error(`[Moderation] Failed to unban user ${userId}:`, err);
-    handleFirestoreError(err, OperationType.UPDATE, `users/${userId}`);
+    handleFirestoreError(err, OperationType.WRITE, `userModeration/${userId}`);
   }
 }
 

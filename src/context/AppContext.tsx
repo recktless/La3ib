@@ -147,8 +147,15 @@ import {
   fetchUserBadgesFromFirestore,
   subscribeToUserBadges,
   awardUserBadgeInFirestore,
-  revokeUserBadgeInFirestore
+  revokeUserBadgeInFirestore,
+  subscribeToUserModeration,
+  subscribeToAllUserModeration
 } from '../lib/firebase';
+import {
+  evaluateModerationStatus,
+  mergeModerationIntoProfile,
+  type UserModerationRecord
+} from '../lib/userModeration';
 import type { User as FirebaseUser } from 'firebase/auth';
 import confetti from 'canvas-confetti';
 import { resolveGameLocation, coordinatesToLatLng } from '../lib/location';
@@ -525,12 +532,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const activeAuthUidRef = useRef<string | null>(null);
   const evaluatedOnboardingUidRef = useRef<string | null>(null);
 
-  const isAccountBanned = useMemo(() => {
-    if (!currentUser || currentUser.id === 'guest') return false;
-    if (!currentUser.isBanned) return false;
-    if (!currentUser.banExpiresAt) return true; // Permanent ban
-    return new Date(currentUser.banExpiresAt).getTime() > Date.now();
-  }, [currentUser]);
+  const [currentUserModeration, setCurrentUserModeration] = useState<UserModerationRecord | null>(null);
+  const [allUserModerationMap, setAllUserModerationMap] = useState<Record<string, UserModerationRecord>>({});
   const [demoPlayers, setDemoPlayers] = useState<UserProfile[]>(MOCK_PLAYERS);
   const [firestorePlayers, setFirestorePlayers] = useState<UserProfile[]>([]);
   const [isPlayersLoading, setIsPlayersLoading] = useState<boolean>(false);
@@ -553,6 +556,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const authoritativeNowMs =
     clockTickMs + (Number.isFinite(serverTimeOffsetMs) ? serverTimeOffsetMs : 0);
+
+  const isAccountBanned = useMemo(() => {
+    if (!currentUser || currentUser.id === 'guest') return false;
+    return evaluateModerationStatus(currentUserModeration, currentUser, authoritativeNowMs).isBanned;
+  }, [currentUser, currentUserModeration, authoritativeNowMs]);
 
   const hostingLimitRecord =
     authStatus === 'authenticated' && !isDemoActive
@@ -698,17 +706,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setPlayersRefreshKey(k => k + 1);
   };
 
+  // Merge authoritative /userModeration records into real Firestore player profiles
+  const enrichedFirestorePlayers = useMemo(() => {
+    return firestorePlayers.map((p) => {
+      const key = p.uid || p.id;
+      const modRecord = allUserModerationMap[key] || allUserModerationMap[p.id] || null;
+      const normalized = { ...p, isDemoUser: Boolean(p.isDemoUser) };
+      return modRecord
+        ? mergeModerationIntoProfile(normalized, modRecord, authoritativeNowMs)
+        : normalized;
+    });
+  }, [firestorePlayers, allUserModerationMap, authoritativeNowMs]);
+
   // Base list of all loaded players before blocking filter
   const allKnownPlayers = useMemo(() => {
+    const taggedDemoPlayers = demoPlayers.map(m => ({ ...m, isDemoUser: true }));
     return authStatus === 'authenticated'
-      ? (firestorePlayers.length > 0
+      ? (enrichedFirestorePlayers.length > 0
           ? [
-              ...firestorePlayers,
-              ...demoPlayers.filter(m => m.id !== 'user-current' && !firestorePlayers.some(f => f.id === m.id || f.username === m.username))
+              ...enrichedFirestorePlayers,
+              ...taggedDemoPlayers.filter(m => m.id !== 'user-current' && !enrichedFirestorePlayers.some(f => f.id === m.id || f.username === m.username))
             ]
-          : demoPlayers.filter(m => m.id !== 'user-current'))
-      : demoPlayers;
-  }, [authStatus, firestorePlayers, demoPlayers]);
+          : taggedDemoPlayers.filter(m => m.id !== 'user-current'))
+      : taggedDemoPlayers;
+  }, [authStatus, enrichedFirestorePlayers, demoPlayers]);
 
   // Authenticated & Demo Mode: Exclude current user, dummy placeholders, and blocked users from normal player discovery and listings
   const players = useMemo(() => {
@@ -983,7 +1004,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setFirestorePlayers(realPlayers);
         if (firebaseUser?.uid) {
           const myProfile = realPlayers.find(p => p.id === firebaseUser.uid || p.uid === firebaseUser.uid);
-          if (myProfile && myProfile.canOrganize !== undefined) {
+          if (myProfile && !currentUserModeration && myProfile.canOrganize !== undefined) {
             setCurrentUser(prev => prev.canOrganize !== myProfile.canOrganize ? { ...prev, canOrganize: myProfile.canOrganize } : prev);
           }
         }
@@ -1005,6 +1026,49 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       unsubscribe();
     };
   }, [authStatus, playersRefreshKey]);
+
+  // Real-time subscription to signed-in user's authoritative moderation record (/userModeration/{uid})
+  useEffect(() => {
+    if (authStatus !== 'authenticated' || !firebaseUser?.uid || isDemoActive) {
+      setCurrentUserModeration(null);
+      return;
+    }
+
+    const unsubscribe = subscribeToUserModeration(
+      firebaseUser.uid,
+      (record) => {
+        setCurrentUserModeration(record);
+        setCurrentUser((prev) => {
+          if (!prev || prev.id === 'guest') return prev;
+          return mergeModerationIntoProfile(prev, record, authoritativeNowMs);
+        });
+      },
+      (err) => {
+        console.warn('[AppContext] userModeration listener notice:', err);
+      }
+    );
+
+    return () => unsubscribe();
+  }, [authStatus, firebaseUser?.uid, isDemoActive]);
+
+  // Real-time subscription to all authoritative moderation records (/userModeration) for verified admins
+  useEffect(() => {
+    if (authStatus !== 'authenticated' || isDemoActive || !currentUser.isAdmin) {
+      setAllUserModerationMap({});
+      return;
+    }
+
+    const unsubscribe = subscribeToAllUserModeration(
+      (recordsByUid) => {
+        setAllUserModerationMap(recordsByUid);
+      },
+      (err) => {
+        console.warn('[AppContext] Admin userModeration collection listener notice:', err);
+      }
+    );
+
+    return () => unsubscribe();
+  }, [authStatus, isDemoActive, currentUser.isAdmin]);
 
   // Real-time subscription to current user's followed player list
   useEffect(() => {
@@ -3901,18 +3965,122 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
+  const liveDemoPlayerIdSet = useMemo(() => new Set(MOCK_PLAYERS.map(p => p.id)), []);
+
+  const invokeBackendAdminModeration = async (
+    action: 'ban-player' | 'unban-player' | 'set-organizing-status',
+    payload: Record<string, any>
+  ): Promise<{ applied: boolean; data?: Record<string, any> }> => {
+    if (!firebaseUser || typeof firebaseUser.getIdToken !== 'function' || typeof fetch !== 'function') {
+      return { applied: false };
+    }
+
+    const sendRequest = async (forceRefresh: boolean) => {
+      const idToken = await firebaseUser.getIdToken(forceRefresh);
+      return fetch(`/api/admin/${action}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${idToken}`
+        },
+        body: JSON.stringify(payload)
+      });
+    };
+
+    try {
+      let response = await sendRequest(false);
+      let contentType = (response.headers.get('content-type') || '').toLowerCase();
+
+      // If endpoint is absent or returned SPA HTML fallback (static preview without /api), allow SDK fallback
+      if (response.status === 404 || response.status === 405 || (response.ok && !contentType.includes('application/json'))) {
+        return { applied: false };
+      }
+
+      let data = contentType.includes('application/json')
+        ? await response.json().catch(() => ({}))
+        : {};
+
+      // Retry once with a force-refreshed Firebase ID token if token/email_verified claim is stale
+      if (
+        response.status === 401 ||
+        (response.status === 403 && (data?.code === 'EMAIL_NOT_VERIFIED' || data?.code === 'TOKEN_EXPIRED'))
+      ) {
+        response = await sendRequest(true);
+        contentType = (response.headers.get('content-type') || '').toLowerCase();
+        data = contentType.includes('application/json')
+          ? await response.json().catch(() => ({}))
+          : {};
+      }
+
+      if (response.ok && data?.applied) {
+        return { applied: true, data };
+      }
+
+      // Authoritative backend responses (auth/validation/Firestore permission/server errors) must NEVER be silently masked
+      if (contentType.includes('application/json') && (data?.error || data?.code)) {
+        const codeSuffix = typeof data?.code === 'string' ? ` (${data.code})` : '';
+        throw new Error(`${data?.error || 'Administrator operation failed.'}${codeSuffix}`);
+      }
+
+      if (response.status === 400 || response.status === 401 || response.status === 403) {
+        throw new Error(data?.error || 'Unauthorized administrator operation.');
+      }
+
+      return { applied: false };
+    } catch (err: any) {
+      if (
+        err instanceof Error &&
+        !/failed to fetch|networkerror|load failed|fetch failed|not found/i.test(err.message)
+      ) {
+        throw err;
+      }
+      return { applied: false };
+    }
+  };
+
   const setAthleteOrganizingStatus = async (
     userId: string,
     canOrganize: boolean,
     reason?: string
   ): Promise<void> => {
     if (authStatus === 'authenticated' && !isDemoActive && currentUser.isAdmin) {
+      if (liveDemoPlayerIdSet.has(userId)) {
+        throw new Error(
+          language === 'ar'
+            ? 'لا يمكن تعديل صلاحيات الحسابات التجريبية المحلية من لوحة الإدارة المباشرة.'
+            : 'Demo player profiles cannot be moderated in live mode.'
+        );
+      }
       try {
-        await setAthleteOrganizingStatusInFirestore(userId, canOrganize, reason);
+        const backendResult = await invokeBackendAdminModeration('set-organizing-status', {
+          targetUserId: userId,
+          canOrganize,
+          reason
+        });
+        if (!backendResult.applied) {
+          await setAthleteOrganizingStatusInFirestore(userId, canOrganize, reason);
+        }
+        const nowISO = new Date().toISOString();
+        setAllUserModerationMap(prev => ({
+          ...prev,
+          [userId]: {
+            ...(prev[userId] || {}),
+            uid: userId,
+            userId,
+            canOrganize,
+            hostingRestrictionReason: canOrganize ? null : (reason?.trim() || 'Hosting eligibility restricted by administrator'),
+            hostingRestrictedAt: canOrganize ? null : nowISO,
+            updatedAt: nowISO
+          }
+        }));
         setFirestorePlayers(prev => prev.map(p => (p.id === userId || p.uid === userId) ? { ...p, canOrganize } : p));
-        setDemoPlayers(prev => prev.map(p => (p.id === userId || p.uid === userId) ? { ...p, canOrganize } : p));
-        const updatedLogs = await fetchModerationLogsFromFirestore(50);
-        setModerationLogs(updatedLogs);
+        try {
+          const updatedLogs = await fetchModerationLogsFromFirestore(50);
+          setModerationLogs(updatedLogs);
+        } catch (logErr) {
+          console.warn('[AppContext] Non-fatal moderation log refresh notice after setAthleteOrganizingStatus:', logErr);
+        }
       } catch (err) {
         console.error('[AppContext] Failed to set athlete organizing status:', err);
         throw err;
@@ -3929,20 +4097,62 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     userId: string,
     options: { reason?: string; isPermanent: boolean; expiresAt?: string | null }
   ): Promise<void> => {
+    const normalizedExpiresAt =
+      !options.isPermanent && options.expiresAt
+        ? new Date(options.expiresAt).toISOString()
+        : null;
     const banUpdates: Partial<UserProfile> = {
       isBanned: true,
-      banReason: options.reason || 'Account suspended for policy violations',
-      banExpiresAt: options.isPermanent ? null : (options.expiresAt || null),
+      banReason: options.reason?.trim() || 'Account suspended for policy violations',
+      banExpiresAt: normalizedExpiresAt,
       canOrganize: false
     };
 
     if (authStatus === 'authenticated' && !isDemoActive && currentUser.isAdmin) {
+      if (liveDemoPlayerIdSet.has(userId)) {
+        throw new Error(
+          language === 'ar'
+            ? 'لا يمكن حظر الحسابات التجريبية المحلية من لوحة الإدارة المباشرة.'
+            : 'Demo player profiles cannot be banned in live mode.'
+        );
+      }
       try {
-        await banPlayerInFirestore(userId, options);
+        const backendResult = await invokeBackendAdminModeration('ban-player', {
+          targetUserId: userId,
+          isPermanent: options.isPermanent,
+          expiresAt: normalizedExpiresAt,
+          reason: options.reason
+        });
+        if (!backendResult.applied) {
+          await banPlayerInFirestore(userId, {
+            ...options,
+            expiresAt: normalizedExpiresAt
+          });
+        }
+        const nowISO = new Date().toISOString();
+        setAllUserModerationMap(prev => ({
+          ...prev,
+          [userId]: {
+            ...(prev[userId] || {}),
+            uid: userId,
+            userId,
+            isBanned: true,
+            isSuspended: true,
+            banReason: banUpdates.banReason,
+            bannedAt: nowISO,
+            banExpiresAt: normalizedExpiresAt,
+            banExpiresAtTs: normalizedExpiresAt ? new Date(normalizedExpiresAt) : null,
+            canOrganize: false,
+            updatedAt: nowISO
+          }
+        }));
         setFirestorePlayers(prev => prev.map(p => (p.id === userId || p.uid === userId) ? { ...p, ...banUpdates } : p));
-        setDemoPlayers(prev => prev.map(p => (p.id === userId || p.uid === userId) ? { ...p, ...banUpdates } : p));
-        const updatedLogs = await fetchModerationLogsFromFirestore(50);
-        setModerationLogs(updatedLogs);
+        try {
+          const updatedLogs = await fetchModerationLogsFromFirestore(50);
+          setModerationLogs(updatedLogs);
+        } catch (logErr) {
+          console.warn('[AppContext] Non-fatal moderation log refresh notice after banPlayer:', logErr);
+        }
       } catch (err) {
         console.error('[AppContext] Failed to ban player:', err);
         throw err;
@@ -3966,12 +4176,53 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     if (authStatus === 'authenticated' && !isDemoActive && currentUser.isAdmin) {
+      if (liveDemoPlayerIdSet.has(userId)) {
+        throw new Error(
+          language === 'ar'
+            ? 'لا يمكن تعديل الحسابات التجريبية المحلية من لوحة الإدارة المباشرة.'
+            : 'Demo player profiles cannot be unbanned in live mode.'
+        );
+      }
       try {
-        await unbanPlayerInFirestore(userId, reason);
+        const backendResult = await invokeBackendAdminModeration('unban-player', {
+          targetUserId: userId,
+          reason
+        });
+        if (!backendResult.applied) {
+          await unbanPlayerInFirestore(userId, reason);
+        }
+        const nowISO = new Date().toISOString();
+        setAllUserModerationMap(prev => {
+          const existing = prev[userId];
+          const keepRestricted = Boolean(
+            existing?.hostingRestrictedAt ||
+            existing?.hostingRestrictionReason ||
+            existing?.hostingRestrictionExpiresAt
+          );
+          return {
+            ...prev,
+            [userId]: {
+              ...(existing || {}),
+              uid: userId,
+              userId,
+              isBanned: false,
+              isSuspended: false,
+              banReason: null,
+              banExpiresAt: null,
+              banExpiresAtTs: null,
+              canOrganize: keepRestricted ? false : true,
+              unbannedAt: nowISO,
+              updatedAt: nowISO
+            }
+          };
+        });
         setFirestorePlayers(prev => prev.map(p => (p.id === userId || p.uid === userId) ? { ...p, ...unbanUpdates } : p));
-        setDemoPlayers(prev => prev.map(p => (p.id === userId || p.uid === userId) ? { ...p, ...unbanUpdates } : p));
-        const updatedLogs = await fetchModerationLogsFromFirestore(50);
-        setModerationLogs(updatedLogs);
+        try {
+          const updatedLogs = await fetchModerationLogsFromFirestore(50);
+          setModerationLogs(updatedLogs);
+        } catch (logErr) {
+          console.warn('[AppContext] Non-fatal moderation log refresh notice after unbanPlayer:', logErr);
+        }
       } catch (err) {
         console.error('[AppContext] Failed to unban player:', err);
         throw err;

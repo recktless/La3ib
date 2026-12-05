@@ -580,6 +580,72 @@ describe('SEC-06 & SEC-07: Authoritative /admins/{uid} RBAC, Coming Soon Isolati
     expect(world.writes.some(w => w.method === 'DELETE' && w.path === 'usernames/target_athlete')).toBe(false);
   });
 
+  it('executes ban-player and unban-player via authoritative /userModeration/{uid}, timestampValue expiry, conditional /users scrub, and /moderationLogs', async () => {
+    const adminToken = await mintJwt(primaryKey, { sub: ADMIN_UID, user_id: ADMIN_UID });
+    const futureIso = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+
+    const banRes = await executeAdminAction({
+      action: 'ban-player',
+      authHeader: `Bearer ${adminToken}`,
+      body: {
+        targetUserId: TARGET_UID,
+        isPermanent: false,
+        expiresAt: futureIso,
+        reason: 'Confirmed unsportsmanlike conduct'
+      },
+      ...authOptions
+    });
+
+    expect(banRes.status).toBe(200);
+    expect(banRes.body.success).toBe(true);
+    expect(banRes.body.applied).toBe(true);
+
+    const modWrite = world.writes.find(
+      w => w.method === 'PATCH' && w.path === `userModeration/${TARGET_UID}`
+    );
+    expect(modWrite).toBeDefined();
+    expect(modWrite?.body?.fields?.isBanned).toEqual({ booleanValue: true });
+    expect(modWrite?.body?.fields?.canOrganize).toEqual({ booleanValue: false });
+    expect(modWrite?.body?.fields?.banExpiresAtTs).toEqual({ timestampValue: futureIso });
+
+    // Scrubs existing /users/{TARGET_UID}
+    expect(world.writes.some(w => w.method === 'PATCH' && w.path === `users/${TARGET_UID}`)).toBe(true);
+    // Appends audit log
+    expect(world.writes.some(w => w.method === 'POST' && w.path === 'moderationLogs')).toBe(true);
+
+    // Banning a UID whose /users/{uid} does NOT exist writes /userModeration without patching /users
+    const missingRes = await executeAdminAction({
+      action: 'ban-player',
+      authHeader: `Bearer ${adminToken}`,
+      body: {
+        targetUserId: 'user-salem',
+        isPermanent: true,
+        reason: 'Pre-emptive moderation'
+      },
+      ...authOptions
+    });
+    expect(missingRes.status).toBe(200);
+    expect(world.writes.some(w => w.method === 'PATCH' && w.path === 'userModeration/user-salem')).toBe(true);
+    expect(world.writes.some(w => w.method === 'PATCH' && w.path === 'users/user-salem')).toBe(false);
+
+    // Unban preserves independent hosting restriction
+    world.moderation[TARGET_UID] = {
+      isBanned: fsBool(true),
+      canOrganize: fsBool(false),
+      hostingRestrictedAt: fsStr('2026-11-01T00:00:00.000Z'),
+      hostingRestrictionReason: fsStr('Host no-show')
+    };
+    const unbanRes = await executeAdminAction({
+      action: 'unban-player',
+      authHeader: `Bearer ${adminToken}`,
+      body: { targetUserId: TARGET_UID, reason: 'Appeal accepted' },
+      ...authOptions
+    });
+    expect(unbanRes.status).toBe(200);
+    expect(unbanRes.body.applied).toBe(true);
+    expect(unbanRes.body.canOrganize).toBe(false);
+  });
+
   it('returns 404 for unknown admin actions', async () => {
     const adminToken = await mintJwt(primaryKey, { sub: ADMIN_UID, user_id: ADMIN_UID });
     const result = await executeAdminAction({

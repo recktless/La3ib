@@ -13,7 +13,7 @@
 
 import fs from 'fs';
 import path from 'path';
-import { describe, it, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import {
   initializeTestEnvironment,
   assertFails,
@@ -33,6 +33,13 @@ import {
   Timestamp
 } from 'firebase/firestore';
 import { computeCanonicalGameEndAtDate } from '../../src/lib/gameLifecycle';
+import {
+  banPlayerInFirestore,
+  unbanPlayerInFirestore,
+  setAthleteOrganizingStatus,
+  _setTestDbInstance,
+  _setTestAuthInstance
+} from '../../src/lib/firebase';
 
 const PROJECT_ID = 'demo-la3ib-sec01';
 const ADMIN_UID = 'admin-khalid';
@@ -999,5 +1006,104 @@ describe('SEC-01: Real Firestore Security Rules Verification (25 Required Scenar
 
     // 25e. hostingLimits/{uid} still cannot be deleted even after voluntary deletion
     await assertFails(deleteDoc(doc(dbFresh, 'hostingLimits', ACTIVE_UID)));
+  });
+
+  // Scenario 26 — End-to-End Verification of Actual banPlayerInFirestore / unbanPlayerInFirestore against Real firestore.rules
+  it('26. Actual admin ban/unban/hosting-restriction client flows succeed on /userModeration/{uid} (with or without /users/{uid}), enforce live bans, and reject non-admins', async () => {
+    const adminDb = testEnv
+      .authenticatedContext(ADMIN_UID, {
+        email: ADMIN_EMAIL,
+        email_verified: true,
+        auth_time: nowAuthTimeSeconds()
+      })
+      .firestore();
+
+    _setTestDbInstance(adminDb as any);
+    _setTestAuthInstance({
+      currentUser: {
+        uid: ADMIN_UID,
+        email: ADMIN_EMAIL,
+        emailVerified: true
+      }
+    } as any);
+
+    // 26a. Ban real existing user (ACTIVE_UID) temporarily via actual banPlayerInFirestore()
+    const futureIso = new Date(Date.now() + 3600_000).toISOString();
+    await assertSucceeds(
+      banPlayerInFirestore(ACTIVE_UID, {
+        isPermanent: false,
+        expiresAt: futureIso,
+        reason: 'Live emulator ban verification'
+      })
+    );
+
+    // Verify authoritative /userModeration/{ACTIVE_UID} exists and immediately blocks ACTIVE_UID in Firestore Rules
+    const activeDb = testEnv
+      .authenticatedContext(ACTIVE_UID, { auth_time: nowAuthTimeSeconds() })
+      .firestore();
+    const modSnap = await assertSucceeds(getDoc(doc(activeDb, 'userModeration', ACTIVE_UID)));
+    if (!modSnap.exists() || modSnap.data()?.isBanned !== true) {
+      throw new Error('Expected authoritative userModeration record with isBanned=true');
+    }
+    await assertFails(
+      setDoc(doc(activeDb, 'games', GAME_ID, 'messages', 'msg-after-ban'), {
+        id: 'msg-after-ban',
+        gameId: GAME_ID,
+        senderId: ACTIVE_UID,
+        senderName: 'Active',
+        text: 'Should be blocked after ban',
+        timestamp: new Date().toISOString()
+      })
+    );
+
+    // 26b. Ban UID whose /users/{uid} does NOT exist (e.g. 'user-salem') — must succeed on /userModeration without failing on /users
+    await assertSucceeds(
+      banPlayerInFirestore('user-salem', {
+        isPermanent: true,
+        reason: 'Missing profile doc regression check'
+      })
+    );
+    const salemModSnap = await assertSucceeds(getDoc(doc(adminDb, 'userModeration', 'user-salem')));
+    if (!salemModSnap.exists() || salemModSnap.data()?.isBanned !== true) {
+      throw new Error('Expected authoritative userModeration/user-salem record');
+    }
+
+    // 26c. Unban ACTIVE_UID via actual unbanPlayerInFirestore() and verify ban is lifted
+    await assertSucceeds(unbanPlayerInFirestore(ACTIVE_UID, 'Verified appeal'));
+    const unbannedSnap = await assertSucceeds(getDoc(doc(activeDb, 'userModeration', ACTIVE_UID)));
+    if (unbannedSnap.data()?.isBanned !== false || unbannedSnap.data()?.canOrganize !== true) {
+      throw new Error('Expected userModeration to be unbanned with canOrganize=true');
+    }
+
+    // 26d. Restrict hosting via actual setAthleteOrganizingStatus()
+    await assertSucceeds(setAthleteOrganizingStatus(ACTIVE_UID, false, 'Repeated host no-shows'));
+    const restrictedSnap = await assertSucceeds(getDoc(doc(activeDb, 'userModeration', ACTIVE_UID)));
+    if (restrictedSnap.data()?.canOrganize !== false) {
+      throw new Error('Expected userModeration canOrganize=false after hosting restriction');
+    }
+
+    // 26e. Ordinary non-admin user CANNOT invoke banPlayerInFirestore
+    const otherDb = testEnv
+      .authenticatedContext(OTHER_UID, { email: 'other@example.com', email_verified: true })
+      .firestore();
+    _setTestDbInstance(otherDb as any);
+    _setTestAuthInstance({
+      currentUser: {
+        uid: OTHER_UID,
+        email: 'other@example.com',
+        emailVerified: true
+      }
+    } as any);
+
+    await expect(
+      banPlayerInFirestore(ACTIVE_UID, { isPermanent: true, reason: 'Unauthorized attempt' })
+    ).rejects.toThrow(/Missing or insufficient permissions/i);
+    await assertFails(
+      setDoc(doc(otherDb, 'userModeration', ACTIVE_UID), {
+        userId: ACTIVE_UID,
+        isBanned: true,
+        canOrganize: false
+      })
+    );
   });
 });

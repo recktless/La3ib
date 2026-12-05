@@ -205,7 +205,8 @@ app.use((req, res, next) => {
       NODE_ENV: process.env.NODE_ENV,
       ENVIRONMENT: process.env.ENVIRONMENT,
       ALLOWED_ORIGINS: process.env.ALLOWED_ORIGINS
-    }
+    },
+    extraAllowedOrigins: !isProd && process.env.APP_URL ? [process.env.APP_URL] : undefined
   });
 
   if (originEval.hasOrigin && originEval.allowed && originEval.normalizedOrigin) {
@@ -470,6 +471,7 @@ app.post('/api/moderate-content', (req, res) => {
  * Strictly requires Firebase ID Token + active `/admins/{uid}` Firestore registry.
  * ============================================================================ */
 async function handleExpressAdminRoute(action: string, req: express.Request, res: express.Response) {
+  const requestId = res.locals.requestId as string | undefined;
   res.setHeader('Cache-Control', 'no-store');
   const result = await executeAdminAction({
     action,
@@ -481,7 +483,18 @@ async function handleExpressAdminRoute(action: string, req: express.Request, res
     serviceAccountJson: process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
     checkLiveAccountStatus: Boolean(process.env.FIREBASE_API_KEY)
   });
-  return res.status(result.status).json(result.body);
+  if (result.status >= 400) {
+    serverLogger.warn(
+      'admin_action_failed',
+      {
+        action,
+        status: result.status,
+        code: typeof result.body?.code === 'string' ? result.body.code : undefined
+      },
+      requestId
+    );
+  }
+  return res.status(result.status).json({ ...result.body, ...(requestId ? { requestId } : {}) });
 }
 
 app.post('/api/admin/verify-admin', (req, res) => handleExpressAdminRoute('verify-admin', req, res));

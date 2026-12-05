@@ -424,6 +424,13 @@ describe('SEC-01: Client Lifecycle & Admin Moderation Integration', () => {
         providerData: [{ providerId: 'password' }]
       }
     } as any);
+    mockStore.set('admins/admin-1', {
+      uid: 'admin-1',
+      role: 'admin',
+      active: true,
+      email: 'Khalidalami5555@gmail.com',
+      revokedAt: null
+    });
   });
 
   it('banPlayerInFirestore writes authoritative /userModeration/{uid} with Date timestamp and scrubs banReason/bannedBy from public /users/{uid}', async () => {
@@ -456,6 +463,60 @@ describe('SEC-01: Client Lifecycle & Admin Moderation Integration', () => {
     expect(publicDoc?.banReason).toBeUndefined();
     expect(publicDoc?.bannedBy).toBeUndefined();
     expect(publicDoc?.banExpiresAt).toBeUndefined();
+  });
+
+  it('banPlayerInFirestore succeeds via /userModeration/{uid} without updating non-existent /users/{uid}', async () => {
+    await banPlayerInFirestore('user-salem', {
+      isPermanent: true,
+      reason: 'Abusive behavior'
+    });
+
+    const modDoc = mockStore.get('userModeration/user-salem');
+    expect(modDoc?.isBanned).toBe(true);
+    expect(modDoc?.canOrganize).toBe(false);
+    expect(modDoc?.banReason).toBe('Abusive behavior');
+    expect(modDoc?.banExpiresAt).toBeNull();
+    expect(modDoc?.banExpiresAtTs).toBeNull();
+    // Must never create or fail updating a non-existent /users/user-salem document
+    expect(mockStore.has('users/user-salem')).toBe(false);
+  });
+
+  it('banPlayerInFirestore rejects non-admin callers and protects fellow active administrators', async () => {
+    // Non-admin caller (no active /admins/{uid})
+    _setTestAuthInstance({
+      currentUser: {
+        uid: 'regular-user-99',
+        email: 'regular@example.com',
+        emailVerified: true,
+        providerData: [{ providerId: 'password' }]
+      }
+    } as any);
+
+    await expect(
+      banPlayerInFirestore('u-target', { isPermanent: true, reason: 'Unauthorized attempt' })
+    ).rejects.toThrow(/Missing or insufficient permissions/i);
+    expect(mockStore.has('userModeration/u-target')).toBe(false);
+
+    // Fellow active admin target protected
+    _setTestAuthInstance({
+      currentUser: {
+        uid: 'admin-1',
+        email: 'Khalidalami5555@gmail.com',
+        emailVerified: true,
+        providerData: [{ providerId: 'password' }]
+      }
+    } as any);
+    mockStore.set('admins/admin-2', {
+      uid: 'admin-2',
+      role: 'admin',
+      active: true,
+      revokedAt: null
+    });
+
+    await expect(
+      banPlayerInFirestore('admin-2', { isPermanent: true, reason: 'Peer admin test' })
+    ).rejects.toThrow(/Cannot ban another administrator/i);
+    expect(mockStore.has('userModeration/admin-2')).toBe(false);
   });
 
   it('unbanPlayerInFirestore lifts ban while preserving independent hosting restriction', async () => {

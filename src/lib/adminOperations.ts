@@ -29,6 +29,9 @@ import {
   verifyAdminInFirestoreRest,
   type VerifyFirebaseTokenOptions
 } from './serverAuth';
+import { createSecureLogger } from './secureLogger';
+
+const adminOpsLogger = createSecureLogger('admin-operations');
 
 export interface AdminActionContext {
   action: string;
@@ -169,6 +172,29 @@ async function isTargetActiveAdmin(
   return { isAdmin: false };
 }
 
+interface FirestoreRestWriteResult {
+  ok: boolean;
+  status: number;
+  firestoreStatus?: string;
+  errorMessage?: string;
+}
+
+async function readFirestoreRestErrorDetails(
+  res: Response
+): Promise<{ firestoreStatus?: string; errorMessage?: string }> {
+  try {
+    const body = (await res.json()) as {
+      error?: { status?: string; message?: string };
+    };
+    return {
+      firestoreStatus: typeof body?.error?.status === 'string' ? body.error.status : undefined,
+      errorMessage: typeof body?.error?.message === 'string' ? body.error.message : undefined
+    };
+  } catch {
+    return {};
+  }
+}
+
 async function writeFirestoreDocRest(
   url: string,
   bearerToken: string,
@@ -195,7 +221,7 @@ async function patchFirestoreDocFieldsRest(
   bearerToken: string,
   fieldsObj: Record<string, any>,
   fetchImpl: typeof fetch
-): Promise<boolean> {
+): Promise<FirestoreRestWriteResult> {
   try {
     const fieldPaths = Object.keys(fieldsObj).filter((k) => fieldsObj[k] !== undefined);
     const maskParams = fieldPaths.map((p) => `updateMask.fieldPaths=${encodeURIComponent(p)}`).join('&');
@@ -208,9 +234,63 @@ async function patchFirestoreDocFieldsRest(
       },
       body: JSON.stringify({ fields: encodeFirestoreFields(fieldsObj) })
     });
-    return res.ok;
-  } catch {
-    return false;
+    if (res.ok) {
+      return { ok: true, status: res.status };
+    }
+    const details = await readFirestoreRestErrorDetails(res);
+    return {
+      ok: false,
+      status: res.status,
+      firestoreStatus: details.firestoreStatus,
+      errorMessage: details.errorMessage
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      status: 0,
+      firestoreStatus: 'NETWORK_ERROR',
+      errorMessage: err instanceof Error ? err.message : 'Network request to Firestore failed.'
+    };
+  }
+}
+
+async function scrubFirestoreDocFieldsRest(
+  url: string,
+  bearerToken: string,
+  fieldsToDelete: string[],
+  updatedAtIso: string,
+  fetchImpl: typeof fetch
+): Promise<FirestoreRestWriteResult> {
+  try {
+    const maskFields = [...new Set([...fieldsToDelete, 'updatedAt'])];
+    const maskParams = maskFields.map((p) => `updateMask.fieldPaths=${encodeURIComponent(p)}`).join('&');
+    const res = await fetchImpl(`${url}?${maskParams}`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${bearerToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        fields: encodeFirestoreFields({ updatedAt: updatedAtIso })
+      })
+    });
+    if (res.ok) {
+      return { ok: true, status: res.status };
+    }
+    const details = await readFirestoreRestErrorDetails(res);
+    return {
+      ok: false,
+      status: res.status,
+      firestoreStatus: details.firestoreStatus,
+      errorMessage: details.errorMessage
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      status: 0,
+      firestoreStatus: 'NETWORK_ERROR',
+      errorMessage: err instanceof Error ? err.message : 'Network request to Firestore failed.'
+    };
   }
 }
 
@@ -256,6 +336,19 @@ async function getFirestoreDocRest(
   }
 }
 
+function generateAuditLogId(): string {
+  const bytes = new Uint8Array(6);
+  if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `log_${Date.now()}_${hex}`;
+}
+
 async function appendAuditLogRest(
   baseUrl: string,
   bearerToken: string,
@@ -276,7 +369,9 @@ async function appendAuditLogRest(
 ): Promise<boolean> {
   try {
     const nowIso = new Date().toISOString();
-    const res = await fetchImpl(`${baseUrl}/moderationLogs`, {
+    const logId = generateAuditLogId();
+    const normalizedOutcome = entry.outcome === 'failed' ? 'failed' : 'success';
+    const res = await fetchImpl(`${baseUrl}/moderationLogs?documentId=${encodeURIComponent(logId)}`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${bearerToken}`,
@@ -291,14 +386,25 @@ async function appendAuditLogRest(
           moderatorId: entry.moderatorId,
           moderatorName: entry.moderatorName,
           reason: entry.reason,
-          outcome: entry.outcome,
+          outcome: normalizedOutcome,
           previousState: entry.previousState || '',
           updatedState: entry.updatedState || '',
-          details: entry.details || '',
+          details: entry.outcome === 'partial'
+            ? `[partial] ${entry.details || ''}`.trim()
+            : (entry.details || ''),
           createdAt: nowIso
         })
       })
     });
+    if (!res.ok) {
+      const details = await readFirestoreRestErrorDetails(res);
+      adminOpsLogger.warn('moderation_audit_log_write_failed', {
+        action: entry.action,
+        targetId: entry.targetId,
+        firestoreHttpStatus: res.status,
+        firestoreStatus: details.firestoreStatus
+      });
+    }
     return res.ok;
   } catch {
     return false;
@@ -388,25 +494,119 @@ export async function executeAdminAction(ctx: AdminActionContext): Promise<Admin
         return { status: 403, body: { success: false, error: 'Cannot ban an active administrator account.' } };
       }
 
+      let normalizedExpiresAt: string | null = null;
+      let normalizedExpiresAtDate: Date | null = null;
       if (!isPermanent) {
-        if (typeof expiresAt !== 'string' || Number.isNaN(Date.parse(expiresAt)) || Date.parse(expiresAt) <= Date.now()) {
+        const parsedMs = typeof expiresAt === 'string' ? Date.parse(expiresAt) : NaN;
+        if (typeof expiresAt !== 'string' || Number.isNaN(parsedMs) || parsedMs <= Date.now()) {
           return {
             status: 400,
             body: { success: false, error: 'Temporary suspensions require a valid future ISO expiresAt timestamp.' }
           };
         }
+        normalizedExpiresAt = new Date(parsedMs).toISOString();
+        normalizedExpiresAtDate = new Date(parsedMs);
       }
 
       const cleanReason = sanitizeReason(reason, 'Violation of community guidelines');
+      const nowIso = new Date().toISOString();
+      const modDocUrl = `${baseUrl}/userModeration/${encodeURIComponent(targetUserId)}`;
+      const userDocUrl = `${baseUrl}/users/${encodeURIComponent(targetUserId)}`;
+
+      // Write authoritative moderation record to /userModeration/{targetUserId}
+      const modWriteResult = await patchFirestoreDocFieldsRest(
+        modDocUrl,
+        adminAuth.token,
+        {
+          userId: targetUserId,
+          uid: targetUserId,
+          isBanned: true,
+          isSuspended: true,
+          banReason: cleanReason,
+          bannedAt: nowIso,
+          banExpiresAt: normalizedExpiresAt,
+          banExpiresAtTs: normalizedExpiresAtDate,
+          bannedBy: adminUid,
+          canOrganize: false,
+          updatedAt: nowIso,
+          updatedBy: adminUid
+        },
+        fetchImpl
+      );
+
+      if (!modWriteResult.ok) {
+        adminOpsLogger.error('ban_player_user_moderation_write_failed', {
+          adminUid,
+          targetUserId,
+          firestoreHttpStatus: modWriteResult.status,
+          firestoreStatus: modWriteResult.firestoreStatus,
+          firestoreMessage: modWriteResult.errorMessage
+        });
+        const isPermissionDenied = modWriteResult.status === 403 || modWriteResult.firestoreStatus === 'PERMISSION_DENIED';
+        return {
+          status: isPermissionDenied ? 403 : 500,
+          body: {
+            success: false,
+            code: isPermissionDenied ? 'FIRESTORE_PERMISSION_DENIED' : 'MODERATION_WRITE_FAILED',
+            error: isPermissionDenied
+              ? `Firestore denied writing userModeration/${targetUserId}. Ensure your admin email is verified, your /admins/${adminUid} record is active, and firestore.rules is deployed.`
+              : `Failed to write authoritative ban record to userModeration/${targetUserId} (HTTP ${modWriteResult.status || 'network'}).`
+          }
+        };
+      }
+
+      // Scrub legacy public moderation fields ONLY if /users/{targetUserId} exists
+      const existingUser = await getFirestoreDocRest(userDocUrl, adminAuth.token, fetchImpl);
+      const targetName =
+        existingUser.status === 'found' && typeof existingUser.data.name === 'string'
+          ? existingUser.data.name
+          : targetUserId;
+      if (existingUser.status === 'found') {
+        const scrubRes = await scrubFirestoreDocFieldsRest(
+          userDocUrl,
+          adminAuth.token,
+          ['isBanned', 'isSuspended', 'banReason', 'bannedAt', 'banExpiresAt', 'banExpiresAtTs', 'bannedBy', 'canOrganize'],
+          nowIso,
+          fetchImpl
+        );
+        if (!scrubRes.ok) {
+          adminOpsLogger.warn('ban_player_legacy_user_scrub_failed', {
+            adminUid,
+            targetUserId,
+            firestoreHttpStatus: scrubRes.status,
+            firestoreStatus: scrubRes.firestoreStatus
+          });
+        }
+      }
+
+      const auditLogged = await appendAuditLogRest(
+        baseUrl,
+        adminAuth.token,
+        {
+          action: 'ban_user',
+          targetId: targetUserId,
+          targetType: 'user',
+          targetName,
+          moderatorId: adminUid,
+          moderatorName: adminDisplay,
+          reason: `[${isPermanent ? 'Permanent' : `Temporary until ${normalizedExpiresAt}`}] ${cleanReason}`,
+          outcome: 'success',
+          updatedState: isPermanent ? 'banned_permanent' : `banned_until_${normalizedExpiresAt}`
+        },
+        fetchImpl
+      );
+
       return {
         status: 200,
         body: {
           success: true,
+          applied: true,
+          auditLogged,
           action,
-          message: `Player ${targetUserId} ban validated.`,
+          message: `Player ${targetUserId} banned in authoritative userModeration.`,
           targetUserId,
           isPermanent: Boolean(isPermanent),
-          expiresAt: isPermanent ? null : expiresAt,
+          expiresAt: normalizedExpiresAt,
           reason: cleanReason,
           actedBy: adminUid
         }
@@ -419,14 +619,114 @@ export async function executeAdminAction(ctx: AdminActionContext): Promise<Admin
         return { status: 400, body: { success: false, error: 'Valid targetUserId is required.' } };
       }
 
+      const cleanReason = sanitizeReason(reason, 'Ban lifted by administrator');
+      const nowIso = new Date().toISOString();
+      const modDocUrl = `${baseUrl}/userModeration/${encodeURIComponent(targetUserId)}`;
+      const userDocUrl = `${baseUrl}/users/${encodeURIComponent(targetUserId)}`;
+
+      // Preserve any independent hosting restriction on /userModeration/{targetUserId}
+      const existingMod = await getFirestoreDocRest(modDocUrl, adminAuth.token, fetchImpl);
+      const existingModData = existingMod.status === 'found' ? existingMod.data : {};
+      const hasIndependentHostingRestriction = Boolean(
+        existingModData.hostingRestrictedAt ||
+        existingModData.hostingRestrictionReason ||
+        existingModData.hostingRestrictionExpiresAt ||
+        existingModData.hostingRestrictionExpiresAtTs
+      );
+      const restoredCanOrganize = hasIndependentHostingRestriction ? false : true;
+
+      const modWriteResult = await patchFirestoreDocFieldsRest(
+        modDocUrl,
+        adminAuth.token,
+        {
+          userId: targetUserId,
+          uid: targetUserId,
+          isBanned: false,
+          isSuspended: false,
+          banReason: null,
+          banExpiresAt: null,
+          banExpiresAtTs: null,
+          unbannedAt: nowIso,
+          unbannedBy: adminUid,
+          canOrganize: restoredCanOrganize,
+          updatedAt: nowIso,
+          updatedBy: adminUid
+        },
+        fetchImpl
+      );
+
+      if (!modWriteResult.ok) {
+        adminOpsLogger.error('unban_player_user_moderation_write_failed', {
+          adminUid,
+          targetUserId,
+          firestoreHttpStatus: modWriteResult.status,
+          firestoreStatus: modWriteResult.firestoreStatus,
+          firestoreMessage: modWriteResult.errorMessage
+        });
+        const isPermissionDenied = modWriteResult.status === 403 || modWriteResult.firestoreStatus === 'PERMISSION_DENIED';
+        return {
+          status: isPermissionDenied ? 403 : 500,
+          body: {
+            success: false,
+            code: isPermissionDenied ? 'FIRESTORE_PERMISSION_DENIED' : 'MODERATION_WRITE_FAILED',
+            error: isPermissionDenied
+              ? `Firestore denied updating userModeration/${targetUserId}. Ensure your admin email is verified, your /admins/${adminUid} record is active, and firestore.rules is deployed.`
+              : `Failed to lift ban in authoritative userModeration/${targetUserId} (HTTP ${modWriteResult.status || 'network'}).`
+          }
+        };
+      }
+
+      const existingUser = await getFirestoreDocRest(userDocUrl, adminAuth.token, fetchImpl);
+      const targetName =
+        existingUser.status === 'found' && typeof existingUser.data.name === 'string'
+          ? existingUser.data.name
+          : targetUserId;
+      if (existingUser.status === 'found') {
+        const scrubRes = await scrubFirestoreDocFieldsRest(
+          userDocUrl,
+          adminAuth.token,
+          ['isBanned', 'isSuspended', 'banReason', 'bannedAt', 'banExpiresAt', 'banExpiresAtTs', 'bannedBy'],
+          nowIso,
+          fetchImpl
+        );
+        if (!scrubRes.ok) {
+          adminOpsLogger.warn('unban_player_legacy_user_scrub_failed', {
+            adminUid,
+            targetUserId,
+            firestoreHttpStatus: scrubRes.status,
+            firestoreStatus: scrubRes.firestoreStatus
+          });
+        }
+      }
+
+      const auditLogged = await appendAuditLogRest(
+        baseUrl,
+        adminAuth.token,
+        {
+          action: 'unban_user',
+          targetId: targetUserId,
+          targetType: 'user',
+          targetName,
+          moderatorId: adminUid,
+          moderatorName: adminDisplay,
+          reason: cleanReason,
+          outcome: 'success',
+          updatedState: restoredCanOrganize ? 'active' : 'unbanned_hosting_restricted'
+        },
+        fetchImpl
+      );
+
       return {
         status: 200,
         body: {
           success: true,
+          applied: true,
+          auditLogged,
           action,
-          message: `Player ${targetUserId} unban validated.`,
+          message: `Player ${targetUserId} unbanned in authoritative userModeration.`,
           targetUserId,
-          reason: sanitizeReason(reason, 'Ban lifted by administrator'),
+          canOrganize: restoredCanOrganize,
+          reason: cleanReason,
           actedBy: adminUid
         }
       };
@@ -452,15 +752,116 @@ export async function executeAdminAction(ctx: AdminActionContext): Promise<Admin
         return { status: 403, body: { success: false, error: 'Cannot restrict an active administrator account.' } };
       }
 
+      const cleanReason = sanitizeReason(
+        reason,
+        canOrganize ? 'Hosting eligibility restored by administrator' : 'Hosting eligibility restricted by administrator'
+      );
+      const nowIso = new Date().toISOString();
+      const modDocUrl = `${baseUrl}/userModeration/${encodeURIComponent(targetUserId)}`;
+      const userDocUrl = `${baseUrl}/users/${encodeURIComponent(targetUserId)}`;
+
+      const existingMod = await getFirestoreDocRest(modDocUrl, adminAuth.token, fetchImpl);
+      const existingModData = existingMod.status === 'found' ? existingMod.data : {};
+
+      const modWriteResult = await patchFirestoreDocFieldsRest(
+        modDocUrl,
+        adminAuth.token,
+        {
+          userId: targetUserId,
+          uid: targetUserId,
+          isBanned: Boolean(existingModData.isBanned),
+          isSuspended: Boolean(existingModData.isSuspended || existingModData.isBanned),
+          canOrganize,
+          hostingRestrictionReason: canOrganize ? null : cleanReason,
+          hostingRestrictedAt: canOrganize ? null : nowIso,
+          hostingRestrictedBy: canOrganize ? null : adminUid,
+          hostingRestrictionExpiresAt: null,
+          hostingRestrictionExpiresAtTs: null,
+          updatedAt: nowIso,
+          updatedBy: adminUid
+        },
+        fetchImpl
+      );
+
+      if (!modWriteResult.ok) {
+        adminOpsLogger.error('set_organizing_status_user_moderation_write_failed', {
+          adminUid,
+          targetUserId,
+          firestoreHttpStatus: modWriteResult.status,
+          firestoreStatus: modWriteResult.firestoreStatus,
+          firestoreMessage: modWriteResult.errorMessage
+        });
+        const isPermissionDenied = modWriteResult.status === 403 || modWriteResult.firestoreStatus === 'PERMISSION_DENIED';
+        return {
+          status: isPermissionDenied ? 403 : 500,
+          body: {
+            success: false,
+            code: isPermissionDenied ? 'FIRESTORE_PERMISSION_DENIED' : 'MODERATION_WRITE_FAILED',
+            error: isPermissionDenied
+              ? `Firestore denied updating userModeration/${targetUserId}. Ensure your admin email is verified, your /admins/${adminUid} record is active, and firestore.rules is deployed.`
+              : `Failed to update organizer status in authoritative userModeration/${targetUserId} (HTTP ${modWriteResult.status || 'network'}).`
+          }
+        };
+      }
+
+      const existingUser = await getFirestoreDocRest(userDocUrl, adminAuth.token, fetchImpl);
+      const targetName =
+        existingUser.status === 'found' && typeof existingUser.data.name === 'string'
+          ? existingUser.data.name
+          : targetUserId;
+      if (existingUser.status === 'found') {
+        const scrubRes = await scrubFirestoreDocFieldsRest(
+          userDocUrl,
+          adminAuth.token,
+          [
+            'canOrganize',
+            'hostingRestrictionReason',
+            'hostingRestrictedAt',
+            'hostingRestrictedBy',
+            'hostingRestrictionExpiresAt',
+            'hostingRestrictionExpiresAtTs'
+          ],
+          nowIso,
+          fetchImpl
+        );
+        if (!scrubRes.ok) {
+          adminOpsLogger.warn('set_organizing_status_legacy_user_scrub_failed', {
+            adminUid,
+            targetUserId,
+            firestoreHttpStatus: scrubRes.status,
+            firestoreStatus: scrubRes.firestoreStatus
+          });
+        }
+      }
+
+      const auditLogged = await appendAuditLogRest(
+        baseUrl,
+        adminAuth.token,
+        {
+          action: canOrganize ? 'restore_organizer' : 'restrict_organizer',
+          targetId: targetUserId,
+          targetType: 'user',
+          targetName,
+          moderatorId: adminUid,
+          moderatorName: adminDisplay,
+          reason: cleanReason,
+          outcome: 'success',
+          updatedState: canOrganize ? 'can_organize' : 'hosting_restricted'
+        },
+        fetchImpl
+      );
+
       return {
         status: 200,
         body: {
           success: true,
+          applied: true,
+          auditLogged,
           action,
-          message: `Organizer status for ${targetUserId} set to ${canOrganize}.`,
+          message: `Organizer status for ${targetUserId} set to ${canOrganize} in authoritative userModeration.`,
           targetUserId,
           canOrganize,
-          reason: sanitizeReason(reason, 'Hosting eligibility updated by administrator'),
+          reason: cleanReason,
           actedBy: adminUid
         }
       };
@@ -872,9 +1273,9 @@ export async function executeAdminAction(ctx: AdminActionContext): Promise<Admin
       }
 
       const updated = await patchFirestoreDocFieldsRest(paymentUrl, adminAuth.token, patchPayload, fetchImpl);
-      if (!updated) {
+      if (!updated.ok) {
         return {
-          status: 503,
+          status: updated.status === 403 ? 403 : 503,
           body: { success: false, error: 'Failed to persist payment adjustment to Firestore.' }
         };
       }

@@ -11,6 +11,7 @@
  */
 
 import type { UserModerationRecord, UserProfile } from '../types';
+export type { UserModerationRecord };
 
 export interface EffectiveModerationStatus {
   isBanned: boolean;

@@ -555,6 +555,7 @@ export function decodeFirestoreValue(val: any): any {
 
 export function encodeFirestoreValue(val: any): Record<string, any> {
   if (val === null || val === undefined) return { nullValue: null };
+  if (val instanceof Date) return { timestampValue: val.toISOString() };
   if (typeof val === 'string') return { stringValue: val };
   if (typeof val === 'boolean') return { booleanValue: val };
   if (typeof val === 'number') {

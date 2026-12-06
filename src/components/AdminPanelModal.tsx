@@ -753,13 +753,22 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
     setActionLoadingMap(prev => ({ ...prev, [userId]: true }));
     setActionError(null);
     try {
-      await deletePlayer(userId, 'DELETE', reason.trim() || undefined);
+      const result = await deletePlayer(userId, 'DELETE', reason.trim() || undefined);
       setDeletePlayerDialog(null);
-      setActionFeedback(t('Player account and associated data permanently removed.', 'تم حذف حساب اللاعب وبياناته نهائياً بنجاح.'));
-      setTimeout(() => setActionFeedback(null), 4000);
+      if (result?.authCleanupStatus === 'manual_required') {
+        setActionFeedback(
+          t(
+            'Player profile, data, and access permanently removed. Re-entry is permanently blocked (configure FIREBASE_SERVICE_ACCOUNT_JSON to also purge Firebase Auth automatically).',
+            'تم حذف ملف اللاعب وبياناته ومنع عودته نهائياً (يرجى إعداد FIREBASE_SERVICE_ACCOUNT_JSON لحذف سجل Firebase Auth تلقائياً أيضاً).'
+          )
+        );
+      } else {
+        setActionFeedback(t('Player account and associated data permanently removed.', 'تم حذف حساب اللاعب وبياناته نهائياً بنجاح.'));
+      }
+      setTimeout(() => setActionFeedback(null), 6000);
     } catch (err: any) {
       console.error('Failed to delete player:', err);
-      setActionError(err?.message || t('Failed to delete player account.', 'فشل حذف حساب اللاعب.'));
+      setActionError(formatAdminActionError(err, t('Failed to delete player account.', 'فشل حذف حساب اللاعب.')));
     } finally {
       setActionLoadingMap(prev => ({ ...prev, [userId]: false }));
     }
@@ -2091,13 +2100,16 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
 
                               <button
                                 type="button"
-                                onClick={() => setDeletePlayerDialog({
-                                  userId: u.uid || u.id,
-                                  userName: u.name,
-                                  accountHandle: u.username,
-                                  confirmationText: '',
-                                  reason: ''
-                                })}
+                                onClick={() => {
+                                  setActionError(null);
+                                  setDeletePlayerDialog({
+                                    userId: u.uid || u.id,
+                                    userName: u.name,
+                                    accountHandle: u.username,
+                                    confirmationText: '',
+                                    reason: ''
+                                  });
+                                }}
                                 disabled={Boolean(actionLoadingMap[u.uid || u.id])}
                                 className="flex-1 sm:flex-none justify-center px-2 py-1 rounded-lg text-xs font-bold bg-red-600 hover:bg-red-700 text-white transition-colors cursor-pointer flex items-center gap-1"
                                 title={t('Permanently Delete Player Account', 'حذف حساب اللاعب نهائياً')}
@@ -3489,7 +3501,10 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
               </div>
               <button 
                 type="button"
-                onClick={() => setDeletePlayerDialog(null)}
+                onClick={() => {
+                  setActionError(null);
+                  setDeletePlayerDialog(null);
+                }}
                 className="text-slate-400 hover:text-slate-600 dark:hover:text-white p-1 rounded-lg cursor-pointer"
               >
                 <X className="w-4 h-4" />
@@ -3544,11 +3559,24 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ initialSection
               />
             </div>
 
+            {actionError && (
+              <div
+                role="alert"
+                className="p-3 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 rounded-xl text-xs text-red-700 dark:text-red-300 flex items-start gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span className="leading-relaxed break-words">{actionError}</span>
+              </div>
+            )}
+
             {/* Actions */}
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-[#22304E]">
               <button
                 type="button"
-                onClick={() => setDeletePlayerDialog(null)}
+                onClick={() => {
+                  setActionError(null);
+                  setDeletePlayerDialog(null);
+                }}
                 className="px-3.5 py-1.5 bg-slate-100 hover:bg-slate-200 dark:bg-[#1B253D] dark:hover:bg-[#22304E] text-slate-700 dark:text-slate-300 font-bold text-xs rounded-lg cursor-pointer"
               >
                 {t('Cancel', 'إلغاء')}

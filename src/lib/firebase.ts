@@ -106,7 +106,9 @@ import {
   sanitizeBadgeReason
 } from '../config/badges';
 import {
+  type AccountLifecycleRecord,
   type AccountLifecycleState,
+  evaluateAccountLifecycle,
   isAdminRegistryRecordActive
 } from './accountLifecycle';
 import {
@@ -1267,9 +1269,61 @@ function normalizeExistingUserProfile(
   return normalized;
 }
 
+export async function fetchAccountLifecycleFromFirestore(
+  uid: string
+): Promise<AccountLifecycleRecord | null> {
+  if (!dbInstance || !uid) return null;
+  try {
+    const snap = await getDoc(doc(dbInstance, 'accountLifecycle', uid));
+    if (!snap || !snap.exists()) return null;
+    return snap.data() as AccountLifecycleRecord;
+  } catch (err) {
+    logAuthErrorSafely('lifecycle_read', err);
+    return null;
+  }
+}
+
+export function subscribeToAccountLifecycle(
+  uid: string,
+  onLifecycle: (record: AccountLifecycleRecord | null) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  if (!dbInstance || !uid) {
+    return () => {};
+  }
+  const ref = doc(dbInstance, 'accountLifecycle', uid);
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (snap.exists()) {
+        onLifecycle(snap.data() as AccountLifecycleRecord);
+      } else {
+        onLifecycle(null);
+      }
+    },
+    (err) => {
+      if (onError) onError(err);
+    }
+  );
+}
+
+export interface CreateOrFetchUserProfileOptions {
+  /**
+   * Explicitly controls whether a missing `/users/{uid}` document may be created.
+   * - `true`: Permitted during explicit new-account registration or guided setup recovery
+   *   (still ALWAYS blocked if `/accountLifecycle/{uid}` indicates deletion).
+   * - `false`: Strictly refuses to recreate missing `/users/{uid}` on returning sign-in /
+   *   session refresh so deleted accounts can NEVER be resurrected.
+   */
+  allowCreate?: boolean;
+}
+
+const EXISTING_ACCOUNT_CREATION_GRACE_MS = 2 * 60 * 1000;
+
 export async function createOrFetchUserProfile(
   firebaseUser: FirebaseUser,
-  initialInfo?: Partial<UserProfile>
+  initialInfo?: Partial<UserProfile>,
+  options?: CreateOrFetchUserProfileOptions
 ): Promise<UserProfile> {
   if (!dbInstance) {
     throw new ProfileInitializationError('unknown', Boolean(firebaseUser?.uid));
@@ -1288,7 +1342,12 @@ export async function createOrFetchUserProfile(
     return existingInFlight;
   }
 
-  const initPromise = _executeCreateOrFetchUserProfile(firebaseUser, mergedInitialInfo, emailKey).finally(() => {
+  const initPromise = _executeCreateOrFetchUserProfile(
+    firebaseUser,
+    mergedInitialInfo,
+    emailKey,
+    options
+  ).finally(() => {
     inFlightProfileInitMap.delete(firebaseUser.uid);
   });
 
@@ -1299,7 +1358,8 @@ export async function createOrFetchUserProfile(
 async function _executeCreateOrFetchUserProfile(
   firebaseUser: FirebaseUser,
   initialInfo: Partial<UserProfile> | undefined,
-  emailKey: string
+  emailKey: string,
+  options?: CreateOrFetchUserProfileOptions
 ): Promise<UserProfile> {
   if (!dbInstance) {
     throw new ProfileInitializationError('unknown', true);
@@ -1311,6 +1371,28 @@ async function _executeCreateOrFetchUserProfile(
   const nowISO = new Date().toISOString();
   const authEmail = (firebaseUser.email || initialInfo?.email || '').trim();
   const validPhotoURL = resolveValidPhotoURL(firebaseUser.photoURL);
+
+  // 0. AUTHORITATIVE LIFECYCLE TOMBSTONE CHECK — MUST RUN BEFORE ANY READ/WRITE/RECREATION.
+  // Permanently prevents deleted accounts from recreating `/users/{uid}`, `/users/{uid}/private/account`,
+  // or `/usernames/*` on page refresh, stale sessions, or repeat sign-in.
+  try {
+    const lifecycleSnap = await getDoc(doc(dbInstance, 'accountLifecycle', uid));
+    if (lifecycleSnap && lifecycleSnap.exists()) {
+      const lifecycleEval = evaluateAccountLifecycle(lifecycleSnap.data() as AccountLifecycleRecord);
+      if (lifecycleEval.blocked) {
+        if (emailKey) clearPendingRegistrationProfile(emailKey);
+        throw new AccountDeletedError(lifecycleEval.state);
+      }
+    }
+  } catch (lifecycleErr: any) {
+    if (isAccountDeletedError(lifecycleErr)) {
+      throw lifecycleErr;
+    }
+    logAuthErrorSafely('profile_read_lifecycle', lifecycleErr);
+    if (lifecycleErr?.code === 'permission-denied') {
+      throw new ProfileInitializationError('public_profile', true);
+    }
+  }
 
   // 1. Check if public user document already exists.
   // Never proceed to overwrite if the existence check itself fails due to a transient error.
@@ -1371,12 +1453,43 @@ async function _executeCreateOrFetchUserProfile(
     return mergeModerationIntoProfile(syntheticProfile, authoritativeModData, Date.now());
   }
 
+  // 1c. RESURRECTION PREVENTION GUARD FOR MISSING PROFILES:
+  // Never silently recreate `/users/{uid}` merely because the document is missing during a
+  // returning sign-in or stale session refresh. Also catches legacy deleted accounts whose
+  // `/users/{uid}` and `/users/{uid}/private/account` were removed prior to `/accountLifecycle`.
+  let precheckedPrivateSnap: { exists: () => boolean; data: () => any } | null = null;
+  if (!existingPublicData) {
+    const creationTimeMs = firebaseUser.metadata?.creationTime
+      ? Date.parse(firebaseUser.metadata.creationTime)
+      : NaN;
+    const isOldAuthAccount =
+      Number.isFinite(creationTimeMs) &&
+      Date.now() - creationTimeMs > EXISTING_ACCOUNT_CREATION_GRACE_MS;
+
+    if (options?.allowCreate === false) {
+      if (emailKey) clearPendingRegistrationProfile(emailKey);
+      throw new AccountDeletedError('deleted_by_admin');
+    }
+
+    if (options?.allowCreate !== true && isOldAuthAccount && !initialInfo && !authoritativeModData) {
+      try {
+        precheckedPrivateSnap = await getDoc(privateDocRef);
+      } catch {
+        precheckedPrivateSnap = null;
+      }
+      if (!precheckedPrivateSnap || !precheckedPrivateSnap.exists()) {
+        if (emailKey) clearPendingRegistrationProfile(emailKey);
+        throw new AccountDeletedError('deleted_by_admin');
+      }
+    }
+  }
+
   // 2. Fetch or initialize private account data (email, sensitive data)
   let resolvedEmail = authEmail || legacyEmailOnPublicDoc || '';
   let privateDocExists = false;
 
   try {
-    const privateSnap = await getDoc(privateDocRef);
+    const privateSnap = precheckedPrivateSnap ?? (await getDoc(privateDocRef));
     if (privateSnap.exists()) {
       privateDocExists = true;
       const privateData = privateSnap.data() as PrivateAccountData;
@@ -8018,46 +8131,159 @@ export async function deletePlayerInFirestore(
     throw new Error('Confirmation string "DELETE" is required to delete player account.');
   }
 
+  const callerIsAdmin = await checkIsAdminInFirestore(currentAuthUser);
+  if (!callerIsAdmin) {
+    throw new Error('Unauthorized: Verified administrator privileges are required.');
+  }
+
   const userDocRef = doc(dbInstance, 'users', userId);
+  const lifecycleDocRef = doc(dbInstance, 'accountLifecycle', userId);
+  const nowISO = new Date().toISOString();
+  const cleanReason = reason?.trim() || 'Player account permanently deleted by administrator';
 
   try {
-    const targetSnap = await getDoc(userDocRef);
+    // Protect fellow active administrators
+    try {
+      const targetAdminSnap = await getDoc(doc(dbInstance, 'admins', userId));
+      if (
+        targetAdminSnap.exists() &&
+        isAdminRegistryRecordActive(targetAdminSnap.data() as any, userId, true)
+      ) {
+        throw new Error('Cannot delete another administrator account.');
+      }
+    } catch (adminCheckErr: any) {
+      if (adminCheckErr instanceof Error && /Cannot delete another administrator/i.test(adminCheckErr.message)) {
+        throw adminCheckErr;
+      }
+    }
+
+    const [existingLifecycleSnap, targetSnap] = await Promise.all([
+      getDoc(lifecycleDocRef).catch(() => null),
+      getDoc(userDocRef)
+    ]);
+
     if (targetSnap.exists() && targetSnap.data()?.isAdmin) {
       throw new Error('Cannot delete another administrator account.');
     }
 
     const targetData = targetSnap.exists() ? targetSnap.data() : null;
     const username = targetData?.username;
+    const priorVersion =
+      existingLifecycleSnap && existingLifecycleSnap.exists() && typeof existingLifecycleSnap.data()?.version === 'number'
+        ? Number(existingLifecycleSnap.data().version)
+        : 0;
+    const initiatedAt =
+      existingLifecycleSnap && existingLifecycleSnap.exists() && typeof existingLifecycleSnap.data()?.initiatedAt === 'string'
+        ? String(existingLifecycleSnap.data().initiatedAt)
+        : nowISO;
 
-    // Release username reservation if present
+    // Step 1: Write immutable resurrection-prevention tombstone FIRST
+    await setDoc(
+      lifecycleDocRef,
+      sanitizeFirestoreData({
+        uid: userId,
+        state: 'deleted_by_admin',
+        deletionType: 'admin',
+        authCleanupStatus: 'manual_required',
+        authCleanupMessage: 'Deleted via Firestore fallback; configure /api/admin/delete-player with FIREBASE_SERVICE_ACCOUNT_JSON to also remove Firebase Auth user.',
+        initiatedBy: currentAuthUser.uid,
+        initiatedAt,
+        reason: cleanReason,
+        cleanupSteps: {
+          profileDeleted: false,
+          privateDeleted: false,
+          subcollectionsDeleted: false,
+          usernameReleased: false,
+          authHandled: false
+        },
+        updatedAt: nowISO,
+        version: priorVersion + 1
+      })
+    );
+
+    // Step 2: Release username reservation(s) strictly owned by target user
+    let usernameReleased = true;
     if (username) {
       try {
         const norm = normalizeUsername(username);
-        await deleteDoc(doc(dbInstance, 'usernames', norm));
+        const usernameRef = doc(dbInstance, 'usernames', norm);
+        const uSnap = await getDoc(usernameRef);
+        if (uSnap.exists() && uSnap.data()?.uid === userId) {
+          await deleteDoc(usernameRef);
+        }
       } catch (uErr) {
+        usernameReleased = false;
         console.warn(`[Moderation] Could not delete username reservation for ${username}:`, uErr);
       }
     }
 
-    // Delete private account document if present
+    // Step 3: Clean up private account and user-owned subcollections
+    let privateDeleted = true;
     try {
       await deleteDoc(doc(dbInstance, 'users', userId, 'private', 'account'));
     } catch {
-      // Non-fatal if does not exist
+      privateDeleted = false;
     }
 
-    // Delete the public user profile document
+    let subcollectionsDeleted = true;
+    const subcollections = ['profileDetails', 'badges', 'following', 'followers', 'friends', 'friendRequests', 'blocked'];
+    for (const sub of subcollections) {
+      try {
+        const snap = await getDocs(collection(dbInstance, 'users', userId, sub));
+        for (const d of snap.docs) {
+          if (sub === 'following') {
+            await deleteDoc(doc(dbInstance, 'users', d.id, 'followers', userId)).catch(() => {});
+          } else if (sub === 'followers') {
+            await deleteDoc(doc(dbInstance, 'users', d.id, 'following', userId)).catch(() => {});
+          } else if (sub === 'friends') {
+            await deleteDoc(doc(dbInstance, 'users', d.id, 'friends', userId)).catch(() => {});
+          }
+          await deleteDoc(d.ref);
+        }
+      } catch (subErr) {
+        subcollectionsDeleted = false;
+        console.warn(`[Moderation] Could not clear subcollection ${sub} for ${userId}:`, subErr);
+      }
+    }
+
+    // Step 4: Delete the public user profile document
     await deleteDoc(userDocRef);
+
+    // Step 5: Finalize lifecycle tombstone
+    const completedISO = new Date().toISOString();
+    await setDoc(
+      lifecycleDocRef,
+      sanitizeFirestoreData({
+        uid: userId,
+        state: 'deleted_by_admin',
+        deletionType: 'admin',
+        authCleanupStatus: 'manual_required',
+        initiatedBy: currentAuthUser.uid,
+        initiatedAt,
+        completedAt: completedISO,
+        reason: cleanReason,
+        cleanupSteps: {
+          profileDeleted: true,
+          privateDeleted,
+          subcollectionsDeleted,
+          usernameReleased,
+          authHandled: false
+        },
+        updatedAt: completedISO,
+        version: priorVersion + 2
+      }),
+      { merge: true }
+    );
 
     // Record audit trail
     await logModerationAction({
       action: 'delete_user',
       targetType: 'user',
       targetId: userId,
-      reason: reason?.trim() || 'Player account permanently deleted by administrator'
+      reason: cleanReason
     });
 
-    console.log(`[Moderation] Deleted user ${userId} and released reservations.`);
+    console.log(`[Moderation] Deleted user ${userId}, wrote accountLifecycle tombstone, and released reservations.`);
   } catch (err: any) {
     console.error(`[Moderation] Failed to delete user ${userId}:`, err);
     handleFirestoreError(err, OperationType.DELETE, `users/${userId}`);

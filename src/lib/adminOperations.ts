@@ -30,6 +30,7 @@ import {
   type VerifyFirebaseTokenOptions
 } from './serverAuth';
 import { createSecureLogger } from './secureLogger';
+import type { StorageBackendAdapter } from './d1StorageAdapter';
 
 const adminOpsLogger = createSecureLogger('admin-operations');
 
@@ -41,6 +42,7 @@ export interface AdminActionContext {
   databaseId?: string;
   firebaseApiKey?: string;
   serviceAccountJson?: string;
+  storageAdapter?: StorageBackendAdapter | null;
   fetchImpl?: typeof fetch;
   jwksOverride?: VerifyFirebaseTokenOptions['jwksOverride'];
   checkLiveAccountStatus?: boolean;
@@ -195,12 +197,12 @@ async function readFirestoreRestErrorDetails(
   }
 }
 
-async function writeFirestoreDocRest(
+async function writeFirestoreDocRestDetailed(
   url: string,
   bearerToken: string,
   fieldsObj: Record<string, any>,
   fetchImpl: typeof fetch
-): Promise<boolean> {
+): Promise<FirestoreRestWriteResult> {
   try {
     const res = await fetchImpl(url, {
       method: 'PATCH',
@@ -210,10 +212,34 @@ async function writeFirestoreDocRest(
       },
       body: JSON.stringify({ fields: encodeFirestoreFields(fieldsObj) })
     });
-    return res.ok;
-  } catch {
-    return false;
+    if (res.ok) {
+      return { ok: true, status: res.status };
+    }
+    const details = await readFirestoreRestErrorDetails(res);
+    return {
+      ok: false,
+      status: res.status,
+      firestoreStatus: details.firestoreStatus,
+      errorMessage: details.errorMessage
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      status: 0,
+      firestoreStatus: 'NETWORK_ERROR',
+      errorMessage: err instanceof Error ? err.message : 'Network request to Firestore failed.'
+    };
   }
+}
+
+async function writeFirestoreDocRest(
+  url: string,
+  bearerToken: string,
+  fieldsObj: Record<string, any>,
+  fetchImpl: typeof fetch
+): Promise<boolean> {
+  const res = await writeFirestoreDocRestDetailed(url, bearerToken, fieldsObj, fetchImpl);
+  return res.ok;
 }
 
 async function patchFirestoreDocFieldsRest(
@@ -333,6 +359,95 @@ async function getFirestoreDocRest(
     return { status: 'found', data: decodeFirestoreDocumentFields(body?.fields) };
   } catch {
     return { status: 'failed' };
+  }
+}
+
+function extractFirestoreDocIdFromName(docName: string): string {
+  const idx = docName.lastIndexOf('/');
+  return idx >= 0 ? docName.slice(idx + 1) : docName;
+}
+
+async function listFirestoreCollectionRest(
+  collectionUrl: string,
+  bearerToken: string,
+  fetchImpl: typeof fetch,
+  pageSize = 100
+): Promise<Array<{ docId: string; name: string; data: Record<string, any> }>> {
+  const out: Array<{ docId: string; name: string; data: Record<string, any> }> = [];
+  let pageToken: string | undefined;
+  let pages = 0;
+  try {
+    do {
+      pages += 1;
+      const sep = collectionUrl.includes('?') ? '&' : '?';
+      const url = pageToken
+        ? `${collectionUrl}${sep}pageSize=${pageSize}&pageToken=${encodeURIComponent(pageToken)}`
+        : `${collectionUrl}${sep}pageSize=${pageSize}`;
+      const res = await fetchImpl(url, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${bearerToken}`,
+          Accept: 'application/json'
+        }
+      });
+      if (!res.ok) break;
+      const body = (await res.json().catch(() => ({}))) as {
+        documents?: Array<{ name?: string; fields?: Record<string, any> }>;
+        nextPageToken?: string;
+      };
+      if (Array.isArray(body?.documents)) {
+        for (const docItem of body.documents) {
+          if (typeof docItem?.name === 'string') {
+            out.push({
+              docId: extractFirestoreDocIdFromName(docItem.name),
+              name: docItem.name,
+              data: decodeFirestoreDocumentFields(docItem.fields)
+            });
+          }
+        }
+      }
+      pageToken = typeof body?.nextPageToken === 'string' && body.nextPageToken ? body.nextPageToken : undefined;
+    } while (pageToken && pages < 5);
+  } catch {
+    // Non-fatal: return whatever was collected
+  }
+  return out;
+}
+
+async function runFirestoreQueryRest(
+  baseUrl: string,
+  bearerToken: string,
+  structuredQuery: Record<string, any>,
+  fetchImpl: typeof fetch
+): Promise<Array<{ docId: string; name: string; data: Record<string, any> }>> {
+  try {
+    const res = await fetchImpl(`${baseUrl}:runQuery`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${bearerToken}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+      },
+      body: JSON.stringify({ structuredQuery })
+    });
+    if (!res.ok) return [];
+    const rows = (await res.json().catch(() => [])) as Array<{
+      document?: { name?: string; fields?: Record<string, any> };
+    }>;
+    if (!Array.isArray(rows)) return [];
+    const out: Array<{ docId: string; name: string; data: Record<string, any> }> = [];
+    for (const row of rows) {
+      if (row?.document?.name) {
+        out.push({
+          docId: extractFirestoreDocIdFromName(row.document.name),
+          name: row.document.name,
+          data: decodeFirestoreDocumentFields(row.document.fields)
+        });
+      }
+    }
+    return out;
+  } catch {
+    return [];
   }
 }
 
@@ -890,21 +1005,35 @@ export async function executeAdminAction(ctx: AdminActionContext): Promise<Admin
       const cleanReason = sanitizeReason(reason, 'Administrative account deletion');
       const nowIso = new Date().toISOString();
 
-      // Step 1: Read existing user doc to capture username & name for safe cleanup/audit
+      // Step 1: Read existing lifecycle tombstone (for idempotent retries) and existing user profile
+      const lifecycleUrl = `${baseUrl}/accountLifecycle/${encodeURIComponent(targetUserId)}`;
       const userDocUrl = `${baseUrl}/users/${encodeURIComponent(targetUserId)}`;
-      const existingUser = await getFirestoreDocRest(userDocUrl, adminAuth.token, fetchImpl);
+      const [existingLifecycle, existingUser] = await Promise.all([
+        getFirestoreDocRest(lifecycleUrl, adminAuth.token, fetchImpl),
+        getFirestoreDocRest(userDocUrl, adminAuth.token, fetchImpl)
+      ]);
+
+      const priorVersion =
+        existingLifecycle.status === 'found' && typeof existingLifecycle.data.version === 'number'
+          ? existingLifecycle.data.version
+          : 0;
+      const initiatedAtIso =
+        existingLifecycle.status === 'found' && typeof existingLifecycle.data.initiatedAt === 'string' && existingLifecycle.data.initiatedAt
+          ? existingLifecycle.data.initiatedAt
+          : nowIso;
       const targetName =
-        existingUser.status === 'found' && typeof existingUser.data.name === 'string'
-          ? existingUser.data.name
+        existingUser.status === 'found' && typeof existingUser.data.name === 'string' && existingUser.data.name.trim()
+          ? existingUser.data.name.trim()
           : targetUserId;
       const existingUsername =
         existingUser.status === 'found' && typeof existingUser.data.username === 'string'
           ? existingUser.data.username.trim().replace(/^@+/, '').toLowerCase()
           : '';
 
-      // Step 2: Write immutable resurrection-prevention tombstone in `/accountLifecycle/{targetUserId}` FIRST
-      const lifecycleUrl = `${baseUrl}/accountLifecycle/${encodeURIComponent(targetUserId)}`;
-      const tombstoneWritten = await writeFirestoreDocRest(
+      // Step 2: Write immutable resurrection-prevention tombstone in `/accountLifecycle/{targetUserId}` FIRST.
+      // Once persisted, firestore.rules & all backend routes immediately reject this UID from recreating
+      // `/users/{uid}` or accessing protected collections.
+      const tombstoneWrite = await writeFirestoreDocRestDetailed(
         lifecycleUrl,
         adminAuth.token,
         {
@@ -913,56 +1042,302 @@ export async function executeAdminAction(ctx: AdminActionContext): Promise<Admin
           deletionType: 'admin',
           authCleanupStatus: 'pending',
           initiatedBy: adminUid,
-          initiatedAt: nowIso,
+          initiatedAt: initiatedAtIso,
           reason: cleanReason,
           cleanupSteps: {
             profileDeleted: false,
             privateDeleted: false,
+            subcollectionsDeleted: false,
             usernameReleased: false,
+            gamesHandled: false,
+            storageCleaned: false,
             authHandled: false
           },
           updatedAt: nowIso,
-          version: 1
+          version: priorVersion + 1
         },
         fetchImpl
       );
 
-      if (!tombstoneWritten) {
+      if (!tombstoneWrite.ok) {
+        adminOpsLogger.error('delete_player_tombstone_write_failed', {
+          adminUid,
+          targetUserId,
+          firestoreHttpStatus: tombstoneWrite.status,
+          firestoreStatus: tombstoneWrite.firestoreStatus,
+          firestoreMessage: tombstoneWrite.errorMessage
+        });
+        const isPermissionDenied = tombstoneWrite.status === 403 || tombstoneWrite.firestoreStatus === 'PERMISSION_DENIED';
         return {
-          status: 503,
+          status: isPermissionDenied ? 403 : 503,
           body: {
             success: false,
-            code: 'TOMBSTONE_WRITE_FAILED',
-            error: 'Failed to record account deletion lifecycle tombstone. Aborted to prevent inconsistent state.'
+            code: isPermissionDenied ? 'FIRESTORE_PERMISSION_DENIED' : 'TOMBSTONE_WRITE_FAILED',
+            error: isPermissionDenied
+              ? `Firestore denied writing accountLifecycle/${targetUserId}. Ensure your admin email is verified, /admins/${adminUid} is active, and firestore.rules is deployed.`
+              : 'Failed to record account deletion lifecycle tombstone. Aborted to prevent inconsistent state.'
           }
         };
       }
 
-      // Step 3: Clean up private account, profileDetails, public profile, and owned username reservation ONLY
+      // Step 3: Clean up private account, user subcollections (badges, profileDetails, social edges,
+      // friendRequests, blocked), reciprocal social edges, public profile, and owned username mappings.
       // Preserve `/userModeration/{targetUserId}` and `/moderationLogs` for audit & anti-evasion!
       const privateDel = await deleteFirestoreDocRest(
-        `${baseUrl}/users/${encodeURIComponent(targetUserId)}/private/account`,
+        `${userDocUrl}/private/account`,
         adminAuth.token,
         fetchImpl
       );
       await deleteFirestoreDocRest(
-        `${baseUrl}/users/${encodeURIComponent(targetUserId)}/profileDetails/details`,
+        `${userDocUrl}/profileDetails/details`,
         adminAuth.token,
         fetchImpl
       );
+
+      let subcollectionsDeletedCount = 0;
+      let subcollectionsDeleted = true;
+      const userSubcollections = [
+        'profileDetails',
+        'badges',
+        'following',
+        'followers',
+        'friends',
+        'friendRequests',
+        'blocked'
+      ] as const;
+
+      for (const sub of userSubcollections) {
+        const docs = await listFirestoreCollectionRest(`${userDocUrl}/${sub}`, adminAuth.token, fetchImpl, 100);
+        for (const item of docs) {
+          // Clean up reciprocal social pointers on other users without deleting those users' profiles
+          if (sub === 'following' && isValidResourceId(item.docId)) {
+            await deleteFirestoreDocRest(
+              `${baseUrl}/users/${encodeURIComponent(item.docId)}/followers/${encodeURIComponent(targetUserId)}`,
+              adminAuth.token,
+              fetchImpl
+            );
+          } else if (sub === 'followers' && isValidResourceId(item.docId)) {
+            await deleteFirestoreDocRest(
+              `${baseUrl}/users/${encodeURIComponent(item.docId)}/following/${encodeURIComponent(targetUserId)}`,
+              adminAuth.token,
+              fetchImpl
+            );
+          } else if (sub === 'friends' && isValidResourceId(item.docId)) {
+            await deleteFirestoreDocRest(
+              `${baseUrl}/users/${encodeURIComponent(item.docId)}/friends/${encodeURIComponent(targetUserId)}`,
+              adminAuth.token,
+              fetchImpl
+            );
+          }
+
+          const delRes = await deleteFirestoreDocRest(
+            `${userDocUrl}/${sub}/${encodeURIComponent(item.docId)}`,
+            adminAuth.token,
+            fetchImpl
+          );
+          if (delRes === 'deleted') {
+            subcollectionsDeletedCount += 1;
+          } else if (delRes === 'failed') {
+            subcollectionsDeleted = false;
+          }
+        }
+      }
+
       const profileDel = await deleteFirestoreDocRest(userDocUrl, adminAuth.token, fetchImpl);
 
+      // Release username reservation(s) strictly owned by `targetUserId` (direct + query fallback for idempotent retries)
       let usernameReleased = true;
+      const checkedUsernames = new Set<string>();
       if (existingUsername && /^[a-z0-9_]{3,25}$/.test(existingUsername)) {
+        checkedUsernames.add(existingUsername);
         const usernameUrl = `${baseUrl}/usernames/${encodeURIComponent(existingUsername)}`;
         const usernameDoc = await getFirestoreDocRest(usernameUrl, adminAuth.token, fetchImpl);
         if (usernameDoc.status === 'found' && usernameDoc.data.uid === targetUserId) {
           const delRes = await deleteFirestoreDocRest(usernameUrl, adminAuth.token, fetchImpl);
-          usernameReleased = delRes === 'deleted' || delRes === 'not_found';
+          if (delRes === 'failed') usernameReleased = false;
         }
       }
 
-      // Step 4: Clean up Firebase Auth account & revoke refresh tokens (when service account is configured)
+      const queriedUsernames = await runFirestoreQueryRest(
+        baseUrl,
+        adminAuth.token,
+        {
+          from: [{ collectionId: 'usernames' }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'uid' },
+              op: 'EQUAL',
+              value: { stringValue: targetUserId }
+            }
+          },
+          limit: 20
+        },
+        fetchImpl
+      );
+      for (const uDoc of queriedUsernames) {
+        if (checkedUsernames.has(uDoc.docId)) continue;
+        if (uDoc.data.uid === targetUserId) {
+          const delRes = await deleteFirestoreDocRest(
+            `${baseUrl}/usernames/${encodeURIComponent(uDoc.docId)}`,
+            adminAuth.token,
+            fetchImpl
+          );
+          if (delRes === 'failed') usernameReleased = false;
+        }
+      }
+
+      // Step 4: Safely handle related games without deleting shared/historical game records
+      let hostedGamesUpdated = 0;
+      let participationsRemoved = 0;
+      let gamesHandled = true;
+      const ACTIVE_GAME_STATUSES = new Set(['Open', 'Almost Full', 'Full']);
+
+      const hostedGames = await runFirestoreQueryRest(
+        baseUrl,
+        adminAuth.token,
+        {
+          from: [{ collectionId: 'games' }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'organizerId' },
+              op: 'EQUAL',
+              value: { stringValue: targetUserId }
+            }
+          },
+          limit: 100
+        },
+        fetchImpl
+      );
+      for (const gameDoc of hostedGames) {
+        const status = typeof gameDoc.data.status === 'string' ? gameDoc.data.status : '';
+        const isActiveGame = ACTIVE_GAME_STATUSES.has(status);
+        const existingOrganizer =
+          gameDoc.data.organizer && typeof gameDoc.data.organizer === 'object'
+            ? gameDoc.data.organizer
+            : null;
+        const alreadyAnonymized =
+          gameDoc.data.organizerName === 'Deleted User' &&
+          (!existingOrganizer || existingOrganizer.name === 'Deleted User');
+
+        if (!isActiveGame && alreadyAnonymized) continue;
+
+        const patchFields: Record<string, any> = {
+          organizerName: 'Deleted User',
+          updatedAt: nowIso
+        };
+        if (existingOrganizer) {
+          patchFields.organizer = {
+            ...existingOrganizer,
+            name: 'Deleted User',
+            nameAr: 'مستخدم محذوف',
+            avatar: ''
+          };
+        }
+        if (isActiveGame) {
+          patchFields.status = 'Cancelled';
+          patchFields.cancelledReason = 'Organizer account removed by administrator';
+          patchFields.cancelledAt = nowIso;
+          patchFields.cancelledBy = adminUid;
+        }
+        const patchRes = await patchFirestoreDocFieldsRest(
+          `${baseUrl}/games/${encodeURIComponent(gameDoc.docId)}`,
+          adminAuth.token,
+          patchFields,
+          fetchImpl
+        );
+        if (patchRes.ok) {
+          hostedGamesUpdated += 1;
+        } else {
+          gamesHandled = false;
+        }
+      }
+
+      const participatedGames = await runFirestoreQueryRest(
+        baseUrl,
+        adminAuth.token,
+        {
+          from: [{ collectionId: 'games' }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'participantIds' },
+              op: 'ARRAY_CONTAINS',
+              value: { stringValue: targetUserId }
+            }
+          },
+          limit: 100
+        },
+        fetchImpl
+      );
+      for (const gameDoc of participatedGames) {
+        const status = typeof gameDoc.data.status === 'string' ? gameDoc.data.status : '';
+        if (gameDoc.data.organizerId === targetUserId || !ACTIVE_GAME_STATUSES.has(status)) {
+          // Hosted games were handled above; historical/completed games are preserved intact
+          continue;
+        }
+        const currentIds = Array.isArray(gameDoc.data.participantIds)
+          ? gameDoc.data.participantIds.filter((id: unknown) => typeof id === 'string' && id !== targetUserId)
+          : [];
+        const currentParticipants = Array.isArray(gameDoc.data.participants)
+          ? gameDoc.data.participants.filter(
+              (p: any) => p && p.userId !== targetUserId && p.id !== targetUserId
+            )
+          : [];
+        const nextCount = currentParticipants.length > 0 ? currentParticipants.length : currentIds.length;
+        const maxPlayers = typeof gameDoc.data.maxPlayers === 'number' && gameDoc.data.maxPlayers > 0
+          ? gameDoc.data.maxPlayers
+          : Math.max(nextCount + 1, 2);
+        const nextStatus =
+          nextCount >= maxPlayers
+            ? 'Full'
+            : maxPlayers - nextCount <= 2 && nextCount > 0
+              ? 'Almost Full'
+              : 'Open';
+
+        const patchRes = await patchFirestoreDocFieldsRest(
+          `${baseUrl}/games/${encodeURIComponent(gameDoc.docId)}`,
+          adminAuth.token,
+          {
+            participantIds: currentIds,
+            participants: currentParticipants,
+            currentPlayers: nextCount,
+            status: nextStatus,
+            updatedAt: nowIso
+          },
+          fetchImpl
+        );
+        await deleteFirestoreDocRest(
+          `${baseUrl}/games/${encodeURIComponent(gameDoc.docId)}/participants/${encodeURIComponent(targetUserId)}`,
+          adminAuth.token,
+          fetchImpl
+        );
+        if (patchRes.ok) {
+          participationsRemoved += 1;
+        } else {
+          gamesHandled = false;
+        }
+      }
+
+      // Step 5: Remove user-owned uploaded files & metadata from Cloudflare D1 Storage
+      // (strictly excludes shared `venues/*` assets and never touches other users' files)
+      let storageDeletedCount = 0;
+      let storageCleaned = true;
+      if (ctx.storageAdapter) {
+        try {
+          const storageRes = await ctx.storageAdapter.deleteObjectsByOwner(targetUserId, {
+            excludePrefixes: ['venues']
+          });
+          storageDeletedCount = storageRes.deletedCount;
+        } catch (storageErr) {
+          storageCleaned = false;
+          adminOpsLogger.warn('delete_player_storage_cleanup_failed', {
+            adminUid,
+            targetUserId,
+            error: storageErr instanceof Error ? storageErr.message : 'storage_cleanup_error'
+          });
+        }
+      }
+
+      // Step 6: Clean up Firebase Auth account & revoke refresh tokens (when service account is configured)
       const authCleanup = await cleanupFirebaseAuthUser(targetUserId, {
         mode: authCleanupMode === 'disable' ? 'disable' : 'delete',
         projectId,
@@ -973,12 +1348,15 @@ export async function executeAdminAction(ctx: AdminActionContext): Promise<Admin
       const cleanupSteps = {
         profileDeleted: profileDel === 'deleted' || profileDel === 'not_found',
         privateDeleted: privateDel === 'deleted' || privateDel === 'not_found',
+        subcollectionsDeleted,
         usernameReleased,
+        gamesHandled,
+        storageCleaned,
         authHandled: authCleanup.status === 'deleted' || authCleanup.status === 'disabled'
       };
 
       const completedIso = new Date().toISOString();
-      await writeFirestoreDocRest(
+      await writeFirestoreDocRestDetailed(
         lifecycleUrl,
         adminAuth.token,
         {
@@ -988,23 +1366,29 @@ export async function executeAdminAction(ctx: AdminActionContext): Promise<Admin
           authCleanupStatus: authCleanup.status,
           authCleanupMessage: authCleanup.message,
           initiatedBy: adminUid,
-          initiatedAt: nowIso,
+          initiatedAt: initiatedAtIso,
           completedAt: completedIso,
           reason: cleanReason,
           cleanupSteps,
           updatedAt: completedIso,
-          version: 2
+          version: priorVersion + 2
         },
         fetchImpl
       );
 
       const outcome: 'success' | 'partial' =
-        cleanupSteps.profileDeleted && cleanupSteps.privateDeleted && cleanupSteps.usernameReleased && cleanupSteps.authHandled
+        cleanupSteps.profileDeleted &&
+        cleanupSteps.privateDeleted &&
+        cleanupSteps.subcollectionsDeleted &&
+        cleanupSteps.usernameReleased &&
+        cleanupSteps.gamesHandled &&
+        cleanupSteps.storageCleaned &&
+        cleanupSteps.authHandled
           ? 'success'
           : 'partial';
 
-      // Step 5: Write immutable audit log
-      await appendAuditLogRest(
+      // Step 7: Write immutable audit log
+      const auditLogged = await appendAuditLogRest(
         baseUrl,
         adminAuth.token,
         {
@@ -1016,9 +1400,13 @@ export async function executeAdminAction(ctx: AdminActionContext): Promise<Admin
           moderatorName: adminDisplay,
           reason: cleanReason,
           outcome,
-          previousState: existingUser.status === 'found' ? 'active' : 'missing_profile',
+          previousState: existingUser.status === 'found'
+            ? 'active'
+            : existingLifecycle.status === 'found'
+              ? String(existingLifecycle.data.state || 'deleted_by_admin')
+              : 'missing_profile',
           updatedState: `deleted_by_admin (auth:${authCleanup.status})`,
-          details: authCleanup.message
+          details: `${authCleanup.message} [subdocs:${subcollectionsDeletedCount}, hostedGames:${hostedGamesUpdated}, participations:${participationsRemoved}, storageFiles:${storageDeletedCount}]`
         },
         fetchImpl
       );
@@ -1027,6 +1415,8 @@ export async function executeAdminAction(ctx: AdminActionContext): Promise<Admin
         status: 200,
         body: {
           success: true,
+          applied: true,
+          auditLogged,
           action,
           targetUserId,
           actedBy: adminUid,
@@ -1034,6 +1424,10 @@ export async function executeAdminAction(ctx: AdminActionContext): Promise<Admin
           authCleanupStatus: authCleanup.status,
           authCleanupMessage: authCleanup.message,
           cleanupSteps,
+          subcollectionsDeletedCount,
+          hostedGamesUpdated,
+          participationsRemoved,
+          storageDeletedCount,
           outcome,
           message:
             authCleanup.status === 'deleted' || authCleanup.status === 'disabled'

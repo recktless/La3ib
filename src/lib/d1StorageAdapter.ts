@@ -54,6 +54,10 @@ export interface StorageBackendAdapter {
   putObject(record: StorageObjectWriteRecord, bytes: Uint8Array): Promise<void>;
   getObject(path: string): Promise<{ meta: StorageObjectMeta; bytes: Uint8Array } | null>;
   deleteObject(path: string): Promise<boolean>;
+  deleteObjectsByOwner(
+    ownerId: string,
+    options?: { excludePrefixes?: StorageObjectPrefix[] }
+  ): Promise<{ deletedCount: number; deletedPaths: string[] }>;
   listOwnerCategoryPaths(
     ownerId: string,
     category: UploadAssetCategory,
@@ -279,6 +283,43 @@ export function createCloudflareD1StorageAdapter(
       return metaChanges > 0;
     },
 
+    async deleteObjectsByOwner(
+      ownerId: string,
+      options: { excludePrefixes?: StorageObjectPrefix[] } = {}
+    ): Promise<{ deletedCount: number; deletedPaths: string[] }> {
+      if (!ownerId) {
+        return { deletedCount: 0, deletedPaths: [] };
+      }
+      const excluded = new Set<StorageObjectPrefix>(options.excludePrefixes || []);
+      const res = await db
+        .prepare('SELECT path, prefix FROM storage_objects WHERE owner_id = ?')
+        .bind(ownerId)
+        .all<{ path: string; prefix: StorageObjectPrefix }>();
+
+      const rows = (res?.results || []).filter(
+        (r) => typeof r?.path === 'string' && !excluded.has(r.prefix)
+      );
+      if (rows.length === 0) {
+        return { deletedCount: 0, deletedPaths: [] };
+      }
+
+      const deletedPaths: string[] = [];
+      // Batch in small chunks (10 paths = 20 statements) to stay well within D1 free-tier batch limits
+      const BATCH_PATHS = 10;
+      for (let i = 0; i < rows.length; i += BATCH_PATHS) {
+        const slice = rows.slice(i, i + BATCH_PATHS);
+        const statements: D1PreparedStatementLike[] = [];
+        for (const row of slice) {
+          statements.push(db.prepare('DELETE FROM storage_chunks WHERE path = ?').bind(row.path));
+          statements.push(db.prepare('DELETE FROM storage_objects WHERE path = ?').bind(row.path));
+          deletedPaths.push(String(row.path));
+        }
+        await db.batch(statements);
+      }
+
+      return { deletedCount: deletedPaths.length, deletedPaths };
+    },
+
     async listOwnerCategoryPaths(
       ownerId: string,
       category: UploadAssetCategory,
@@ -367,6 +408,24 @@ export function createInMemoryStorageAdapter(): StorageBackendAdapter & {
 
     async deleteObject(path: string): Promise<boolean> {
       return store.delete(path);
+    },
+
+    async deleteObjectsByOwner(
+      ownerId: string,
+      options: { excludePrefixes?: StorageObjectPrefix[] } = {}
+    ): Promise<{ deletedCount: number; deletedPaths: string[] }> {
+      if (!ownerId) {
+        return { deletedCount: 0, deletedPaths: [] };
+      }
+      const excluded = new Set<StorageObjectPrefix>(options.excludePrefixes || []);
+      const deletedPaths: string[] = [];
+      for (const [key, entry] of Array.from(store.entries())) {
+        if (entry.meta.ownerId === ownerId && !excluded.has(entry.meta.prefix)) {
+          store.delete(key);
+          deletedPaths.push(key);
+        }
+      }
+      return { deletedCount: deletedPaths.length, deletedPaths };
     },
 
     async listOwnerCategoryPaths(

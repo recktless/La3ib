@@ -481,6 +481,7 @@ async function handleExpressAdminRoute(action: string, req: express.Request, res
     databaseId: process.env.FIRESTORE_DATABASE_ID || DEFAULT_FIRESTORE_DATABASE_ID,
     firebaseApiKey: process.env.FIREBASE_API_KEY,
     serviceAccountJson: process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
+    storageAdapter: resolveExpressStorageAdapter(),
     checkLiveAccountStatus: Boolean(process.env.FIREBASE_API_KEY)
   });
   if (result.status >= 400) {

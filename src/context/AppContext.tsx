@@ -144,13 +144,19 @@ import {
   mapFirebaseAuthError,
   ProfileInitializationError,
   isProfileInitializationError,
+  AccountDeletedError,
+  isAccountDeletedError,
   fetchUserBadgesFromFirestore,
   subscribeToUserBadges,
   awardUserBadgeInFirestore,
   revokeUserBadgeInFirestore,
   subscribeToUserModeration,
-  subscribeToAllUserModeration
+  subscribeToAllUserModeration,
+  subscribeToAccountLifecycle
 } from '../lib/firebase';
+import {
+  evaluateAccountLifecycle
+} from '../lib/accountLifecycle';
 import {
   evaluateModerationStatus,
   mergeModerationIntoProfile,
@@ -231,6 +237,8 @@ interface AppContextType {
   loginWithGoogleAuth: () => Promise<void>;
   needsProfileRecovery: boolean;
   profileRecoveryError: string | null;
+  deletedAccountNotice: string | null;
+  clearDeletedAccountNotice: () => void;
   completeProfileRecovery: (info?: { name?: string; area?: KuwaitArea }) => Promise<void>;
   logout: () => Promise<void>;
   continueAsDemo: () => Promise<boolean>;
@@ -388,7 +396,15 @@ interface AppContextType {
   setAthleteOrganizingStatus: (userId: string, canOrganize: boolean, reason?: string) => Promise<void>;
   banPlayer: (userId: string, options: { reason?: string; isPermanent: boolean; expiresAt?: string | null }) => Promise<void>;
   unbanPlayer: (userId: string, reason?: string) => Promise<void>;
-  deletePlayer: (userId: string, confirmation: string, reason?: string) => Promise<void>;
+  deletePlayer: (
+    userId: string,
+    confirmation: string,
+    reason?: string
+  ) => Promise<{
+    authCleanupStatus?: string;
+    authCleanupMessage?: string;
+    storageDeletedCount?: number;
+  } | void>;
   adminEditGame: (gameId: string, updates: AdminGameEditInput, reason?: string) => Promise<Game>;
   adminModeratePlayerProfile: (targetUserId: string, updates: AdminProfileModerationInput, reason?: string) => Promise<void>;
   isAccountBanned: boolean;
@@ -524,6 +540,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [loadedProfileUid, setLoadedProfileUid] = useState<string | null>(null);
   const [needsProfileRecovery, setNeedsProfileRecovery] = useState<boolean>(false);
   const [profileRecoveryError, setProfileRecoveryError] = useState<string | null>(null);
+  const [deletedAccountNotice, setDeletedAccountNotice] = useState<string | null>(null);
   const [isTutorialOpen, setIsTutorialOpen] = useState(false);
   const [tutorialStep, setTutorialStep] = useState(0);
   const [isNewlyRegistered, setIsNewlyRegistered] = useState(false);
@@ -531,6 +548,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const authSyncSeqRef = useRef<number>(0);
   const activeAuthUidRef = useRef<string | null>(null);
   const evaluatedOnboardingUidRef = useRef<string | null>(null);
+  const languageRef = useRef<'en' | 'ar'>('en');
 
   const [currentUserModeration, setCurrentUserModeration] = useState<UserModerationRecord | null>(null);
   const [allUserModerationMap, setAllUserModerationMap] = useState<Record<string, UserModerationRecord>>({});
@@ -1051,6 +1069,93 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => unsubscribe();
   }, [authStatus, firebaseUser?.uid, isDemoActive]);
 
+  const clearDeletedAccountNotice = useCallback(() => {
+    setDeletedAccountNotice(null);
+  }, []);
+
+  const clearDeletedUserLocalState = useCallback((uid?: string | null, email?: string | null) => {
+    if (email) {
+      clearPendingRegistrationProfile(email);
+    }
+    try {
+      if (uid) {
+        localStorage.removeItem(getOnboardingStorageKey(uid));
+      }
+      sessionStorage.removeItem('la3ib_just_registered');
+    } catch {
+      // Ignore storage access errors in restricted iframe/browser contexts
+    }
+  }, []);
+
+  const rejectDeletedSession = useCallback(async (
+    errOrState: unknown,
+    uid?: string | null,
+    email?: string | null
+  ) => {
+    authSyncSeqRef.current += 1;
+    clearDeletedUserLocalState(uid, email);
+
+    const deletedErr = isAccountDeletedError(errOrState)
+      ? errOrState
+      : new AccountDeletedError(
+          typeof errOrState === 'string' &&
+          (errOrState === 'deleted_by_admin' || errOrState === 'deleted_by_user' || errOrState === 'deletion_pending')
+            ? errOrState
+            : 'deleted_by_admin'
+        );
+
+    const notice = mapFirebaseAuthError(deletedErr, languageRef.current);
+    activeAuthUidRef.current = null;
+    evaluatedOnboardingUidRef.current = null;
+    setFirebaseUser(null);
+    setLoadedProfileUid(null);
+    setCurrentUser(GUEST_USER);
+    setCurrentUserModeration(null);
+    setAllUserModerationMap({});
+    setNeedsProfileRecovery(false);
+    setProfileRecoveryError(null);
+    setIsNewlyRegistered(false);
+    setIsTutorialOpen(false);
+    setIsTutorialPreview(false);
+    setTutorialStep(0);
+    setIsDemoActive(false);
+    setAuthStatus('unauthenticated');
+    setDeletedAccountNotice(notice);
+    setAuthModalMode('login');
+    setAuthModalOpen(true);
+
+    try {
+      await logoutUser();
+    } catch {
+      // Best-effort sign-out if session token was already revoked
+    }
+  }, [clearDeletedUserLocalState]);
+
+  // Real-time subscription to signed-in user's account lifecycle (/accountLifecycle/{uid})
+  // Immediately signs out and clears local state if an admin deletes the active session.
+  useEffect(() => {
+    if (authStatus !== 'authenticated' || !firebaseUser?.uid || isDemoActive) {
+      return;
+    }
+
+    const uid = firebaseUser.uid;
+    const email = firebaseUser.email;
+    const unsubscribe = subscribeToAccountLifecycle(
+      uid,
+      (record) => {
+        const status = evaluateAccountLifecycle(record);
+        if (status.blocked) {
+          void rejectDeletedSession(status.state, uid, email);
+        }
+      },
+      (err) => {
+        console.warn('[AppContext] accountLifecycle listener notice:', err);
+      }
+    );
+
+    return () => unsubscribe();
+  }, [authStatus, firebaseUser?.uid, firebaseUser?.email, isDemoActive, rejectDeletedSession]);
+
   // Real-time subscription to all authoritative moderation records (/userModeration) for verified admins
   useEffect(() => {
     if (authStatus !== 'authenticated' || isDemoActive || !currentUser.isAdmin) {
@@ -1279,6 +1384,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     isDemoUser: false
   });
 
+  const isRecentlyCreatedFirebaseAccount = (user: FirebaseUser): boolean => {
+    const createdAtRaw = user?.metadata?.creationTime;
+    if (!createdAtRaw) return false;
+    const createdMs = Date.parse(createdAtRaw);
+    if (!Number.isFinite(createdMs)) return false;
+    return Math.abs(Date.now() - createdMs) <= 2 * 60 * 1000;
+  };
+
   // Subscribe to real-time Firebase Auth state
   useEffect(() => {
     const unsubscribe = subscribeToAuthState(async (user) => {
@@ -1304,8 +1417,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setFirebaseUser(user);
         setLoadedProfileUid(prev => (prev === user.uid ? prev : null));
         try {
-          const profile = await createOrFetchUserProfile(user);
+          const allowCreate = isRecentlyCreatedFirebaseAccount(user);
+          const profile = await createOrFetchUserProfile(user, undefined, { allowCreate });
           if (seq !== authSyncSeqRef.current) return;
+          setDeletedAccountNotice(null);
           setNeedsProfileRecovery(false);
           setProfileRecoveryError(null);
           setCurrentUser(profile);
@@ -1315,8 +1430,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         } catch (err) {
           if (seq !== authSyncSeqRef.current) return;
           logAuthErrorSafely('auth_state_profile_init', err);
+          if (isAccountDeletedError(err)) {
+            await rejectDeletedSession(err, user.uid, user.email);
+            return;
+          }
           setNeedsProfileRecovery(true);
-          setProfileRecoveryError(mapFirebaseAuthError(err, language));
+          setProfileRecoveryError(mapFirebaseAuthError(err, languageRef.current));
           setCurrentUser(buildPendingRecoveryUser(user));
           setLoadedProfileUid(null);
           setAuthStatus('authenticated');
@@ -1344,9 +1463,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     return () => unsubscribe();
-  }, [isDemoActive]);
+  }, [isDemoActive, rejectDeletedSession]);
 
   const loginWithEmail = async (email: string, pass: string) => {
+    setDeletedAccountNotice(null);
     const user = await loginWithEmailPassword(email, pass);
     const seq = ++authSyncSeqRef.current;
     if (activeAuthUidRef.current && activeAuthUidRef.current !== user.uid) {
@@ -1357,8 +1477,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setFirebaseUser(user);
     setLoadedProfileUid(prev => (prev === user.uid ? prev : null));
     try {
-      const profile = await createOrFetchUserProfile(user);
+      const profile = await createOrFetchUserProfile(user, undefined, { allowCreate: false });
       if (seq !== authSyncSeqRef.current) return;
+      setDeletedAccountNotice(null);
       setNeedsProfileRecovery(false);
       setProfileRecoveryError(null);
       setCurrentUser(profile);
@@ -1367,6 +1488,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch (err) {
       if (seq !== authSyncSeqRef.current) return;
       logAuthErrorSafely('login_profile_init', err);
+      if (isAccountDeletedError(err)) {
+        await rejectDeletedSession(err, user.uid, user.email);
+        throw err;
+      }
       const profileErr = isProfileInitializationError(err) ? err : new ProfileInitializationError('public_profile', true);
       setNeedsProfileRecovery(true);
       setProfileRecoveryError(mapFirebaseAuthError(profileErr, language));
@@ -1378,6 +1503,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const registerWithEmail = async (email: string, pass: string, displayName: string, area?: KuwaitArea) => {
+    setDeletedAccountNotice(null);
     const cleanName = displayName.trim();
     const chosenArea: KuwaitArea = area || 'Salmiya';
     // Register intended profile metadata BEFORE Firebase Auth triggers onAuthStateChanged
@@ -1404,11 +1530,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setLoadedProfileUid(prev => (prev === user.uid ? prev : null));
 
     try {
-      const profile = await createOrFetchUserProfile(user, {
-        name: cleanName,
-        area: chosenArea
-      });
+      const profile = await createOrFetchUserProfile(
+        user,
+        {
+          name: cleanName,
+          area: chosenArea
+        },
+        { allowCreate: true }
+      );
       if (seq !== authSyncSeqRef.current) return;
+      setDeletedAccountNotice(null);
       setNeedsProfileRecovery(false);
       setProfileRecoveryError(null);
       setCurrentUser(profile);
@@ -1420,6 +1551,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch (err) {
       if (seq !== authSyncSeqRef.current) return;
       logAuthErrorSafely('register_profile_init', err);
+      if (isAccountDeletedError(err)) {
+        await rejectDeletedSession(err, user.uid, user.email);
+        throw err;
+      }
       const profileErr = isProfileInitializationError(err) ? err : new ProfileInitializationError('public_profile', true);
       setNeedsProfileRecovery(true);
       setProfileRecoveryError(mapFirebaseAuthError(profileErr, language));
@@ -1431,6 +1566,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const loginWithGoogleAuth = async () => {
+    setDeletedAccountNotice(null);
     const user = await loginWithGoogle();
     const seq = ++authSyncSeqRef.current;
     if (activeAuthUidRef.current && activeAuthUidRef.current !== user.uid) {
@@ -1441,8 +1577,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setFirebaseUser(user);
     setLoadedProfileUid(prev => (prev === user.uid ? prev : null));
     try {
-      const profile = await createOrFetchUserProfile(user);
+      const allowCreate = isRecentlyCreatedFirebaseAccount(user);
+      const profile = await createOrFetchUserProfile(user, undefined, { allowCreate });
       if (seq !== authSyncSeqRef.current) return;
+      setDeletedAccountNotice(null);
       setNeedsProfileRecovery(false);
       setProfileRecoveryError(null);
       setCurrentUser(profile);
@@ -1454,6 +1592,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch (err) {
       if (seq !== authSyncSeqRef.current) return;
       logAuthErrorSafely('google_profile_init', err);
+      if (isAccountDeletedError(err)) {
+        await rejectDeletedSession(err, user.uid, user.email);
+        throw err;
+      }
       const profileErr = isProfileInitializationError(err) ? err : new ProfileInitializationError('public_profile', true);
       setNeedsProfileRecovery(true);
       setProfileRecoveryError(mapFirebaseAuthError(profileErr, language));
@@ -1471,11 +1613,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const seq = ++authSyncSeqRef.current;
     setProfileRecoveryError(null);
     try {
-      const profile = await createOrFetchUserProfile(firebaseUser, {
-        ...(info?.name?.trim() ? { name: info.name.trim() } : {}),
-        ...(info?.area ? { area: info.area } : {})
-      });
+      const profile = await createOrFetchUserProfile(
+        firebaseUser,
+        {
+          ...(info?.name?.trim() ? { name: info.name.trim() } : {}),
+          ...(info?.area ? { area: info.area } : {})
+        },
+        { allowCreate: true }
+      );
       if (seq !== authSyncSeqRef.current) return;
+      setDeletedAccountNotice(null);
       setNeedsProfileRecovery(false);
       setProfileRecoveryError(null);
       setCurrentUser(profile);
@@ -1487,6 +1634,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch (err) {
       if (seq !== authSyncSeqRef.current) return;
       logAuthErrorSafely('profile_recovery', err);
+      if (isAccountDeletedError(err)) {
+        await rejectDeletedSession(err, firebaseUser.uid, firebaseUser.email);
+        throw err;
+      }
       const profileErr = isProfileInitializationError(err) ? err : new ProfileInitializationError('public_profile', true);
       setNeedsProfileRecovery(true);
       setProfileRecoveryError(mapFirebaseAuthError(profileErr, language));
@@ -1879,6 +2030,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     return 'en';
   });
+  languageRef.current = language;
 
   const setLanguage = (lang: 'en' | 'ar') => {
     setLanguageState(lang);
@@ -3968,7 +4120,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const liveDemoPlayerIdSet = useMemo(() => new Set(MOCK_PLAYERS.map(p => p.id)), []);
 
   const invokeBackendAdminModeration = async (
-    action: 'ban-player' | 'unban-player' | 'set-organizing-status',
+    action: 'ban-player' | 'unban-player' | 'set-organizing-status' | 'delete-player',
     payload: Record<string, any>
   ): Promise<{ applied: boolean; data?: Record<string, any> }> => {
     if (!firebaseUser || typeof firebaseUser.getIdToken !== 'function' || typeof fetch !== 'function') {
@@ -4239,20 +4391,115 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     userId: string,
     confirmation: string,
     reason?: string
-  ): Promise<void> => {
+  ): Promise<{
+    authCleanupStatus?: string;
+    authCleanupMessage?: string;
+    storageDeletedCount?: number;
+  } | void> => {
     if (confirmation.trim() !== 'DELETE') {
       throw new Error('Confirmation string "DELETE" is required to delete player account.');
     }
 
+    const reconcileGamesAfterDeletion = (gamesList: Game[]): Game[] => {
+      return gamesList.map((g) => {
+        const isHost = g.organizer?.id === userId || (g as any).organizerId === userId;
+        const isUpcoming = g.status === 'Open' || g.status === 'Almost Full' || g.status === 'Full';
+        if (isHost) {
+          const anonymizedOrganizer = {
+            ...g.organizer,
+            id: 'deleted-user',
+            name: 'Deleted User',
+            username: 'deleted_user',
+            avatar: DEFAULT_GUEST_AVATAR
+          };
+          if (isUpcoming) {
+            return {
+              ...g,
+              status: 'Cancelled' as const,
+              organizer: anonymizedOrganizer
+            };
+          }
+          return {
+            ...g,
+            organizer: anonymizedOrganizer
+          };
+        }
+
+        if (isUpcoming && Array.isArray(g.participants) && g.participants.some(p => p.userId === userId)) {
+          const remaining = g.participants.filter(p => p.userId !== userId);
+          const nextCount = Math.max(0, remaining.length);
+          const nextStatus = nextCount >= g.maxPlayers
+            ? 'Full'
+            : (g.maxPlayers - nextCount <= 2 ? 'Almost Full' : 'Open');
+          return {
+            ...g,
+            participants: remaining,
+            currentPlayers: nextCount,
+            status: nextStatus as Game['status']
+          };
+        }
+
+        return g;
+      });
+    };
+
     if (authStatus === 'authenticated' && !isDemoActive && currentUser.isAdmin) {
+      if (liveDemoPlayerIdSet.has(userId)) {
+        throw new Error(
+          language === 'ar'
+            ? 'لا يمكن حذف الحسابات التجريبية المحلية من لوحة الإدارة المباشرة.'
+            : 'Demo player profiles cannot be deleted in live mode.'
+        );
+      }
+
       try {
-        await deletePlayerInFirestore(userId, confirmation, reason);
+        const backendResult = await invokeBackendAdminModeration('delete-player', {
+          targetUserId: userId,
+          confirmation: confirmation.trim(),
+          reason: reason?.trim() || undefined
+        });
+
+        if (!backendResult.applied) {
+          await deletePlayerInFirestore(userId, confirmation, reason);
+        }
+
         setFirestorePlayers(prev => prev.filter(p => p.id !== userId && p.uid !== userId));
         setDemoPlayers(prev => prev.filter(p => p.id !== userId && p.uid !== userId));
-        setFirestoreGames(prev => prev.filter(g => g.organizer?.id !== userId && (g as any).organizerId !== userId));
-        setMyFirestoreGames(prev => prev.filter(g => g.organizer?.id !== userId && (g as any).organizerId !== userId));
-        const updatedLogs = await fetchModerationLogsFromFirestore(50);
-        setModerationLogs(updatedLogs);
+        setUserBadgesMap(prev => {
+          if (!(userId in prev)) return prev;
+          const next = { ...prev };
+          delete next[userId];
+          return next;
+        });
+        setAllUserModerationMap(prev => {
+          if (!(userId in prev)) return prev;
+          const next = { ...prev };
+          delete next[userId];
+          return next;
+        });
+        setFirestoreGames(reconcileGamesAfterDeletion);
+        setMyFirestoreGames(reconcileGamesAfterDeletion);
+
+        try {
+          const updatedLogs = await fetchModerationLogsFromFirestore(50);
+          setModerationLogs(updatedLogs);
+        } catch (logErr) {
+          console.warn('[AppContext] Non-fatal moderation log refresh notice after deletePlayer:', logErr);
+        }
+
+        if (backendResult.applied && backendResult.data) {
+          return {
+            authCleanupStatus: typeof backendResult.data.authCleanupStatus === 'string'
+              ? backendResult.data.authCleanupStatus
+              : undefined,
+            authCleanupMessage: typeof backendResult.data.authCleanupMessage === 'string'
+              ? backendResult.data.authCleanupMessage
+              : undefined,
+            storageDeletedCount: typeof backendResult.data.storageDeletedCount === 'number'
+              ? backendResult.data.storageDeletedCount
+              : undefined
+          };
+        }
       } catch (err) {
         console.error('[AppContext] Failed to delete player:', err);
         throw err;
@@ -4260,8 +4507,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } else if (isDemoActive) {
       setFirestorePlayers(prev => prev.filter(p => p.id !== userId && p.uid !== userId));
       setDemoPlayers(prev => prev.filter(p => p.id !== userId && p.uid !== userId));
-      setFirestoreGames(prev => prev.filter(g => g.organizer?.id !== userId && (g as any).organizerId !== userId));
-      setMyFirestoreGames(prev => prev.filter(g => g.organizer?.id !== userId && (g as any).organizerId !== userId));
+      setFirestoreGames(reconcileGamesAfterDeletion);
+      setMyFirestoreGames(reconcileGamesAfterDeletion);
     } else {
       throw new Error(language === 'ar' ? 'غير مصرح: صلاحيات المسؤول مطلوبة' : 'Unauthorized: Administrator privileges required');
     }
@@ -5007,6 +5254,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         loginWithGoogleAuth,
         needsProfileRecovery,
         profileRecoveryError,
+        deletedAccountNotice,
+        clearDeletedAccountNotice,
         completeProfileRecovery,
         logout,
         continueAsDemo,

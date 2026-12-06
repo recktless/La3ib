@@ -21,6 +21,9 @@ export interface AccountLifecycleCleanupSteps {
   privateDeleted: boolean;
   usernameReleased: boolean;
   authHandled: boolean;
+  subcollectionsDeleted?: boolean;
+  gamesHandled?: boolean;
+  storageCleaned?: boolean;
 }
 
 export interface AccountLifecycleRecord {

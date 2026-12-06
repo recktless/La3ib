@@ -35,6 +35,8 @@ export const AuthModal: React.FC = () => {
     firebaseUser = null,
     needsProfileRecovery = false,
     profileRecoveryError = null,
+    deletedAccountNotice = null,
+    clearDeletedAccountNotice,
     completeProfileRecovery,
     logout,
     t,
@@ -64,6 +66,12 @@ export const AuthModal: React.FC = () => {
     }
   }, [isRecoveryMode, firebaseUser, profileRecoveryError]);
 
+  useEffect(() => {
+    if (deletedAccountNotice && !isRecoveryMode) {
+      setError(deletedAccountNotice);
+    }
+  }, [deletedAccountNotice, isRecoveryMode]);
+
   if (!isModalVisible) return null;
 
   const resetForm = () => {
@@ -73,6 +81,7 @@ export const AuthModal: React.FC = () => {
     setName('');
     setError(null);
     setResetSent(false);
+    clearDeletedAccountNotice?.();
   };
 
   const handleClose = () => {
@@ -132,6 +141,7 @@ export const AuthModal: React.FC = () => {
   const handleEmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    clearDeletedAccountNotice?.();
 
     if (authModalMode === 'forgot_password') {
       if (!email.trim()) {
@@ -194,6 +204,7 @@ export const AuthModal: React.FC = () => {
 
   const handleGoogleSignIn = async () => {
     setError(null);
+    clearDeletedAccountNotice?.();
     setGoogleLoading(true);
     try {
       await loginWithGoogleAuth();
@@ -352,7 +363,7 @@ export const AuthModal: React.FC = () => {
                 <div className="flex bg-slate-100 dark:bg-[#1B253D] p-1 rounded-2xl border border-slate-200 dark:border-[#2A3B5C] mb-4 sm:mb-5">
                   <button
                     type="button"
-                    onClick={() => { setAuthModalMode('login'); setError(null); }}
+                    onClick={() => { setAuthModalMode('login'); setError(null); clearDeletedAccountNotice?.(); }}
                     className={`flex-1 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
                       authModalMode === 'login'
                         ? 'bg-[#1246DF] dark:bg-[#05BCD1] text-white dark:text-slate-950'
@@ -363,7 +374,7 @@ export const AuthModal: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    onClick={() => { setAuthModalMode('register'); setError(null); }}
+                    onClick={() => { setAuthModalMode('register'); setError(null); clearDeletedAccountNotice?.(); }}
                     className={`flex-1 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
                       authModalMode === 'register'
                         ? 'bg-[#1246DF] dark:bg-[#05BCD1] text-white dark:text-slate-950'

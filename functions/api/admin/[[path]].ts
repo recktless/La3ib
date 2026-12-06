@@ -24,12 +24,17 @@ import {
   createSecureLogger,
   getOrCreateRequestId
 } from '../../../src/lib/secureLogger';
+import {
+  createCloudflareD1StorageAdapter,
+  type D1DatabaseLike
+} from '../../../src/lib/d1StorageAdapter';
 
 interface Env extends CorsEnvConfig {
   FIREBASE_PROJECT_ID?: string;
   FIRESTORE_DATABASE_ID?: string;
   FIREBASE_API_KEY?: string;
   FIREBASE_SERVICE_ACCOUNT_JSON?: string;
+  STORAGE_D1?: D1DatabaseLike;
   [key: string]: any;
 }
 
@@ -108,6 +113,7 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
       databaseId,
       firebaseApiKey: env.FIREBASE_API_KEY,
       serviceAccountJson: env.FIREBASE_SERVICE_ACCOUNT_JSON,
+      storageAdapter: env.STORAGE_D1 ? createCloudflareD1StorageAdapter(env.STORAGE_D1) : null,
       checkLiveAccountStatus: Boolean(env.FIREBASE_API_KEY)
     });
 

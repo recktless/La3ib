@@ -2728,6 +2728,7 @@ export async function createGameInFirestore(
       date: gameInput.date,
       startTime: gameInput.startTime,
       endTime: gameInput.endTime,
+      area: gameInput.area,
       courtName: gameInput.courtName,
       latitude: gameInput.latitude,
       longitude: gameInput.longitude,
@@ -3757,9 +3758,13 @@ export function mapFirestoreDocToGame(id: string, data: Record<string, any>): Ga
     date: data.date || new Date().toISOString().split('T')[0],
     startTime: data.startTime || '18:00',
     endTime: data.endTime || '19:30',
+    ...(typeof data.durationMinutes === 'number' && Number.isFinite(data.durationMinutes) && data.durationMinutes > 0
+      ? { durationMinutes: Math.round(data.durationMinutes) }
+      : {}),
     courtName,
     area,
     address: data.address || '',
+    locationType: data.locationType === 'general' ? 'general' : 'specific',
     coordinates: resolvedLoc.coordinates,
     latitude: resolvedLoc.latitude,
     longitude: resolvedLoc.longitude,
@@ -4018,7 +4023,7 @@ export async function updateGameInFirestore(
         const effectiveStart = payload.startTime ?? data.startTime;
         const effectiveEnd = payload.endTime ?? data.endTime;
         if (!isEndTimeAfterStartTime(effectiveStart, effectiveEnd)) {
-          throw new Error('End time must be later than start time.');
+          throw new Error('End time must be after start time (overnight games past midnight are supported).');
         }
       }
       // Ordinary games can update their venue and map location

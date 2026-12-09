@@ -46,6 +46,16 @@ vi.mock('@vis.gl/react-google-maps', () => ({
       data-draggable={String(props.draggable)}
     />
   ),
+  AdvancedMarker: (props: any) => (
+    <div 
+      data-testid="mock-advanced-marker" 
+      data-position={JSON.stringify(props.position)}
+      data-draggable={String(props.draggable)}
+    >
+      {props.children}
+    </div>
+  ),
+  Pin: () => <span data-testid="mock-pin" />,
   useMap: () => ({
     panTo: vi.fn(),
     setZoom: vi.fn(),

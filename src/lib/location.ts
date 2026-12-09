@@ -153,6 +153,50 @@ export const KUWAIT_SPORTS_HUBS: KuwaitLandmark[] = [
   }
 ];
 
+export const KUWAIT_AREA_CENTERS: Record<string, { lat: number; lng: number }> = {
+  'kuwait city': { lat: 29.3759, lng: 47.9774 },
+  'salmiya': { lat: 29.3339, lng: 48.0761 },
+  'shuwaikh': { lat: 29.3519, lng: 47.9422 },
+  'hawalli': { lat: 29.3328, lng: 48.0286 },
+  'mishref': { lat: 29.2775, lng: 48.0598 },
+  'yarmouk': { lat: 29.3100, lng: 47.9800 },
+  'jabriya': { lat: 29.3189, lng: 48.0269 },
+  'sabhan': { lat: 29.2470, lng: 48.0150 },
+  'mahboula': { lat: 29.1450, lng: 48.1250 },
+  'abu hasaniya': { lat: 29.1800, lng: 48.1100 },
+  'jahra': { lat: 29.3375, lng: 47.6581 },
+  'ardhiya': { lat: 29.2980, lng: 47.9250 },
+  'sabah al-salem': { lat: 29.2500, lng: 48.0800 },
+  'bayan': { lat: 29.3033, lng: 48.0488 },
+  'salwa': { lat: 29.2958, lng: 48.0786 },
+  'fintas': { lat: 29.1739, lng: 48.1211 },
+  'mangaf': { lat: 29.0961, lng: 48.1328 },
+  'fahaheel': { lat: 29.0825, lng: 48.1303 },
+  'farwaniya': { lat: 29.2775, lng: 47.9586 }
+};
+
+/**
+ * Resolves representative Kuwait WGS84 coordinates and relative map coordinates for a general Kuwait area.
+ * Falls back cleanly to Kuwait City center if the user enters a custom neighborhood name.
+ */
+export function getKuwaitAreaCoordinates(areaName?: string | null): {
+  latitude: number;
+  longitude: number;
+  coordinates: { x: number; y: number };
+} {
+  const key = (areaName || '').trim().toLowerCase();
+  const matched =
+    KUWAIT_AREA_CENTERS[key] ||
+    Object.entries(KUWAIT_AREA_CENTERS).find(([k]) => key.includes(k) || k.includes(key))?.[1] ||
+    KUWAIT_AREA_CENTERS['kuwait city'];
+
+  return {
+    latitude: matched.lat,
+    longitude: matched.lng,
+    coordinates: latLngToCoordinates(matched.lat, matched.lng)
+  };
+}
+
 /**
  * Converts relative map percentage coordinates (0-100%) to standard WGS84 Latitude & Longitude.
  */

@@ -11,7 +11,6 @@ import {
   SportType, 
   getSportLabel, 
   getKuwaitAreaLabel,
-  formatTime12Hour,
   formatTimeRange12Hour
 } from '../types';
 import { resolveGameLocation } from '../lib/location';
@@ -284,7 +283,11 @@ export const KuwaitMapTab: React.FC = () => {
                   <Marker
                     key={game.id}
                     position={{ lat, lng }}
-                    title={`${game.title} - ${game.courtName}`}
+                    title={
+                      game.locationType === 'general'
+                        ? `${game.title} - ${getKuwaitAreaLabel(game.area, language)}`
+                        : `${game.title} - ${game.courtName}`
+                    }
                     onClick={() => handleMarkerClick(game.id)}
                     zIndex={isSelected ? 999 : 20}
                   />
@@ -452,12 +455,16 @@ export const KuwaitMapTab: React.FC = () => {
                     <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-[#B9C9E0]/80 mb-2.5 truncate">
                       <span className="flex items-center gap-1 shrink-0">
                         <Clock className="w-3 h-3 text-slate-400" />
-                        {formatTime12Hour(game.startTime, language)}
+                        {formatTimeRange12Hour(game.startTime, game.endTime, language)}
                       </span>
                       <span>•</span>
                       <span className="flex items-center gap-1 truncate">
                         <MapPin className="w-3 h-3 text-slate-400 shrink-0" />
-                        <span className="truncate">{game.courtName || getKuwaitAreaLabel(game.area, language)}</span>
+                        <span className="truncate">
+                          {game.locationType === 'general'
+                            ? `${getKuwaitAreaLabel(game.area, language)} · ${t('General area', 'منطقة عامة')}`
+                            : (game.courtName || getKuwaitAreaLabel(game.area, language))}
+                        </span>
                       </span>
                     </div>
 

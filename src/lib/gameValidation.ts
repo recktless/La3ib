@@ -49,7 +49,9 @@ export type GameFormValidationField =
   | 'date'
   | 'startTime'
   | 'endTime'
+  | 'durationMinutes'
   | 'courtName'
+  | 'area'
   | 'mapLocation'
   | 'maxPlayers'
   | 'totalCourtCostKWD'
@@ -74,8 +76,33 @@ export function parseTimeToMinutes(timeStr?: string | null): number | null {
   return hours * 60 + minutes;
 }
 
+const MAX_OVERNIGHT_SPAN_MINUTES = 8 * 60; // Up to 8 hours overnight
+const MAX_OVERNIGHT_END_MINUTES = 6 * 60; // Overnight games must finish by 06:00 AM next day
+
 /**
- * Returns true if both times are valid HH:MM strings and endTime is strictly later than startTime.
+ * Returns true if the start/end pair represents a valid overnight game continuing past midnight
+ * (e.g. 23:00 -> 01:00 or 22:30 -> 00:30), while rejecting accidental earlier same-day entries
+ * like 20:00 -> 18:00 or 14:00 -> 12:00.
+ */
+export function isOvernightTimeRange(
+  startTime?: string | null,
+  endTime?: string | null
+): boolean {
+  const startMin = parseTimeToMinutes(startTime);
+  const endMin = parseTimeToMinutes(endTime);
+  if (startMin === null || endMin === null) return false;
+  if (endMin >= startMin) return false;
+  const spanMinutes = endMin + 24 * 60 - startMin;
+  return (
+    endMin <= MAX_OVERNIGHT_END_MINUTES &&
+    spanMinutes > 0 &&
+    spanMinutes <= MAX_OVERNIGHT_SPAN_MINUTES
+  );
+}
+
+/**
+ * Returns true if both times are valid HH:MM strings and endTime is after startTime
+ * (either later on the same day or a valid overnight time continuing past midnight).
  */
 export function isEndTimeAfterStartTime(
   startTime?: string | null,
@@ -84,7 +111,8 @@ export function isEndTimeAfterStartTime(
   const startMin = parseTimeToMinutes(startTime);
   const endMin = parseTimeToMinutes(endTime);
   if (startMin === null || endMin === null) return false;
-  return endMin > startMin;
+  if (endMin > startMin) return true;
+  return isOvernightTimeRange(startTime, endTime);
 }
 
 /**
@@ -321,6 +349,9 @@ export interface ValidateGameInputParams {
   date?: string | null;
   startTime?: string | null;
   endTime?: string | null;
+  durationMinutes?: number | string | null;
+  locationType?: 'specific' | 'general' | null;
+  area?: string | null;
   courtName?: string | null;
   latitude?: number | null;
   longitude?: number | null;
@@ -341,8 +372,9 @@ export interface ValidateGameOptions {
 }
 
 /**
- * Validates all required game creation/update fields, time ordering, Kuwait coordinates,
- * and cost-sharing constraints consistently across UI, AppContext, and Firestore layers.
+ * Validates all required game creation/update fields, time ordering, duration,
+ * specific venue or general area location, and cost-sharing constraints consistently
+ * across UI, AppContext, and Firestore layers.
  */
 export function validateGameInput(
   input: ValidateGameInputParams,
@@ -377,17 +409,17 @@ export function validateGameInput(
   const endMinutes = parseTimeToMinutes(input.endTime);
   if (endMinutes === null) {
     errors.endTime = msg('Please select an end time.', 'يرجى تحديد وقت الانتهاء.');
-  } else if (startMinutes !== null && endMinutes <= startMinutes) {
+  } else if (startMinutes !== null && !isEndTimeAfterStartTime(input.startTime, input.endTime)) {
     errors.endTime = msg(
-      'End time must be later than start time.',
-      'يجب أن يكون وقت الانتهاء بعد وقت البدء.'
+      'End time must be after start time (overnight games past midnight are supported).',
+      'يجب أن يكون وقت الانتهاء بعد وقت البدء (يدعم المباريات التي تستمر بعد منتصف الليل).'
     );
   }
 
   if (!input.courtName || !input.courtName.trim()) {
     errors.courtName = msg(
-      'Please enter a venue or court name.',
-      'يرجى إدخال اسم الملعب أو المرفق.'
+      'Please search for and select a venue from Google Maps.',
+      'يرجى البحث عن ملعب واختياره من خرائط جوجل.'
     );
   }
 
@@ -406,13 +438,13 @@ export function validateGameInput(
 
   if (!explicitLatLng) {
     errors.mapLocation = msg(
-      'Please select the exact location on the Kuwait map.',
-      'يرجى تحديد الموقع الدقيق على خريطة الكويت.'
+      'Please search for and select a venue on the Kuwait map.',
+      'يرجى البحث عن ملعب وتحديد موقعه على خريطة الكويت.'
     );
   } else if (!isLocationInKuwait(explicitLatLng.latitude, explicitLatLng.longitude)) {
     errors.mapLocation = msg(
-      'Selected location must be within Kuwait. Please choose a venue or location inside Kuwait.',
-      'يجب أن يكون الموقع المختار داخل دولة الكويت. يرجى اختيار ملعب أو موقع داخل الكويت.'
+      'Selected location must be within Kuwait. Please choose a venue inside Kuwait.',
+      'يجب أن يكون الموقع المختار داخل دولة الكويت. يرجى اختيار ملعب داخل الكويت.'
     );
   }
 

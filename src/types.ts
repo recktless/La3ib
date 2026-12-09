@@ -494,6 +494,8 @@ export interface PaymentLinkRequest {
   paymentLinkUrl?: string;
 }
 
+export type GameLocationType = 'specific' | 'general';
+
 export interface Game {
   id: string;
   title: string;
@@ -501,9 +503,11 @@ export interface Game {
   date: string; // e.g. "2026-09-25"
   startTime: string; // "20:00"
   endTime: string; // "21:30"
+  durationMinutes?: number; // Explicit or custom game duration in minutes (e.g. 60, 75, 90, 120)
   courtName: string;
   area: KuwaitArea | string;
   address: string;
+  locationType?: GameLocationType; // 'specific' (map pin + venue) or 'general' (general area)
   coordinates: { x: number; y: number }; // Relative position on Kuwait map (0 to 100)
   latitude?: number; // WGS84 Latitude (Kuwait ~28.5 to ~30.1)
   longitude?: number; // WGS84 Longitude (Kuwait ~46.5 to ~48.5)
@@ -924,6 +928,7 @@ export function formatTime12Hour(time24?: string | null, lang: 'en' | 'ar' = 'en
 
 /**
  * Formats a start and end time pair into 12-hour format: "8:00 PM – 9:30 PM" (or "8:00 م – 9:30 م" in Arabic).
+ * When a game continues past midnight (endTime < startTime), appends "(Next day)" / "(اليوم التالي)".
  */
 export function formatTimeRange12Hour(
   startTime?: string | null,
@@ -933,7 +938,91 @@ export function formatTimeRange12Hour(
   if (!startTime && !endTime) return '';
   if (!endTime) return formatTime12Hour(startTime, lang);
   if (!startTime) return formatTime12Hour(endTime, lang);
-  return `${formatTime12Hour(startTime, lang)} – ${formatTime12Hour(endTime, lang)}`;
+
+  let isOvernight = false;
+  if (startTime.includes(':') && endTime.includes(':')) {
+    const [sh, sm] = startTime.split(':').map(Number);
+    const [eh, em] = endTime.split(':').map(Number);
+    if (![sh, sm, eh, em].some(n => Number.isNaN(n))) {
+      isOvernight = eh * 60 + em < sh * 60 + sm;
+    }
+  }
+
+  const baseRange = `${formatTime12Hour(startTime, lang)} – ${formatTime12Hour(endTime, lang)}`;
+  if (!isOvernight) return baseRange;
+  return lang === 'ar' ? `${baseRange} (اليوم التالي)` : `${baseRange} (Next day)`;
+}
+
+/**
+ * Computes the game duration in minutes from either an explicit stored durationMinutes
+ * or the difference between startTime and endTime ("HH:MM").
+ */
+export function computeDurationMinutes(
+  startTime?: string | null,
+  endTime?: string | null,
+  storedDuration?: number | null
+): number | null {
+  if (typeof storedDuration === 'number' && Number.isFinite(storedDuration) && storedDuration > 0) {
+    return Math.round(storedDuration);
+  }
+  if (!startTime || !endTime || !startTime.includes(':') || !endTime.includes(':')) {
+    return null;
+  }
+  const [sh, sm] = startTime.split(':').map(Number);
+  const [eh, em] = endTime.split(':').map(Number);
+  if ([sh, sm, eh, em].some(n => Number.isNaN(n))) return null;
+  const startTotal = sh * 60 + sm;
+  const endTotal = eh * 60 + em;
+  const diff = endTotal > startTotal ? endTotal - startTotal : 0;
+  return diff > 0 ? diff : null;
+}
+
+/**
+ * Formats a duration in minutes into a concise, human-readable bilingual label
+ * (e.g. 60 -> "1 hr", 90 -> "90 min", 75 -> "75 min (1h 15m)", 120 -> "2 hr").
+ */
+export function formatDurationLabel(
+  durationMinutes?: number | null,
+  lang: 'en' | 'ar' = 'en'
+): string {
+  if (typeof durationMinutes !== 'number' || !Number.isFinite(durationMinutes) || durationMinutes <= 0) {
+    return '';
+  }
+  const mins = Math.round(durationMinutes);
+  if (mins === 60) {
+    return lang === 'ar' ? 'ساعة' : '1 hr';
+  }
+  if (mins === 120) {
+    return lang === 'ar' ? 'ساعتان' : '2 hr';
+  }
+  if (mins % 60 === 0) {
+    const hrs = mins / 60;
+    return lang === 'ar' ? `${hrs} ساعات` : `${hrs} hr`;
+  }
+  if (mins < 60 || mins === 90) {
+    return lang === 'ar' ? `${mins} دقيقة` : `${mins} min`;
+  }
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return lang === 'ar' ? `${hrs} س ${rem} د` : `${hrs}h ${rem}m`;
+}
+
+/**
+ * Formats start and end times alongside the game duration (e.g. "7:00 PM – 8:15 PM · 1h 15m").
+ */
+export function formatTimeRangeWithDuration(
+  startTime?: string | null,
+  endTime?: string | null,
+  durationMinutes?: number | null,
+  lang: 'en' | 'ar' = 'en'
+): string {
+  const range = formatTimeRange12Hour(startTime, endTime, lang);
+  const mins = computeDurationMinutes(startTime, endTime, durationMinutes);
+  const durLabel = formatDurationLabel(mins, lang);
+  if (range && durLabel) {
+    return `${range} · ${durLabel}`;
+  }
+  return range || durLabel;
 }
 
 /**

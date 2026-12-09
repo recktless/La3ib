@@ -603,7 +603,9 @@ export const GameDetailModal: React.FC<{ initialTab?: 'details' | 'chat' | 'orga
                 {game.title}
               </h2>
               <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5 break-words">
-                {game.courtName}
+                {game.locationType === 'general'
+                  ? `${getKuwaitAreaLabel(game.area, language)} • ${t('General area', 'منطقة عامة')}`
+                  : game.courtName}
               </p>
             </div>
           </div>
@@ -619,7 +621,15 @@ export const GameDetailModal: React.FC<{ initialTab?: 'details' | 'chat' | 'orga
                   {game.title}
                 </h2>
                 <p className="text-xs text-slate-600 dark:text-slate-400 truncate mt-0.5">
-                  {game.courtName} • <span className="text-[#1246DF] dark:text-[#05BCD1] font-semibold">{getKuwaitAreaLabel(game.area, language)}</span>
+                  {game.locationType === 'general' ? (
+                    <>
+                      <span className="text-[#1246DF] dark:text-[#05BCD1] font-semibold">{getKuwaitAreaLabel(game.area, language)}</span> • {t('General area', 'منطقة عامة')}
+                    </>
+                  ) : (
+                    <>
+                      {game.courtName} • <span className="text-[#1246DF] dark:text-[#05BCD1] font-semibold">{getKuwaitAreaLabel(game.area, language)}</span>
+                    </>
+                  )}
                 </p>
               </div>
             </div>
@@ -794,10 +804,17 @@ export const GameDetailModal: React.FC<{ initialTab?: 'details' | 'chat' | 'orga
                           <MapPin className="w-5 h-5" />
                         </div>
                         <div>
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <h4 className="text-sm font-bold text-slate-900 dark:text-white">
-                              {game.courtName}
+                              {game.locationType === 'general'
+                                ? getKuwaitAreaLabel(game.area, language)
+                                : game.courtName}
                             </h4>
+                            {game.locationType === 'general' && (
+                              <span className="text-[10px] text-[#1246DF] dark:text-[#05BCD1] font-bold px-2.5 py-0.5 rounded-full bg-[#1246DF]/10 dark:bg-[#05BCD1]/15 border border-[#1246DF]/20 dark:border-[#05BCD1]/30">
+                                {t('General area', 'منطقة عامة')}
+                              </span>
+                            )}
                             {isLi3ib && (
                               <span className="text-[10px] text-amber-700 dark:text-amber-300 font-bold px-2.5 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950/80 border border-amber-300 dark:border-amber-800/80 flex items-center gap-1">
                                 <Lock className="w-2.5 h-2.5" />
@@ -806,7 +823,9 @@ export const GameDetailModal: React.FC<{ initialTab?: 'details' | 'chat' | 'orga
                             )}
                           </div>
                           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                            {game.address || loc.locationLabel}
+                            {game.locationType === 'general'
+                              ? (game.address || t('General area in Kuwait — exact venue to be shared by host', 'منطقة عامة في الكويت — سيشارك المنظم الموقع الدقيق لاحقاً'))
+                              : (game.address || loc.locationLabel)}
                           </p>
                         </div>
                       </div>
@@ -833,6 +852,10 @@ export const GameDetailModal: React.FC<{ initialTab?: 'details' | 'chat' | 'orga
                           <Lock className="w-3 h-3 text-amber-500" />
                           {t('Court & location locked to venue reservation', 'الملعب والموقع مقفلان وفق حجز الملعب')}
                           {game.bookingRef ? ` (${game.bookingRef})` : ''}
+                        </span>
+                      ) : game.locationType === 'general' ? (
+                        <span className="text-slate-400 dark:text-slate-500">
+                          {t('Approximate Area Center', 'مركز المنطقة التقريبي')}
                         </span>
                       ) : (
                         <span className="text-slate-400 dark:text-slate-500">

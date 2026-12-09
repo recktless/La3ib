@@ -403,7 +403,11 @@ export const MyGamesTab: React.FC<{ defaultSubTab?: 'upcoming' | 'past' | 'booki
                             <span>{formatTimeRange12Hour(game.startTime, game.endTime, language)}</span>
                           </span>
                           <span>•</span>
-                          <span className="truncate">{game.courtName}</span>
+                          <span className="truncate">
+                            {game.locationType === 'general'
+                              ? `${getKuwaitAreaLabel(game.area, language)} · ${t('General area', 'منطقة عامة')}`
+                              : game.courtName}
+                          </span>
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0 self-start">

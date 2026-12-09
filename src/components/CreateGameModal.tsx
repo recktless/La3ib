@@ -1,10 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useApp } from '../context/AppContext';
-import { 
-  SportType, 
-  SkillLevel, 
-  GenderPreference, 
-  GameVisibility, 
+import {
+  SportType,
+  SkillLevel,
+  GenderPreference,
+  GameVisibility,
   KuwaitArea,
   CostSharingMethod,
   getCostSharingMethods,
@@ -13,16 +13,14 @@ import {
   getTodayLocalDate,
   getKuwaitAreaLabel,
   ExtractedBookingData,
-  formatTime12Hour
+  formatTime12Hour,
+  formatTimeRange12Hour
 } from '../types';
-import { 
-  X, 
-  Sparkles, 
-  Calculator, 
-  Users, 
-  Check, 
-  Plus, 
-  ShieldCheck, 
+import {
+  X,
+  Sparkles,
+  Check,
+  ShieldCheck,
   ShieldAlert,
   Calendar,
   Clock,
@@ -38,16 +36,26 @@ import {
   AlertCircle,
   Loader2,
   Info,
-  ChevronDown
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Minus,
+  Plus,
+  CheckCircle2,
+  Pencil
 } from 'lucide-react';
 import { MapLocationPicker, MapLocationValue } from './MapLocationPicker';
-import { resolveGameLocation, getNearestKuwaitLocation } from '../lib/location';
+import {
+  resolveGameLocation,
+  getNearestKuwaitLocation
+} from '../lib/location';
 import { uploadBookingConfirmation, deleteBookingConfirmation } from '../lib/firebase';
 import { isLocationInKuwait } from '../lib/kuwaitGeo';
 import {
   calculateFlooredPerPlayerShareKWD,
   GameFieldErrors,
   hasExplicitLocationCoordinates,
+  isOvernightTimeRange,
   validateCostSharing,
   validateGameInput
 } from '../lib/gameValidation';
@@ -59,22 +67,433 @@ import {
   isHostingLimitError,
   type HostingLimitErrorCode
 } from '../config/hostingLimits';
-
 import { WheelTimePickerModal, WheelTimePickerModalProps } from './WheelTimePickerModal';
 
 // Apple-inspired Wheel Time Picker (Hours 1-12, Exact: 00-59, AM/PM)
 export const ManualTimePickerModal = WheelTimePickerModal;
 export type ManualTimePickerModalProps = WheelTimePickerModalProps;
 
+type WizardStep = 1 | 2 | 3 | 4;
+
+interface SportOption {
+  value: SportType;
+  labelEn: string;
+  labelAr: string;
+  defaultPlayers: number;
+  placeholderEn: string;
+  placeholderAr: string;
+}
+
+const SPORT_OPTIONS: SportOption[] = [
+  {
+    value: 'Football',
+    labelEn: 'Football',
+    labelAr: 'كرة القدم',
+    defaultPlayers: 10,
+    placeholderEn: 'e.g. Friday Night 5v5',
+    placeholderAr: 'مثال: سداسيات الجمعة المسائية'
+  },
+  {
+    value: 'Padel',
+    labelEn: 'Padel',
+    labelAr: 'بادل',
+    defaultPlayers: 4,
+    placeholderEn: 'e.g. Evening Padel Match',
+    placeholderAr: 'مثال: مباراة بادل مسائية'
+  },
+  {
+    value: 'Basketball',
+    labelEn: 'Basketball',
+    labelAr: 'كرة السلة',
+    defaultPlayers: 10,
+    placeholderEn: 'e.g. Full Court 5v5 Run',
+    placeholderAr: 'مثال: مباراة كرة سلة 5 ضد 5'
+  },
+  {
+    value: 'Volleyball',
+    labelEn: 'Volleyball',
+    labelAr: 'كرة الطائرة',
+    defaultPlayers: 12,
+    placeholderEn: 'e.g. Marina Beach Volleyball',
+    placeholderAr: 'مثال: كرة طائرة شاطئية'
+  },
+  {
+    value: 'Tennis',
+    labelEn: 'Tennis',
+    labelAr: 'تنس',
+    defaultPlayers: 2,
+    placeholderEn: 'e.g. Singles Tennis Set',
+    placeholderAr: 'مثال: مباراة تنس فردي'
+  },
+  {
+    value: 'Badminton',
+    labelEn: 'Badminton',
+    labelAr: 'ريشة طائرة',
+    defaultPlayers: 4,
+    placeholderEn: 'e.g. Doubles Badminton Session',
+    placeholderAr: 'مثال: جلسة ريشة طائرة زوجي'
+  },
+  {
+    value: 'Other',
+    labelEn: 'Other',
+    labelAr: 'أخرى',
+    defaultPlayers: 8,
+    placeholderEn: 'e.g. Weekend Friendly Match',
+    placeholderAr: 'مثال: مباراة ودية نهاية الأسبوع'
+  }
+];
+
+const SKILL_LEVEL_OPTIONS: { value: SkillLevel; labelEn: string; labelAr: string }[] = [
+  { value: 'Any level', labelEn: 'Any level', labelAr: 'كل المستويات' },
+  { value: 'Beginner', labelEn: 'Beginner', labelAr: 'مبتدئ' },
+  { value: 'Casual', labelEn: 'Casual', labelAr: 'ودي' },
+  { value: 'Intermediate', labelEn: 'Intermediate', labelAr: 'متوسط' },
+  { value: 'Advanced', labelEn: 'Advanced', labelAr: 'متقدم' },
+  { value: 'Competitive', labelEn: 'Competitive', labelAr: 'تنافسي' }
+];
+
+const PLAYER_PRESETS: Record<SportType | '', number[]> = {
+  Football: [10, 12, 14, 16, 22],
+  Padel: [4, 6, 8],
+  Basketball: [6, 8, 10, 12],
+  Volleyball: [6, 8, 10, 12],
+  Tennis: [2, 4],
+  Badminton: [2, 4, 6],
+  Other: [4, 6, 8, 10, 12],
+  '': [4, 6, 8, 10, 12]
+};
+
+const WEEKDAY_LABELS_EN = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const WEEKDAY_LABELS_AR = ['أحد', 'إثنين', 'ثلاثاء', 'أربعاء', 'خميس', 'جمعة', 'سبت'];
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+function formatDateYMD(d: Date): string {
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function parseYMD(dateStr: string): { year: number; month: number; day: number } | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
+  const [year, month, day] = dateStr.split('-').map(Number);
+  if (!year || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  return { year, month, day };
+}
+
+function getOffsetLocalDate(daysOffset: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() + daysOffset);
+  return formatDateYMD(d);
+}
+
+function timeToMinutes(hhmm: string): number | null {
+  if (!/^\d{2}:\d{2}$/.test(hhmm)) return null;
+  const [h, m] = hhmm.split(':').map(Number);
+  if (h < 0 || h > 23 || m < 0 || m > 59) return null;
+  return h * 60 + m;
+}
+
+function getSmartDefaultSchedule(): { date: string; startTime: string; endTime: string } {
+  const now = new Date();
+  const currentHour = now.getHours();
+
+  if (currentHour < 18) {
+    return {
+      date: formatDateYMD(now),
+      startTime: '19:00',
+      endTime: '20:30'
+    };
+  }
+
+  const nextHour = currentHour + 1;
+  if (nextHour <= 21) {
+    const startTime = `${pad2(nextHour)}:00`;
+    const endHour = nextHour + 1;
+    const endTime = `${pad2(endHour)}:30`;
+    return {
+      date: formatDateYMD(now),
+      startTime,
+      endTime
+    };
+  }
+
+  return {
+    date: getOffsetLocalDate(1),
+    startTime: '19:00',
+    endTime: '20:30'
+  };
+}
+
+function formatReadableDate(dateStr: string, lang: 'en' | 'ar'): string {
+  const parsed = parseYMD(dateStr);
+  if (!parsed) return dateStr;
+  const dt = new Date(parsed.year, parsed.month - 1, parsed.day);
+  if (Number.isNaN(dt.getTime())) return dateStr;
+  try {
+    return dt.toLocaleDateString(lang === 'ar' ? 'ar-KW' : 'en-GB', {
+      weekday: 'short',
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric'
+    });
+  } catch {
+    return dateStr;
+  }
+}
+
+function formatCalendarMonthTitle(year: number, monthIndex: number, lang: 'en' | 'ar'): string {
+  const dt = new Date(year, monthIndex, 1);
+  try {
+    return dt.toLocaleDateString(lang === 'ar' ? 'ar-KW' : 'en-US', {
+      month: 'long',
+      year: 'numeric'
+    });
+  } catch {
+    return `${year}-${pad2(monthIndex + 1)}`;
+  }
+}
+
+interface CalendarDatePickerProps {
+  value: string;
+  minDate?: string;
+  disabled?: boolean;
+  language: 'en' | 'ar';
+  onChange: (dateStr: string) => void;
+}
+
+const CalendarDatePicker: React.FC<CalendarDatePickerProps> = ({
+  value,
+  minDate,
+  disabled = false,
+  language,
+  onChange
+}) => {
+  const todayStr = getTodayLocalDate();
+  const initialRef = parseYMD(value) || parseYMD(todayStr) || { year: new Date().getFullYear(), month: new Date().getMonth() + 1, day: 1 };
+
+  const [viewYear, setViewYear] = useState(initialRef.year);
+  const [viewMonth, setViewMonth] = useState(initialRef.month - 1); // 0-indexed
+
+  useEffect(() => {
+    const parsed = parseYMD(value);
+    if (parsed) {
+      setViewYear(parsed.year);
+      setViewMonth(parsed.month - 1);
+    }
+  }, [value]);
+
+  const firstDayOfMonth = new Date(viewYear, viewMonth, 1).getDay(); // 0=Sun..6=Sat
+  const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
+
+  const minParsed = minDate ? parseYMD(minDate) : null;
+  const canGoPrevMonth =
+    !minParsed ||
+    viewYear > minParsed.year ||
+    (viewYear === minParsed.year && viewMonth > minParsed.month - 1);
+
+  const handlePrevMonth = () => {
+    if (disabled || !canGoPrevMonth) return;
+    if (viewMonth === 0) {
+      setViewYear(y => y - 1);
+      setViewMonth(11);
+    } else {
+      setViewMonth(m => m - 1);
+    }
+  };
+
+  const handleNextMonth = () => {
+    if (disabled) return;
+    if (viewMonth === 11) {
+      setViewYear(y => y + 1);
+      setViewMonth(0);
+    } else {
+      setViewMonth(m => m + 1);
+    }
+  };
+
+  const weekdays = language === 'ar' ? WEEKDAY_LABELS_AR : WEEKDAY_LABELS_EN;
+  const cells: (number | null)[] = [
+    ...Array.from({ length: firstDayOfMonth }, () => null),
+    ...Array.from({ length: daysInMonth }, (_, i) => i + 1)
+  ];
+
+  return (
+    <div
+      data-testid="calendar-date-picker"
+      className={`rounded-2xl border p-3.5 sm:p-4 transition-colors ${
+        disabled
+          ? 'bg-slate-100 dark:bg-[#1B253D]/60 border-slate-200 dark:border-[#22304E] opacity-75'
+          : 'bg-slate-50 dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E]'
+      }`}
+    >
+      {/* Calendar Header: Month Navigation */}
+      <div className="flex items-center justify-between gap-2 mb-3">
+        <button
+          type="button"
+          data-testid="calendar-prev-month"
+          disabled={disabled || !canGoPrevMonth}
+          onClick={handlePrevMonth}
+          aria-label={language === 'ar' ? 'الشهر السابق' : 'Previous month'}
+          className="w-9 h-9 rounded-xl border border-slate-200 dark:border-[#22304E] bg-white dark:bg-[#131C31] hover:bg-slate-100 dark:hover:bg-[#1B253D] text-slate-700 dark:text-slate-200 flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          <ChevronLeft className="w-4 h-4 rtl:rotate-180" />
+        </button>
+
+        <span
+          data-testid="calendar-month-label"
+          className="text-sm font-bold text-slate-900 dark:text-white"
+        >
+          {formatCalendarMonthTitle(viewYear, viewMonth, language)}
+        </span>
+
+        <button
+          type="button"
+          data-testid="calendar-next-month"
+          disabled={disabled}
+          onClick={handleNextMonth}
+          aria-label={language === 'ar' ? 'الشهر التالي' : 'Next month'}
+          className="w-9 h-9 rounded-xl border border-slate-200 dark:border-[#22304E] bg-white dark:bg-[#131C31] hover:bg-slate-100 dark:hover:bg-[#1B253D] text-slate-700 dark:text-slate-200 flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          <ChevronRight className="w-4 h-4 rtl:rotate-180" />
+        </button>
+      </div>
+
+      {/* Weekday Column Headers */}
+      <div className="grid grid-cols-7 gap-1 mb-1.5 text-center">
+        {weekdays.map((wd) => (
+          <div
+            key={wd}
+            className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 py-1"
+          >
+            {wd}
+          </div>
+        ))}
+      </div>
+
+      {/* Days Grid */}
+      <div className="grid grid-cols-7 gap-1" role="grid" aria-label={language === 'ar' ? 'تقويم التاريخ' : 'Date calendar'}>
+        {cells.map((day, idx) => {
+          if (day === null) {
+            return <div key={`empty-${idx}`} className="h-9 sm:h-10" />;
+          }
+          const cellDateStr = `${viewYear}-${pad2(viewMonth + 1)}-${pad2(day)}`;
+          const isSelected = value === cellDateStr;
+          const isCurrentDay = todayStr === cellDateStr;
+          const isPastDisabled = Boolean(minDate && cellDateStr < minDate);
+          const isDayDisabled = disabled || isPastDisabled;
+
+          return (
+            <button
+              key={cellDateStr}
+              type="button"
+              data-testid={`calendar-day-${cellDateStr}`}
+              disabled={isDayDisabled}
+              aria-pressed={isSelected}
+              aria-label={formatReadableDate(cellDateStr, language)}
+              onClick={() => {
+                if (!isDayDisabled) onChange(cellDateStr);
+              }}
+              className={`h-9 sm:h-10 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[#1246DF] dark:focus-visible:ring-[#05BCD1] ${
+                isSelected
+                  ? 'bg-[#1246DF] dark:bg-[#05BCD1] text-white dark:text-slate-950 font-bold shadow-xs cursor-pointer'
+                  : isDayDisabled
+                    ? 'text-slate-300 dark:text-slate-600 cursor-not-allowed'
+                    : isCurrentDay
+                      ? 'bg-white dark:bg-[#131C31] border border-[#1246DF]/50 dark:border-[#05BCD1]/50 text-[#1246DF] dark:text-[#05BCD1] font-bold hover:bg-[#1246DF]/10 cursor-pointer'
+                      : 'text-slate-800 dark:text-slate-200 hover:bg-white dark:hover:bg-[#1B253D] cursor-pointer'
+              }`}
+            >
+              {day}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
+
+const SportIcon: React.FC<{ sport: SportType; className?: string }> = ({ sport, className = 'w-6 h-6' }) => {
+  switch (sport) {
+    case 'Football':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+          <circle cx="12" cy="12" r="9.5" />
+          <polygon points="12,7.5 16,10.5 14.5,15.2 9.5,15.2 8,10.5" />
+          <path d="M12 7.5V2.5M16 10.5l4.7-1.5M14.5 15.2l3 4.2M9.5 15.2l-3 4.2M8 10.5L3.3 9" />
+        </svg>
+      );
+    case 'Padel':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+          <ellipse cx="13.5" cy="9.5" rx="6.2" ry="7" transform="rotate(35 13.5 9.5)" />
+          <path d="M9.5 14.5L4.5 19.5" strokeWidth="2.2" />
+          <circle cx="13" cy="8.5" r="0.7" fill="currentColor" stroke="none" />
+          <circle cx="15.5" cy="10" r="0.7" fill="currentColor" stroke="none" />
+          <circle cx="12" cy="11.2" r="0.7" fill="currentColor" stroke="none" />
+          <circle cx="14.5" cy="6.8" r="0.7" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    case 'Basketball':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+          <circle cx="12" cy="12" r="9.5" />
+          <path d="M2.5 12h19" />
+          <path d="M12 2.5v19" />
+          <path d="M5.5 5.5c3.5 3 3.5 10 0 13" />
+          <path d="M18.5 5.5c-3.5 3-3.5 10 0 13" />
+        </svg>
+      );
+    case 'Volleyball':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+          <circle cx="12" cy="12" r="9.5" />
+          <path d="M12 12c0-4.5 2.5-8 6-9" />
+          <path d="M12 12c-4 2.2-7.5 1.5-9.5-1" />
+          <path d="M12 12c3.2 2.5 4.5 6 3.5 9.2" />
+          <path d="M8.5 4.2c1 2.8 1 5.5-.5 8" />
+        </svg>
+      );
+    case 'Tennis':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+          <circle cx="12" cy="12" r="9.5" />
+          <path d="M5.8 4.8c2.8 2.5 2.8 11.9 0 14.4" />
+          <path d="M18.2 4.8c-2.8 2.5-2.8 11.9 0 14.4" />
+        </svg>
+      );
+    case 'Badminton':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+          <path d="M6 18l3.5-3.5" />
+          <circle cx="5.5" cy="18.5" r="2.2" />
+          <path d="M8.5 13.5L13 3.5l7.5 7.5-10 4.5z" />
+          <path d="M10.5 9.5l4 4" />
+          <path d="M14.5 7l2.5 2.5" />
+        </svg>
+      );
+    default:
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+          <path d="M8 21h8" />
+          <path d="M12 17v4" />
+          <path d="M7 4h10v5a5 5 0 0 1-10 0V4z" />
+          <path d="M7 6H4a2 2 0 0 0 0 4h3" />
+          <path d="M17 6h3a2 2 0 0 1 0 4h-3" />
+        </svg>
+      );
+  }
+};
+
 export const CreateGameModal: React.FC = () => {
-  const { 
-    createGameModalOpen, 
-    setCreateGameModalOpen, 
-    createGamePrefill, 
+  const {
+    createGameModalOpen,
+    setCreateGameModalOpen,
+    createGamePrefill,
     setCreateGamePrefill,
-    createGame, 
+    createGame,
     updateGame,
-    players, 
+    players,
     currentUser,
     firebaseUser,
     authStatus,
@@ -92,6 +511,15 @@ export const CreateGameModal: React.FC = () => {
   const isRestricted = currentUser?.canOrganize === false;
   const isPrivilegeLoading = authStatus === 'loading';
 
+  const hasPrefilledVenue = (prefill: typeof createGamePrefill): boolean => {
+    if (!prefill) return false;
+    return Boolean(
+      typeof prefill.courtName === 'string' &&
+      prefill.courtName.trim().length > 0 &&
+      hasExplicitLocationCoordinates(prefill)
+    );
+  };
+
   const resolveInitialMapLocation = (prefill: typeof createGamePrefill): MapLocationValue | null => {
     if (!prefill || !hasExplicitLocationCoordinates(prefill)) {
       return null;
@@ -102,7 +530,9 @@ export const CreateGameModal: React.FC = () => {
       latitude: res.latitude,
       longitude: res.longitude,
       locationLabel: res.locationLabel,
-      area: prefill.area || getNearestKuwaitLocation(res.coordinates).area
+      area: prefill.area || getNearestKuwaitLocation(res.coordinates).area,
+      placeName: prefill.courtName || undefined,
+      placeAddress: prefill.address || res.locationLabel || undefined
     };
   };
 
@@ -126,39 +556,50 @@ export const CreateGameModal: React.FC = () => {
     return undefined;
   };
 
-  const [title, setTitle] = useState(() => createGamePrefill?.title || '');
+  const initialDefaultSchedule = getSmartDefaultSchedule();
+
+  // Wizard step state (1 -> 2 -> 3 -> 4)
+  const [currentStep, setCurrentStep] = useState<WizardStep>(1);
+
+  // Page 1: Game basics
   const [sport, setSport] = useState<SportType | ''>(() => createGamePrefill?.sport || '');
-  const [date, setDate] = useState<string>(() => createGamePrefill?.date || '');
-  const [startTime, setStartTime] = useState(() => createGamePrefill?.startTime || '');
-  const [endTime, setEndTime] = useState(() => createGamePrefill?.endTime || '');
+  const [title, setTitle] = useState(() => createGamePrefill?.title || '');
+
+  // Page 2: Date and time (independent Start time & End time)
+  const [date, setDate] = useState<string>(() => createGamePrefill?.date || initialDefaultSchedule.date);
+  const [startTime, setStartTime] = useState(() => createGamePrefill?.startTime || initialDefaultSchedule.startTime);
+  const [endTime, setEndTime] = useState(() => createGamePrefill?.endTime || initialDefaultSchedule.endTime);
+
+  // Page 3: Location (Google Maps venue search required; pin adjustable after search)
   const [courtName, setCourtName] = useState(() => createGamePrefill?.courtName || '');
-  const [area, setArea] = useState<KuwaitArea | ''>(() => (createGamePrefill?.area as KuwaitArea) || '');
+  const [area, setArea] = useState<KuwaitArea | string>(() => createGamePrefill?.area || '');
   const [address, setAddress] = useState(() => createGamePrefill?.address || '');
-
-  // Collapsible Accordion sections state (Only Booking and Cost Sharing start collapsed)
-  type SectionKey = 'basics' | 'datetime' | 'location' | 'players' | 'booking' | 'costSharing';
-  const [expandedSections, setExpandedSections] = useState<Record<SectionKey, boolean>>({
-    basics: true,
-    datetime: true,
-    location: true,
-    players: true,
-    booking: false,
-    costSharing: false,
-  });
-
-  const toggleSection = (key: SectionKey) => {
-    setExpandedSections(prev => ({
-      ...prev,
-      [key]: !prev[key]
-    }));
-  };
   const [mapLocation, setMapLocation] = useState<MapLocationValue | null>(() => resolveInitialMapLocation(createGamePrefill));
+  const [hasSelectedVenueFromSearch, setHasSelectedVenueFromSearch] = useState<boolean>(() =>
+    hasPrefilledVenue(createGamePrefill)
+  );
+  const [selectedVenuePlaceId, setSelectedVenuePlaceId] = useState<string | null>(null);
   const [isIndoor, setIsIndoor] = useState(() => createGamePrefill?.isIndoor ?? false);
+
+  // Page 4: Players & preferences
   const [maxPlayers, setMaxPlayers] = useState<number | ''>(() =>
     typeof createGamePrefill?.maxPlayers === 'number' && Number.isFinite(createGamePrefill.maxPlayers)
       ? createGamePrefill.maxPlayers
-      : ''
+      : 10
   );
+  const [hasManuallyEditedPlayers, setHasManuallyEditedPlayers] = useState(() => Boolean(createGamePrefill?.maxPlayers));
+  const [skillLevel, setSkillLevel] = useState<SkillLevel | ''>(() => createGamePrefill?.skillLevel || 'Any level');
+  const [gender, setGender] = useState<GenderPreference>(() => createGamePrefill?.gender || 'Everyone');
+  const [visibility, setVisibility] = useState<GameVisibility>(() => createGamePrefill?.visibility || 'Public');
+  const [description, setDescription] = useState(() => createGamePrefill?.description || '');
+  const [selectedFriendIds, setSelectedFriendIds] = useState<string[]>([]);
+
+  // Page 4 Optional Collapsible Dropdowns (strictly collapsed by default)
+  const [shareBookingOpen, setShareBookingOpen] = useState(false);
+  const [splitCostOpen, setSplitCostOpen] = useState(false);
+
+  // Cost sharing state (disabled by default)
+  const [costSharingEnabled, setCostSharingEnabled] = useState(() => Boolean(createGamePrefill?.costSharing?.enabled));
   const [totalCourtCostKWD, setTotalCourtCostKWD] = useState<number | ''>(() =>
     typeof createGamePrefill?.totalCourtCostKWD === 'number' && Number.isFinite(createGamePrefill.totalCourtCostKWD)
       ? createGamePrefill.totalCourtCostKWD
@@ -170,24 +611,14 @@ export const CreateGameModal: React.FC = () => {
   const [serverVerifiedBookingCostKWD, setServerVerifiedBookingCostKWD] = useState<number | undefined>(() =>
     resolveInitialConfirmedCost(createGamePrefill)
   );
-  const [skillLevel, setSkillLevel] = useState<SkillLevel | ''>(() => createGamePrefill?.skillLevel || '');
-  const [gender, setGender] = useState<GenderPreference>(() => createGamePrefill?.gender || 'Everyone');
-  const [visibility, setVisibility] = useState<GameVisibility>(() => createGamePrefill?.visibility || 'Public');
-  const [description, setDescription] = useState(() => createGamePrefill?.description || '');
-  const [costSharingEnabled, setCostSharingEnabled] = useState(() => Boolean(createGamePrefill?.costSharing?.enabled));
   const [selectedCostSharingMethods, setSelectedCostSharingMethods] = useState<CostSharingMethod[]>(() => {
     const methods = getCostSharingMethods(createGamePrefill?.costSharing);
     return methods.length > 0 ? methods : ['cash'];
   });
   const [wamdPhoneNumber, setWamdPhoneNumber] = useState<string>(() => createGamePrefill?.costSharing?.wamdPhoneNumber || '');
-  const [selectedFriendIds, setSelectedFriendIds] = useState<string[]>([]);
-  const [isLinkedLi3ibBooking, setIsLinkedLi3ibBooking] = useState(() => Boolean(createGamePrefill?.linkedBookingId));
-  const [submitting, setSubmitting] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [fieldErrors, setFieldErrors] = useState<GameFieldErrors>({});
-  const [hasAttemptedSubmit, setHasAttemptedSubmit] = useState<boolean>(false);
 
-  // Universal Booking Confirmation Upload states
+  // Booking & extraction state
+  const [isLinkedLi3ibBooking, setIsLinkedLi3ibBooking] = useState(() => Boolean(createGamePrefill?.linkedBookingId));
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(() => (createGamePrefill as any)?.bookingConfirmationUrl || null);
   const [isExtracting, setIsExtracting] = useState<boolean>(false);
@@ -200,51 +631,84 @@ export const CreateGameModal: React.FC = () => {
   const [activeTimePicker, setActiveTimePicker] = useState<'start' | 'end' | null>(null);
   const [showUploadInfoModal, setShowUploadInfoModal] = useState<boolean>(false);
   const [attachedBookingRemoved, setAttachedBookingRemoved] = useState<boolean>(false);
+
+  // Submission & validation state
+  const [submitting, setSubmitting] = useState(false);
+  const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<GameFieldErrors>({});
+  const [hasAttemptedSubmit, setHasAttemptedSubmit] = useState<boolean>(false);
+
+  // Hosting limit / cooldown clock
   const [clockTickMs, setClockTickMs] = useState<number>(() => Date.now());
   const [serverLimitBlock, setServerLimitBlock] = useState<{
     code: HostingLimitErrorCode;
     endsAtMs: number;
   } | null>(null);
 
-  // Centralized confirmed booking lock: strictly and permanently locks Date, Start Time, and End Time
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const contentScrollRef = useRef<HTMLDivElement>(null);
+  const submitInFlightRef = useRef(false);
+  const closeTimerRef = useRef<number | null>(null);
+
   const hasAttachedConfirmedBooking = !attachedBookingRemoved && Boolean(
-    isLinkedLi3ibBooking || 
-    confirmedBookingData || 
+    isLinkedLi3ibBooking ||
+    confirmedBookingData ||
     (createGamePrefill && (createGamePrefill.linkedBookingId || (createGamePrefill as any).bookingConfirmationUrl))
   );
   const isDateTimeLocked = hasAttachedConfirmedBooking;
 
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const dateInputRef = useRef<HTMLInputElement>(null);
-  const startTimeInputRef = useRef<HTMLInputElement>(null);
-  const endTimeInputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+      }
+    };
+  }, []);
 
-  // Initialize or prefill from Li3ib booking or existing game whenever the modal opens
+  // Reset or initialize whenever modal opens or prefill changes
   useEffect(() => {
     if (!createGameModalOpen) {
       return;
     }
 
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+
+    submitInFlightRef.current = false;
+    setCurrentStep(1);
+    setSubmitting(false);
+    setSuccessMessage(null);
     setErrorMessage(null);
     setFieldErrors({});
     setHasAttemptedSubmit(false);
+    setShareBookingOpen(false);
+    setSplitCostOpen(false);
 
     if (createGamePrefill) {
+      const defaults = getSmartDefaultSchedule();
+      const nextStart = createGamePrefill.startTime || defaults.startTime;
+      const nextEnd = createGamePrefill.endTime || defaults.endTime;
+
       setAttachedBookingRemoved(false);
       setTitle(createGamePrefill.title || '');
       setSport(createGamePrefill.sport || '');
-      setDate(createGamePrefill.date || '');
-      setStartTime(createGamePrefill.startTime || '');
-      setEndTime(createGamePrefill.endTime || '');
+      setDate(createGamePrefill.date || defaults.date);
+      setStartTime(nextStart);
+      setEndTime(nextEnd);
+
       setCourtName(createGamePrefill.courtName || '');
-      setArea((createGamePrefill.area as KuwaitArea) || '');
+      setArea(createGamePrefill.area || '');
       setAddress(createGamePrefill.address || '');
       setIsIndoor(createGamePrefill.isIndoor ?? false);
       setMaxPlayers(
         typeof createGamePrefill.maxPlayers === 'number' && Number.isFinite(createGamePrefill.maxPlayers)
           ? createGamePrefill.maxPlayers
-          : ''
+          : 10
       );
+      setHasManuallyEditedPlayers(Boolean(createGamePrefill.maxPlayers));
       setTotalCourtCostKWD(
         typeof createGamePrefill.totalCourtCostKWD === 'number' && Number.isFinite(createGamePrefill.totalCourtCostKWD)
           ? createGamePrefill.totalCourtCostKWD
@@ -253,53 +717,54 @@ export const CreateGameModal: React.FC = () => {
       const initialConfirmedCost = resolveInitialConfirmedCost(createGamePrefill);
       setConfirmedVenueCostKWD(initialConfirmedCost);
       setServerVerifiedBookingCostKWD(initialConfirmedCost);
-      setSkillLevel(createGamePrefill.skillLevel || '');
+      setSkillLevel(createGamePrefill.skillLevel || 'Any level');
       setDescription(createGamePrefill.description || '');
       setGender(createGamePrefill.gender || 'Everyone');
       setVisibility(createGamePrefill.visibility || 'Public');
-      setIsLinkedLi3ibBooking(!!createGamePrefill.linkedBookingId);
-
+      setIsLinkedLi3ibBooking(Boolean(createGamePrefill.linkedBookingId));
       setPreviewUrl((createGamePrefill as any).bookingConfirmationUrl || null);
       setMapLocation(resolveInitialMapLocation(createGamePrefill));
+      setHasSelectedVenueFromSearch(hasPrefilledVenue(createGamePrefill));
+      setSelectedVenuePlaceId(null);
 
-      // Preserve existing game cost-sharing settings if editing/prefilling, otherwise default OFF
       if (createGamePrefill.costSharing !== undefined) {
         setCostSharingEnabled(Boolean(createGamePrefill.costSharing.enabled));
         const methods = getCostSharingMethods(createGamePrefill.costSharing);
         setSelectedCostSharingMethods(methods.length > 0 ? methods : ['cash']);
         setWamdPhoneNumber(createGamePrefill.costSharing.wamdPhoneNumber || '');
       } else {
-        // Default OFF
         setCostSharingEnabled(false);
         setSelectedCostSharingMethods(['cash']);
         setWamdPhoneNumber('');
       }
     } else {
+      const defaults = getSmartDefaultSchedule();
       setTitle('');
       setSport('');
-      setDate('');
-      setStartTime('');
-      setEndTime('');
+      setDate(defaults.date);
+      setStartTime(defaults.startTime);
+      setEndTime(defaults.endTime);
       setCourtName('');
       setArea('');
       setAddress('');
       setMapLocation(null);
+      setHasSelectedVenueFromSearch(false);
+      setSelectedVenuePlaceId(null);
       setIsIndoor(false);
-      setMaxPlayers('');
+      setMaxPlayers(10);
+      setHasManuallyEditedPlayers(false);
       setTotalCourtCostKWD('');
       setConfirmedVenueCostKWD(undefined);
       setServerVerifiedBookingCostKWD(undefined);
-      setSkillLevel('');
+      setSkillLevel('Any level');
       setGender('Everyone');
       setVisibility('Public');
       setDescription('');
-      // Default OFF for newly created games
+      setSelectedFriendIds([]);
       setCostSharingEnabled(false);
       setSelectedCostSharingMethods(['cash']);
       setWamdPhoneNumber('');
       setIsLinkedLi3ibBooking(false);
-
-      // Reset booking confirmation states
       setUploadedFile(null);
       setPreviewUrl(null);
       setIsExtracting(false);
@@ -311,19 +776,14 @@ export const CreateGameModal: React.FC = () => {
       setLockedFields({});
       setAttachedBookingRemoved(false);
     }
-
-    // Always reset accordion states to defaults: Booking & Cost Sharing collapsed, others expanded
-    setExpandedSections({
-      basics: true,
-      datetime: true,
-      location: true,
-      players: true,
-      booking: false,
-      costSharing: false,
-    });
   }, [createGamePrefill, createGameModalOpen]);
 
-  // Clear transient server rejection block when modal closes or live Firestore limit record updates
+  useEffect(() => {
+    if (contentScrollRef.current && typeof contentScrollRef.current.scrollTo === 'function') {
+      contentScrollRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, [currentStep]);
+
   useEffect(() => {
     if (!createGameModalOpen) {
       setServerLimitBlock(null);
@@ -336,7 +796,6 @@ export const CreateGameModal: React.FC = () => {
     }
   }, [hostingLimitRecord]);
 
-  // Keep live cooldown countdown & Kuwait midnight auto-reset ticking while creating a new game
   useEffect(() => {
     if (!createGameModalOpen || isEditingGame) {
       return;
@@ -379,11 +838,11 @@ export const CreateGameModal: React.FC = () => {
     !isPrivilegeLoading &&
     (effectiveDailyLimitReached || effectiveCooldownActive);
 
-  const isSubmitDisabled = isRestricted || isPrivilegeLoading || isHostingLimitBlocked || submitting;
+  const isSubmitDisabled =
+    isRestricted || isPrivilegeLoading || isHostingLimitBlocked || submitting || Boolean(successMessage);
 
   if (!createGameModalOpen) return null;
 
-  // Real-time automatic floored split calculation: floor((Total court cost ÷ max players) to 3 decimals)
   const numericMaxPlayers =
     typeof maxPlayers === 'number'
       ? maxPlayers
@@ -397,7 +856,14 @@ export const CreateGameModal: React.FC = () => {
   const safeTotalCost = Number.isFinite(numericTotalCourtCost) && numericTotalCourtCost >= 0 ? numericTotalCourtCost : 0;
   const pricePerPlayer = calculateFlooredPerPlayerShareKWD(safeTotalCost, numericMaxPlayers);
 
-  // Live validation state (recalculates dynamically as maxPlayers, cost, or booking changes)
+  const isOvernightSelection = isOvernightTimeRange(startTime, endTime);
+  const hasValidSelectedVenue = Boolean(
+    hasSelectedVenueFromSearch &&
+    courtName.trim().length > 0 &&
+    mapLocation &&
+    isLocationInKuwait(mapLocation.latitude, mapLocation.longitude)
+  );
+
   const buildValidationSnapshot = () =>
     validateGameInput(
       {
@@ -407,6 +873,7 @@ export const CreateGameModal: React.FC = () => {
         date,
         startTime,
         endTime,
+        area: String(mapLocation?.area || area || ''),
         courtName,
         latitude: mapLocation?.latitude,
         longitude: mapLocation?.longitude,
@@ -435,17 +902,148 @@ export const CreateGameModal: React.FC = () => {
     effectiveLanguage
   );
 
-  const liveAllValidation = hasAttemptedSubmit ? buildValidationSnapshot() : null;
   const displayedErrors: GameFieldErrors = {
-    ...(hasAttemptedSubmit ? (liveAllValidation?.errors || fieldErrors) : {}),
-    // Always display cost-sharing ceiling/input errors immediately when cost sharing is enabled
+    ...fieldErrors,
+    ...(hasAttemptedSubmit ? buildValidationSnapshot().errors : {}),
     ...(costSharingEnabled && liveCostValidation.errors.totalCourtCostKWD
       ? { totalCourtCostKWD: liveCostValidation.errors.totalCourtCostKWD }
       : {}),
   };
 
+  const clearFieldError = (key: keyof GameFieldErrors) => {
+    setFieldErrors(prev => {
+      if (!prev[key]) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
+
+  const validateStep = (step: WizardStep): boolean => {
+    const full = buildValidationSnapshot();
+    const stepErrors: GameFieldErrors = {};
+
+    if (step === 1) {
+      if (full.errors.sport) stepErrors.sport = full.errors.sport;
+      if (full.errors.title) stepErrors.title = full.errors.title;
+    } else if (step === 2) {
+      if (full.errors.date) stepErrors.date = full.errors.date;
+      if (full.errors.startTime) stepErrors.startTime = full.errors.startTime;
+      if (full.errors.endTime) stepErrors.endTime = full.errors.endTime;
+
+      if (!stepErrors.date && !stepErrors.startTime && !stepErrors.endTime && !isDateTimeLocked && !isEditingGame) {
+        const todayStr = getTodayLocalDate();
+        if (date < todayStr) {
+          stepErrors.date = t('Please choose today or a future date.', 'يرجى اختيار تاريخ اليوم أو تاريخ قادم.');
+        } else if (date === todayStr && !isOvernightTimeRange(startTime, endTime)) {
+          const endMins = timeToMinutes(endTime);
+          const now = new Date();
+          const nowMins = now.getHours() * 60 + now.getMinutes();
+          if (endMins !== null && endMins <= nowMins) {
+            stepErrors.startTime = t(
+              'Please choose an upcoming game time.',
+              'يرجى اختيار وقت مباراة قادم.'
+            );
+          }
+        }
+      }
+    } else if (step === 3) {
+      if (!hasValidSelectedVenue) {
+        stepErrors.mapLocation = t(
+          'Please search and select a specific venue using the Google Maps search bar before continuing.',
+          'يرجى البحث عن ملعب محدد واختياره من شريط بحث خرائط جوجل قبل المتابعة.'
+        );
+      } else {
+        if (full.errors.courtName) stepErrors.courtName = full.errors.courtName;
+        if (full.errors.mapLocation) stepErrors.mapLocation = full.errors.mapLocation;
+      }
+    } else if (step === 4) {
+      if (full.errors.maxPlayers) stepErrors.maxPlayers = full.errors.maxPlayers;
+      if (full.errors.skillLevel) stepErrors.skillLevel = full.errors.skillLevel;
+      if (full.errors.totalCourtCostKWD) stepErrors.totalCourtCostKWD = full.errors.totalCourtCostKWD;
+      if (full.errors.costSharingMethods) stepErrors.costSharingMethods = full.errors.costSharingMethods;
+      if (full.errors.wamdPhoneNumber) stepErrors.wamdPhoneNumber = full.errors.wamdPhoneNumber;
+    }
+
+    const keys = Object.keys(stepErrors) as (keyof GameFieldErrors)[];
+    if (keys.length > 0) {
+      setFieldErrors(stepErrors);
+      setErrorMessage(stepErrors[keys[0]] || null);
+      return false;
+    }
+
+    setFieldErrors({});
+    setErrorMessage(null);
+    return true;
+  };
+
+  const handleNextStep = () => {
+    if (currentStep >= 4) return;
+    if (!validateStep(currentStep)) return;
+    setCurrentStep((prev) => Math.min(4, prev + 1) as WizardStep);
+  };
+
+  const handleBackStep = () => {
+    if (currentStep <= 1) return;
+    setErrorMessage(null);
+    setCurrentStep((prev) => Math.max(1, prev - 1) as WizardStep);
+  };
+
+  const handleJumpToStep = (target: WizardStep) => {
+    if (target === currentStep || submitting || successMessage) return;
+    if (target < currentStep) {
+      setErrorMessage(null);
+      setCurrentStep(target);
+      return;
+    }
+    for (let s = currentStep; s < target; s++) {
+      if (!validateStep(s as WizardStep)) {
+        setCurrentStep(s as WizardStep);
+        return;
+      }
+    }
+    setCurrentStep(target);
+  };
+
+  const handleCloseModal = () => {
+    if (submitting) return;
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    setCreateGameModalOpen(false);
+    setCreateGamePrefill(null);
+    setErrorMessage(null);
+    setSuccessMessage(null);
+  };
+
+  const handleSelectSport = (option: SportOption) => {
+    if (isLinkedLi3ibBooking || lockedFields.sport) return;
+    setSport(option.value);
+    clearFieldError('sport');
+    setErrorMessage(null);
+    if (!hasManuallyEditedPlayers && !isEditingGame) {
+      setMaxPlayers(option.defaultPlayers);
+    }
+  };
+
+  const handleStartTimeChange = (newStart: string) => {
+    if (isDateTimeLocked) return;
+    setStartTime(newStart);
+    clearFieldError('startTime');
+    clearFieldError('endTime');
+    setErrorMessage(null);
+  };
+
+  const handleEndTimeChange = (newEnd: string) => {
+    if (isDateTimeLocked) return;
+    setEndTime(newEnd);
+    clearFieldError('endTime');
+    setErrorMessage(null);
+  };
+
   const toggleFriend = (id: string) => {
-    setSelectedFriendIds(prev => 
+    setSelectedFriendIds(prev =>
       prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]
     );
   };
@@ -454,14 +1052,14 @@ export const CreateGameModal: React.FC = () => {
     setSelectedCostSharingMethods(prev => {
       const willBeSelected = !prev.includes(method);
       if (method === 'wamd' && !willBeSelected) {
-        // If WAMD is deselected, hide the input and clear the saved WAMD number
         setWamdPhoneNumber('');
+        clearFieldError('wamdPhoneNumber');
       }
+      clearFieldError('costSharingMethods');
       return willBeSelected ? [...prev, method] : prev.filter(item => item !== method);
     });
   };
 
-  // Convert File to Base64 string for multimodal extraction
   const fileToBase64 = (file: File): Promise<string> => {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
@@ -475,12 +1073,13 @@ export const CreateGameModal: React.FC = () => {
     });
   };
 
-  // Handle booking file selection and call AI extraction endpoint
   const handleFileSelect = async (file: File) => {
     if (!file) return;
     const validMimes = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
     if (!validMimes.includes(file.type)) {
-      setExtractionError(t('Unsupported format. Please upload JPG, PNG, WebP, or PDF.', 'صيغة غير مدعومة. يرجى رفع ملف JPG أو PNG أو WebP أو PDF.'));
+      setExtractionError(
+        t('Unsupported format. Please upload JPG, PNG, WebP, or PDF.', 'صيغة غير مدعومة. يرجى رفع ملف JPG أو PNG أو WebP أو PDF.')
+      );
       return;
     }
     if (file.size > 10 * 1024 * 1024) {
@@ -489,7 +1088,9 @@ export const CreateGameModal: React.FC = () => {
     }
 
     if (!firebaseUser) {
-      setExtractionError(t('Please sign in to your account to upload and verify booking documents.', 'يرجى تسجيل الدخول إلى حسابك لرفع مستندات الحجز والتحقق منها.'));
+      setExtractionError(
+        t('Please sign in to your account to upload and verify booking documents.', 'يرجى تسجيل الدخول إلى حسابك لرفع مستندات الحجز والتحقق منها.')
+      );
       setAuthModalMode('login');
       setAuthModalOpen(true);
       return;
@@ -506,13 +1107,13 @@ export const CreateGameModal: React.FC = () => {
       const base64 = await fileToBase64(file);
       const res = await fetch('/api/extract-booking', {
         method: 'POST',
-        headers: { 
+        headers: {
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${idToken}`
         },
         body: JSON.stringify({ fileBase64: base64, mimeType: file.type, fileName: file.name })
       });
-      
+
       if (!res.ok) {
         const errorResult = await res.json().catch(() => null);
         throw new Error(errorResult?.error || `Extraction failed: ${res.statusText}`);
@@ -531,11 +1132,20 @@ export const CreateGameModal: React.FC = () => {
         setReviewFormData({ ...extracted });
         setShowReviewDialog(true);
       } else {
-        setExtractionError(result?.error || t('Could not extract details automatically. You can enter them manually.', 'تعذر استخراج التفاصيل تلقائياً. يمكنك إدخالها يدوياً.'));
+        setExtractionError(
+          result?.error ||
+            t('Could not extract details automatically. You can enter them manually.', 'تعذر استخراج التفاصيل تلقائياً. يمكنك إدخالها يدوياً.')
+        );
       }
     } catch (err: any) {
       console.error('Booking extraction error:', err);
-      setExtractionError(err?.message || t('Automatic extraction was unable to read this document. You can still create your game manually.', 'تعذر قراءة المستند تلقائياً. لا يزال بإمكانك إنشاء المباراة يدوياً.'));
+      setExtractionError(
+        err?.message ||
+          t(
+            'Automatic extraction was unable to read this document. You can still create your game manually.',
+            'تعذر قراءة المستند تلقائياً. لا يزال بإمكانك إنشاء المباراة يدوياً.'
+          )
+      );
     } finally {
       setIsExtracting(false);
       if (fileInputRef.current) {
@@ -544,7 +1154,6 @@ export const CreateGameModal: React.FC = () => {
     }
   };
 
-  // Apply reviewed booking details into the form
   const handleApplyReviewedBooking = () => {
     if (!reviewFormData) return;
     const d = reviewFormData;
@@ -564,11 +1173,10 @@ export const CreateGameModal: React.FC = () => {
       setEndTime(d.endTime);
     }
 
-    // Never trust client-edited values as confirmed venue cost: preserve only server-verified extraction cost
     const authoritativeVenueCost = serverVerifiedBookingCostKWD;
     setConfirmedVenueCostKWD(authoritativeVenueCost);
 
-    if (typeof d.totalPriceKWD === 'number' && !isNaN(d.totalPriceKWD) && d.totalPriceKWD >= 0) {
+    if (typeof d.totalPriceKWD === 'number' && !Number.isNaN(d.totalPriceKWD) && d.totalPriceKWD >= 0) {
       setTotalCourtCostKWD(d.totalPriceKWD);
     } else if (authoritativeVenueCost !== undefined) {
       setTotalCourtCostKWD(authoritativeVenueCost);
@@ -583,7 +1191,6 @@ export const CreateGameModal: React.FC = () => {
     setConfirmedBookingData(d);
     setAttachedBookingRemoved(false);
 
-    // Apply subtle locks to non-date-time extracted fields (sport, court, verified price)
     const newLocks: Record<string, boolean> = {};
     if (d.courtName || d.venueName) newLocks.courtName = true;
     if (d.sport) newLocks.sport = true;
@@ -593,7 +1200,6 @@ export const CreateGameModal: React.FC = () => {
     setShowReviewDialog(false);
   };
 
-  // Remove uploaded booking confirmation and unlock fields
   const handleRemoveBooking = async () => {
     if (confirmedBookingData?.storagePath) {
       try {
@@ -624,7 +1230,6 @@ export const CreateGameModal: React.FC = () => {
     }
   };
 
-  // Replace booking confirmation
   const handleReplaceBooking = () => {
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
@@ -634,16 +1239,40 @@ export const CreateGameModal: React.FC = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+
+    if (currentStep < 4) {
+      handleNextStep();
+      return;
+    }
+
+    if (submitInFlightRef.current || submitting || successMessage) {
+      return;
+    }
+
     if (isRestricted || isPrivilegeLoading) {
       if (isRestricted) {
-        setErrorMessage(t(
-          'Your account is currently not allowed to organize games or book pitches. Please contact an administrator for assistance.',
-          'حسابك غير مصرح له حالياً بإنشاء مباريات أو حجز الملاعب. يرجى التواصل مع الإدارة للمساعدة.'
-        ));
+        setErrorMessage(
+          t(
+            'Your account is currently not allowed to organize games or book pitches. Please contact an administrator for assistance.',
+            'حسابك غير مصرح له حالياً بإنشاء مباريات أو حجز الملاعب. يرجى التواصل مع الإدارة للمساعدة.'
+          )
+        );
       }
       return;
     }
+
     if (isHostingLimitBlocked) {
+      return;
+    }
+
+    if (!hasValidSelectedVenue) {
+      const venueMsg = t(
+        'Please search and select a specific venue using the Google Maps search bar before publishing.',
+        'يرجى البحث عن ملعب محدد واختياره من شريط بحث خرائط جوجل قبل النشر.'
+      );
+      setFieldErrors(prev => ({ ...prev, mapLocation: venueMsg }));
+      setErrorMessage(venueMsg);
+      setCurrentStep(3);
       return;
     }
 
@@ -652,22 +1281,29 @@ export const CreateGameModal: React.FC = () => {
     setFieldErrors(validation.errors);
 
     if (!validation.valid) {
-      // Auto-expand any collapsed section that contains validation errors
-      setExpandedSections(prev => ({
-        ...prev,
-        basics: prev.basics || Boolean(validation.errors.title || validation.errors.sport || validation.errors.skillLevel),
-        datetime: prev.datetime || Boolean(validation.errors.date || validation.errors.startTime || validation.errors.endTime),
-        location: prev.location || Boolean(validation.errors.courtName || validation.errors.mapLocation),
-        players: prev.players || Boolean(validation.errors.maxPlayers),
-        costSharing: prev.costSharing || Boolean(
-          validation.errors.totalCourtCostKWD ||
-          validation.errors.costSharingMethods ||
-          validation.errors.wamdPhoneNumber
-        )
-      }));
+      if (
+        validation.errors.totalCourtCostKWD ||
+        validation.errors.costSharingMethods ||
+        validation.errors.wamdPhoneNumber
+      ) {
+        setSplitCostOpen(true);
+      }
+
+      if (validation.errors.sport || validation.errors.title) {
+        setCurrentStep(1);
+      } else if (
+        validation.errors.date ||
+        validation.errors.startTime ||
+        validation.errors.endTime
+      ) {
+        setCurrentStep(2);
+      } else if (validation.errors.courtName || validation.errors.area || validation.errors.mapLocation) {
+        setCurrentStep(3);
+      }
+
       setErrorMessage(
         validation.firstError ||
-        t('Please complete all required fields correctly.', 'يرجى استكمال جميع الحقول المطلوبة بشكل صحيح.')
+          t('Please complete all required fields correctly.', 'يرجى استكمال جميع الحقول المطلوبة بشكل صحيح.')
       );
       return;
     }
@@ -680,90 +1316,89 @@ export const CreateGameModal: React.FC = () => {
     }
 
     if (costSharingEnabled && selectedCostSharingMethods.length === 0) {
-      setErrorMessage(t(
-        'Please select at least one cost-sharing method (Cash, WAMD, or Request Link).',
-        'يرجى اختيار طريقة واحدة على الأقل لتقاسم التكلفة (نقداً، ومض، أو طلب رابط).'
-      ));
+      setSplitCostOpen(true);
+      setErrorMessage(
+        t(
+          'Please select at least one cost-sharing method (Cash, WAMD, or Request Link).',
+          'يرجى اختيار طريقة واحدة على الأقل لتقاسم التكلفة (نقداً، ومض، أو طلب رابط).'
+        )
+      );
       return;
     }
 
-    // WAMD Phone Number Validation
     if (costSharingEnabled && selectedCostSharingMethods.includes('wamd')) {
       if (!wamdPhoneNumber.trim()) {
-        setErrorMessage(t(
-          'Please enter a valid Kuwait mobile number for WAMD payments.',
-          'يرجى إدخال رقم هاتف كويتي صالح لمدفوعات ومض.'
-        ));
+        setSplitCostOpen(true);
+        setErrorMessage(
+          t('Please enter a valid Kuwait mobile number for WAMD payments.', 'يرجى إدخال رقم هاتف كويتي صالح لمدفوعات ومض.')
+        );
         return;
       }
       if (!isValidKuwaitMobile(wamdPhoneNumber)) {
-        setErrorMessage(t(
-          'Invalid Kuwait mobile number. Please enter a valid 8-digit Kuwait mobile number (+965 prefix supported).',
-          'رقم الهاتف غير صالح. يرجى إدخال رقم هاتف كويتي صالح مكون من 8 أرقام (يدعم بادئة +965).'
-        ));
+        setSplitCostOpen(true);
+        setErrorMessage(
+          t(
+            'Invalid Kuwait mobile number. Please enter a valid 8-digit Kuwait mobile number (+965 prefix supported).',
+            'رقم الهاتف غير صالح. يرجى إدخال رقم هاتف كويتي صالح مكون من 8 أرقام (يدعم بادئة +965).'
+          )
+        );
         return;
       }
     }
 
-    const formattedWamd = (costSharingEnabled && selectedCostSharingMethods.includes('wamd'))
-      ? formatKuwaitMobile(wamdPhoneNumber)
-      : undefined;
+    const formattedWamd =
+      costSharingEnabled && selectedCostSharingMethods.includes('wamd')
+        ? formatKuwaitMobile(wamdPhoneNumber)
+        : undefined;
 
-    // Verification: If a confirmed booking is attached, ensure submitted date/time match authoritative booking values
+    // Authoritative booking date/time verification
     if (hasAttachedConfirmedBooking) {
       if (confirmedBookingData) {
         if (confirmedBookingData.date && date !== confirmedBookingData.date) {
-          setErrorMessage(t(
-            'Submission rejected: Game date does not match the confirmed booking date.',
-            'تم رفض الحفظ: تاريخ المباراة لا يتطابق مع تاريخ الحجز المؤكد.'
-          ));
+          setErrorMessage(
+            t('Submission rejected: Game date does not match the confirmed booking date.', 'تم رفض الحفظ: تاريخ المباراة لا يتطابق مع تاريخ الحجز المؤكد.')
+          );
           return;
         }
         if (confirmedBookingData.startTime && startTime !== confirmedBookingData.startTime) {
-          setErrorMessage(t(
-            'Submission rejected: Start time does not match the confirmed booking start time.',
-            'تم رفض الحفظ: وقت البداية لا يتطابق مع وقت بداية الحجز المؤكد.'
-          ));
+          setErrorMessage(
+            t('Submission rejected: Start time does not match the confirmed booking start time.', 'تم رفض الحفظ: وقت البداية لا يتطابق مع وقت بداية الحجز المؤكد.')
+          );
           return;
         }
         if (confirmedBookingData.endTime && endTime !== confirmedBookingData.endTime) {
-          setErrorMessage(t(
-            'Submission rejected: End time does not match the confirmed booking end time.',
-            'تم رفض الحفظ: وقت النهاية لا يتطابق مع وقت نهاية الحجز المؤكد.'
-          ));
+          setErrorMessage(
+            t('Submission rejected: End time does not match the confirmed booking end time.', 'تم رفض الحفظ: وقت النهاية لا يتطابق مع وقت نهاية الحجز المؤكد.')
+          );
           return;
         }
       } else if (createGamePrefill && (createGamePrefill.linkedBookingId || (createGamePrefill as any).bookingConfirmationUrl)) {
         if (createGamePrefill.date && date !== createGamePrefill.date) {
-          setErrorMessage(t(
-            'Submission rejected: Game date does not match the attached booking date.',
-            'تم رفض الحفظ: تاريخ المباراة لا يتطابق مع تاريخ الحجز.'
-          ));
+          setErrorMessage(
+            t('Submission rejected: Game date does not match the attached booking date.', 'تم رفض الحفظ: تاريخ المباراة لا يتطابق مع تاريخ الحجز.')
+          );
           return;
         }
         if (createGamePrefill.startTime && startTime !== createGamePrefill.startTime) {
-          setErrorMessage(t(
-            'Submission rejected: Start time does not match the attached booking start time.',
-            'تم رفض الحفظ: وقت البداية لا يتطابق مع وقت بداية الحجز.'
-          ));
+          setErrorMessage(
+            t('Submission rejected: Start time does not match the attached booking start time.', 'تم رفض الحفظ: وقت البداية لا يتطابق مع وقت بداية الحجز.')
+          );
           return;
         }
         if (createGamePrefill.endTime && endTime !== createGamePrefill.endTime) {
-          setErrorMessage(t(
-            'Submission rejected: End time does not match the attached booking end time.',
-            'تم رفض الحفظ: وقت النهاية لا يتطابق مع وقت نهاية الحجز.'
-          ));
+          setErrorMessage(
+            t('Submission rejected: End time does not match the attached booking end time.', 'تم رفض الحفظ: وقت النهاية لا يتطابق مع وقت نهاية الحجز.')
+          );
           return;
         }
       }
     }
 
+    submitInFlightRef.current = true;
     setErrorMessage(null);
     setSubmitting(true);
-    console.log('[CreateGame Diagnostic] Starting game submission, submitting set to true');
 
     try {
-      // Upload booking confirmation file if present and user has an identity
       let finalStoragePath = (createGamePrefill as any)?.bookingStoragePath || confirmedBookingData?.storagePath;
 
       if (uploadedFile) {
@@ -781,7 +1416,6 @@ export const CreateGameModal: React.FC = () => {
                   'تعذر رفع ملف تأكيد الحجز. يرجى المحاولة مرة أخرى.'
                 )
             );
-            setSubmitting(false);
             return;
           }
         }
@@ -790,13 +1424,23 @@ export const CreateGameModal: React.FC = () => {
       const validatedSport = sport as SportType;
       const validatedSkillLevel = skillLevel as SkillLevel;
       const validatedMaxPlayers = Number(maxPlayers);
-      const validatedTotalCost = safeTotalCost;
+      const validatedTotalCost = costSharingEnabled ? safeTotalCost : 0;
       const validatedPricePerPlayer = costSharingEnabled ? pricePerPlayer : 0;
+
       const selectedLocation = mapLocation!;
-      const resolvedArea = (selectedLocation.area as KuwaitArea) || area || getNearestKuwaitLocation({
-        latitude: selectedLocation.latitude,
-        longitude: selectedLocation.longitude
-      }).area;
+      const finalCourtName = courtName.trim();
+      const finalArea =
+        selectedLocation.area ||
+        area ||
+        getNearestKuwaitLocation({
+          latitude: selectedLocation.latitude,
+          longitude: selectedLocation.longitude
+        }).area;
+      const finalAddress = address.trim() || selectedLocation.placeAddress || selectedLocation.locationLabel;
+      const finalLocationLabel = finalAddress || selectedLocation.locationLabel;
+      const finalCoordinates = selectedLocation.coordinates;
+      const finalLatitude = selectedLocation.latitude;
+      const finalLongitude = selectedLocation.longitude;
 
       if (createGamePrefill?.id) {
         await updateGame(createGamePrefill.id, {
@@ -805,13 +1449,13 @@ export const CreateGameModal: React.FC = () => {
           date,
           startTime,
           endTime,
-          courtName: courtName.trim(),
-          area: resolvedArea,
-          address: address.trim(),
-          coordinates: selectedLocation.coordinates,
-          latitude: selectedLocation.latitude,
-          longitude: selectedLocation.longitude,
-          locationLabel: selectedLocation.locationLabel,
+          courtName: finalCourtName,
+          area: finalArea,
+          address: finalAddress,
+          coordinates: finalCoordinates,
+          latitude: finalLatitude,
+          longitude: finalLongitude,
+          locationLabel: finalLocationLabel,
           isIndoor,
           maxPlayers: validatedMaxPlayers,
           totalCourtCostKWD: validatedTotalCost,
@@ -832,7 +1476,6 @@ export const CreateGameModal: React.FC = () => {
             wamdPhoneNumber: formattedWamd
           }
         });
-        console.log('[CreateGame Diagnostic] updateGame operation succeeded');
       } else {
         await createGame({
           title: title.trim(),
@@ -840,13 +1483,13 @@ export const CreateGameModal: React.FC = () => {
           date,
           startTime,
           endTime,
-          courtName: courtName.trim(),
-          area: resolvedArea,
-          address: address.trim(),
-          coordinates: selectedLocation.coordinates,
-          latitude: selectedLocation.latitude,
-          longitude: selectedLocation.longitude,
-          locationLabel: selectedLocation.locationLabel,
+          courtName: finalCourtName,
+          area: finalArea,
+          address: finalAddress,
+          coordinates: finalCoordinates,
+          latitude: finalLatitude,
+          longitude: finalLongitude,
+          locationLabel: finalLocationLabel,
           isIndoor,
           maxPlayers: validatedMaxPlayers,
           totalCourtCostKWD: validatedTotalCost,
@@ -869,11 +1512,20 @@ export const CreateGameModal: React.FC = () => {
             wamdPhoneNumber: formattedWamd
           }
         });
-        console.log('[CreateGame Diagnostic] createGame operation succeeded');
       }
 
-      setCreateGamePrefill(null);
-      setCreateGameModalOpen(false);
+      setSuccessMessage(
+        isEditingGame
+          ? t('Game updated successfully!', 'تم تحديث المباراة بنجاح!')
+          : t('Game created! Players can now discover and join.', 'تم إنشاء المباراة بنجاح! يمكن للاعبين الانضمام الآن.')
+      );
+
+      closeTimerRef.current = window.setTimeout(() => {
+        setCreateGamePrefill(null);
+        setCreateGameModalOpen(false);
+        setSuccessMessage(null);
+        closeTimerRef.current = null;
+      }, 900);
     } catch (err: any) {
       if (isHostingLimitError(err)) {
         const nowSyncMs = Date.now() + (Number.isFinite(serverTimeOffsetMs) ? serverTimeOffsetMs : 0);
@@ -890,11 +1542,16 @@ export const CreateGameModal: React.FC = () => {
         }
         return;
       }
-      console.error('[CreateGame Diagnostic] Failed to create game:', {
+
+      console.error('[CreateGame] Failed to save game:', {
         code: err?.code,
         message: err?.message || String(err)
       });
-      let friendlyMsg = t('Failed to save match. Please check your connection and try again.', 'فشل حفظ المباراة. يرجى التحقق من الاتصال والمحاولة مجدداً.');
+
+      let friendlyMsg = t(
+        'Failed to save game. Please check your connection and try again.',
+        'فشل حفظ المباراة. يرجى التحقق من الاتصال والمحاولة مجدداً.'
+      );
       if (err?.message?.includes('timed out') || err?.message?.includes('TIMEOUT')) {
         friendlyMsg = t('Operation timed out. Please check your connection and try again.', 'انتهت مهلة العملية. يرجى التحقق من الاتصال والمحاولة مجدداً.');
       } else if (err?.message?.includes('permission-denied') || err?.message?.includes('PERMISSION_DENIED')) {
@@ -909,1379 +1566,1742 @@ export const CreateGameModal: React.FC = () => {
       }
       setErrorMessage(friendlyMsg);
     } finally {
+      submitInFlightRef.current = false;
       setSubmitting(false);
-      console.log('[CreateGame Diagnostic] Loading state reset (submitting=false)');
     }
   };
 
+  const activeSportMeta = SPORT_OPTIONS.find(o => o.value === sport);
+  const currentPlayerPresets = PLAYER_PRESETS[sport] || PLAYER_PRESETS[''];
+  const inviteCandidates = players.filter(p => p.id !== currentUser?.id).slice(0, 6);
+
+  const stepsMeta: {
+    step: WizardStep;
+    shortEn: string;
+    shortAr: string;
+    headingEn: string;
+    headingAr: string;
+    subEn: string;
+    subAr: string;
+  }[] = [
+    {
+      step: 1,
+      shortEn: 'Basics',
+      shortAr: 'الأساسيات',
+      headingEn: 'Game basics',
+      headingAr: 'أساسيات المباراة',
+      subEn: 'Pick your sport and give the game a clear name.',
+      subAr: 'اختر نوع الرياضة وأعطِ المباراة اسماً واضحاً.'
+    },
+    {
+      step: 2,
+      shortEn: 'Date & time',
+      shortAr: 'التاريخ والوقت',
+      headingEn: 'Date and time',
+      headingAr: 'التاريخ والوقت',
+      subEn: 'Select a date from the calendar, start time, and end time.',
+      subAr: 'اختر التاريخ من التقويم، ووقت البداية، ووقت النهاية.'
+    },
+    {
+      step: 3,
+      shortEn: 'Location',
+      shortAr: 'الموقع',
+      headingEn: 'Location',
+      headingAr: 'موقع المباراة',
+      subEn: 'Search for a specific venue on Google Maps, select it, and adjust the pin if needed.',
+      subAr: 'ابحث عن ملعب محدد في خرائط جوجل واختره، ثم عدّل الدبوس على الخريطة إذا لزم الأمر.'
+    },
+    {
+      step: 4,
+      shortEn: 'Players',
+      shortAr: 'اللاعبون',
+      headingEn: 'Players and preferences',
+      headingAr: 'اللاعبون والتفضيلات',
+      subEn: 'Set player count, preferences, and optional extras before creating.',
+      subAr: 'حدد عدد اللاعبين والتفضيلات والخيارات الإضافية قبل النشر.'
+    }
+  ];
+
+  const activeStepMeta = stepsMeta[currentStep - 1];
+  const todayStr = getTodayLocalDate();
+
+  const resolvedSummaryArea =
+    (mapLocation?.area as KuwaitArea) ||
+    area ||
+    (mapLocation && isLocationInKuwait(mapLocation.latitude, mapLocation.longitude)
+      ? getNearestKuwaitLocation({ latitude: mapLocation.latitude, longitude: mapLocation.longitude }).area
+      : '');
+
+  const skillLabel = (val: SkillLevel | '') => {
+    const found = SKILL_LEVEL_OPTIONS.find(o => o.value === val);
+    return found ? t(found.labelEn, found.labelAr) : val;
+  };
+
+  const genderLabel = (g: GenderPreference) =>
+    g === 'Everyone' ? t('Everyone', 'الجميع') : g === 'Men' ? t('Men', 'رجال') : t('Women', 'نساء');
+
+  const visibilityLabel = (v: GameVisibility) =>
+    v === 'Public' ? t('Public', 'عام') : v === 'Private' ? t('Private', 'خاص') : t('Invite only', 'بدعوة فقط');
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-950/70 overflow-y-auto animate-fade-in">
-      <div 
-        className="relative w-full max-w-2xl bg-white dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E] rounded-2xl overflow-hidden flex flex-col my-auto max-h-[92dvh] animate-scale-in"
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-950/75 backdrop-blur-[2px] overflow-y-auto animate-fade-in"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="create-game-modal-title"
+    >
+      <div
+        className="relative w-full max-w-2xl bg-white dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E] rounded-2xl shadow-2xl overflow-hidden flex flex-col my-auto max-h-[92dvh] animate-scale-in"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Header */}
-        <div className="flex items-center justify-between px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-200 dark:border-[#22304E] bg-slate-50 dark:bg-[#0B1120]">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-[#1246DF]/10 dark:bg-[#05BCD1]/15 text-[#1246DF] dark:text-[#05BCD1] flex items-center justify-center font-bold text-base">
-              +
-            </div>
-            <div>
-              <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white">
-                {t('Create a Game in Kuwait', 'إنشاء مباراة جديدة في الكويت')}
-              </h2>
+        {/* Top Header + Progress Indicator */}
+        <div className="shrink-0 px-4 sm:px-6 pt-4 pb-3.5 border-b border-slate-200 dark:border-[#22304E] bg-slate-50/90 dark:bg-[#0B1120]">
+          <div className="flex items-center justify-between gap-3 mb-3.5">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h2
+                  id="create-game-modal-title"
+                  className="text-base sm:text-lg font-bold text-slate-900 dark:text-white tracking-tight truncate"
+                >
+                  {isEditingGame
+                    ? t('Edit Game', 'تعديل المباراة')
+                    : t('Create Game', 'إنشاء مباراة')}
+                </h2>
+                <span
+                  data-testid="create-game-step-counter"
+                  className="text-xs font-semibold text-slate-500 dark:text-slate-400 shrink-0"
+                >
+                  {t(`Step ${currentStep} of 4`, `الخطوة ${currentStep} من 4`)}
+                </span>
+              </div>
               {isLinkedLi3ibBooking && (
-                <p className="text-[11px] text-[#05BCD1] font-semibold flex items-center gap-1">
-                  <Sparkles className="w-3 h-3" />
-                  {t('Imported seamlessly from your Li3ib booking', 'تم استيراد بيانات الحجز من Li3ib بنجاح')}
+                <p className="text-[11px] text-[#1246DF] dark:text-[#05BCD1] font-medium flex items-center gap-1 mt-0.5">
+                  <Sparkles className="w-3 h-3 shrink-0" />
+                  <span>{t('Imported from your Li3ib booking', 'تم استيراد البيانات من حجز Li3ib')}</span>
                 </p>
               )}
             </div>
+
+            <button
+              type="button"
+              onClick={handleCloseModal}
+              disabled={submitting}
+              aria-label={t('Close', 'إغلاق')}
+              className="w-10 h-10 rounded-xl flex items-center justify-center bg-slate-100 hover:bg-slate-200 dark:bg-[#1B253D] dark:hover:bg-[#22304E] text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
-          <button 
-            onClick={() => {
-              setCreateGameModalOpen(false);
-              setCreateGamePrefill(null);
-            }}
-            className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-[#1B253D] dark:hover:bg-[#22304E] text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors"
-          >
-            <X className="w-4 h-4" />
-          </button>
+
+          {/* 4-Step Progress Bar & Step Indicators */}
+          <div aria-label={t('Create game progress', 'تقدم إنشاء المباراة')}>
+            <div className="h-1.5 w-full bg-slate-200 dark:bg-[#1B253D] rounded-full overflow-hidden mb-3">
+              <div
+                data-testid="create-game-progress-bar"
+                className="h-full bg-[#1246DF] dark:bg-[#05BCD1] rounded-full transition-all duration-300 ease-out"
+                style={{ width: `${(currentStep / 4) * 100}%` }}
+              />
+            </div>
+
+            <ol className="grid grid-cols-4 gap-1.5 sm:gap-2">
+              {stepsMeta.map((item) => {
+                const isCompleted = item.step < currentStep;
+                const isActive = item.step === currentStep;
+                return (
+                  <li key={item.step}>
+                    <button
+                      type="button"
+                      onClick={() => handleJumpToStep(item.step)}
+                      aria-current={isActive ? 'step' : undefined}
+                      className={`w-full flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-start transition-colors cursor-pointer ${
+                        isActive
+                          ? 'bg-[#1246DF]/10 dark:bg-[#05BCD1]/15 text-[#1246DF] dark:text-[#05BCD1]'
+                          : isCompleted
+                            ? 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-[#1B253D]'
+                            : 'text-slate-400 dark:text-slate-500 hover:text-slate-600 dark:hover:text-slate-300'
+                      }`}
+                    >
+                      <span
+                        className={`w-5 h-5 rounded-full text-[11px] font-bold flex items-center justify-center shrink-0 transition-colors ${
+                          isCompleted
+                            ? 'bg-emerald-600 dark:bg-emerald-500 text-white'
+                            : isActive
+                              ? 'bg-[#1246DF] dark:bg-[#05BCD1] text-white dark:text-slate-950'
+                              : 'bg-slate-200 dark:bg-[#1B253D] text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {isCompleted ? <Check className="w-3 h-3 stroke-[2.5]" /> : item.step}
+                      </span>
+                      <span className="text-[11px] sm:text-xs font-semibold truncate">
+                        {t(item.shortEn, item.shortAr)}
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ol>
+          </div>
         </div>
 
         {/* Form Body */}
-        <form onSubmit={handleSubmit} noValidate className="p-3.5 sm:p-6 overflow-y-auto space-y-4 sm:space-y-5">
-          {/* Prominent Restriction Warning Banner */}
-          {isRestricted && (
-            <div 
-              data-testid="booking-restricted-banner"
-              role="alert"
-              className="p-4 sm:p-5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 flex items-start gap-3.5"
-            >
-              <div className="p-2 rounded-lg bg-amber-100 dark:bg-amber-900/40 text-amber-600 dark:text-amber-300 shrink-0 mt-0.5">
-                <ShieldAlert className="w-5 h-5 sm:w-6 sm:h-6" />
-              </div>
-              <div className="flex-1 space-y-1 text-left rtl:text-right">
-                <h3 className="font-bold text-sm sm:text-base text-amber-900 dark:text-amber-200">
-                  {t('Booking Restricted', 'الحجز مقيد')}
-                </h3>
-                <p className="text-xs sm:text-sm text-amber-800 dark:text-amber-300/90 leading-relaxed font-medium">
+        <form onSubmit={handleSubmit} noValidate className="flex-1 flex flex-col min-h-0">
+          <div
+            ref={contentScrollRef}
+            className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 sm:py-6 space-y-5"
+          >
+            {/* Account Restriction Banner */}
+            {isRestricted && (
+              <div
+                role="alert"
+                className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs flex items-start gap-2.5"
+              >
+                <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                <p className="leading-relaxed font-medium">
                   {t(
                     'Your account is currently not allowed to organize games or book pitches. Please contact an administrator for assistance.',
                     'حسابك غير مصرح له حالياً بإنشاء مباريات أو حجز الملاعب. يرجى التواصل مع الإدارة للمساعدة.'
                   )}
                 </p>
               </div>
+            )}
+
+            {/* Hosting Limit Blocked Banner */}
+            {isHostingLimitBlocked && (
+              <div
+                role="alert"
+                className="p-3.5 rounded-xl bg-slate-100 dark:bg-[#0B1120] border border-slate-200 dark:border-[#22304E] text-slate-700 dark:text-slate-200 text-xs flex items-start gap-2.5"
+              >
+                <Clock className="w-4 h-4 shrink-0 mt-0.5 text-[#1246DF] dark:text-[#05BCD1]" />
+                <p className="leading-relaxed font-medium">
+                  {effectiveDailyLimitReached
+                    ? getDailyLimitReachedText(effectiveLanguage)
+                    : getCooldownCountdownText(effectiveCooldownRemainingMs, effectiveLanguage)}
+                </p>
+              </div>
+            )}
+
+            {/* Step Heading */}
+            <div>
+              <h3 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white tracking-tight">
+                {t(activeStepMeta.headingEn, activeStepMeta.headingAr)}
+              </h3>
+              <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
+                {t(activeStepMeta.subEn, activeStepMeta.subAr)}
+              </p>
             </div>
-          )}
 
-          {/* Section 1: Game Basics */}
-          <div className="rounded-2xl bg-white dark:bg-[#0D1629] border border-slate-200/80 dark:border-slate-800 shadow-xs overflow-hidden transition-all">
-            <button
-              type="button"
-              onClick={() => toggleSection('basics')}
-              aria-expanded={expandedSections.basics}
-              aria-controls="section-basics-content"
-              className="w-full flex items-center justify-between p-3.5 sm:p-4 text-left rtl:text-right hover:bg-slate-50/70 dark:hover:bg-[#131C31]/40 transition-colors cursor-pointer select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#3A60AA]"
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <span className="w-5 h-5 rounded-full bg-[#3A60AA]/10 dark:bg-[#B9C9E0]/15 text-[#3A60AA] dark:text-[#B9C9E0] text-[11px] font-bold flex items-center justify-center shrink-0">
-                  1
-                </span>
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800 dark:text-slate-200 truncate">
-                  {t('Game Basics', 'البيانات الأساسية')}
-                </h3>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <ChevronDown 
-                  className={`w-4 h-4 text-slate-400 dark:text-slate-500 transition-transform duration-200 ease-in-out ${
-                    expandedSections.basics ? 'rotate-180' : 'rotate-0'
-                  }`}
-                />
-              </div>
-            </button>
-
-            <div
-              id="section-basics-content"
-              role="region"
-              aria-label={t('Game Basics', 'البيانات الأساسية')}
-              className={`transition-all duration-200 ease-in-out ${
-                expandedSections.basics 
-                  ? 'max-h-[3000px] opacity-100 px-3.5 sm:px-4 pb-3.5 sm:pb-4 space-y-3.5 border-t border-slate-100 dark:border-slate-800/80 pt-3.5' 
-                  : 'max-h-0 opacity-0 px-3.5 sm:px-4 pb-0 overflow-hidden pointer-events-none'
-              }`}
-            >
-              {/* Game Title */}
-              <div>
-                <label htmlFor="game-form-title" className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
-                  {t('Game Name', 'اسم المباراة')} <span className="text-rose-500">*</span>
-                </label>
-                <input 
-                  id="game-form-title"
-                  type="text"
-                  required
-                  aria-invalid={Boolean(displayedErrors.title)}
-                  aria-describedby={displayedErrors.title ? 'game-form-error-title' : undefined}
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  placeholder={t('e.g. Friday Football Match', 'مثال: مباراة كرة قدم الجمعة')}
-                  className={`w-full bg-slate-50 dark:bg-[#0B1120] border rounded-xl px-4 py-2.5 text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none transition-colors ${
-                    displayedErrors.title
-                      ? 'border-rose-400 dark:border-rose-600 focus:border-rose-500'
-                      : 'border-slate-200 dark:border-[#22304E] focus:border-[#3A60AA] dark:focus:border-[#B9C9E0]'
-                  }`}
-                />
-                {displayedErrors.title && (
-                  <p id="game-form-error-title" role="alert" className="mt-1 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
-                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                    <span>{displayedErrors.title}</span>
-                  </p>
-                )}
-              </div>
-
-              {/* Sport & Skill Level */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            {/* ==============================================================
+                PAGE 1 — GAME BASICS
+               ============================================================== */}
+            {currentStep === 1 && (
+              <div data-testid="create-game-step-1" className="space-y-6">
                 <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <label htmlFor="game-form-sport" className="text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
-                      {t('Sport', 'الرياضة')} <span className="text-rose-500">*</span>
+                  <div className="flex items-center justify-between mb-2.5">
+                    <label className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
+                      {t('Choose a Sport', 'اختر الرياضة')} <span className="text-rose-500">*</span>
                     </label>
                     {lockedFields.sport && !isLinkedLi3ibBooking && (
                       <button
                         type="button"
                         onClick={() => setLockedFields(prev => ({ ...prev, sport: !prev.sport }))}
-                        className="text-[11px] text-[#3A60AA] dark:text-[#B9C9E0] hover:underline flex items-center gap-1 cursor-pointer"
+                        className="text-xs text-[#1246DF] dark:text-[#05BCD1] hover:underline flex items-center gap-1 cursor-pointer"
                       >
-                        <Unlock className="w-3 h-3" />
+                        <Unlock className="w-3.5 h-3.5" />
                         <span>{t('Unlock', 'تعديل')}</span>
                       </button>
                     )}
                   </div>
-                  <select
-                    id="game-form-sport"
-                    value={sport}
-                    required
-                    aria-invalid={Boolean(displayedErrors.sport)}
-                    aria-describedby={displayedErrors.sport ? 'game-form-error-sport' : undefined}
-                    disabled={isLinkedLi3ibBooking || lockedFields.sport}
-                    onChange={(e) => setSport(e.target.value as SportType | '')}
-                    className={`w-full border rounded-xl px-3.5 py-2.5 text-sm focus:outline-none transition-colors ${
-                      isLinkedLi3ibBooking || lockedFields.sport
-                        ? 'bg-slate-100 dark:bg-[#1B253D] border-slate-200 dark:border-[#22304E] text-slate-500 cursor-not-allowed select-none'
-                        : displayedErrors.sport
-                          ? 'bg-slate-50 dark:bg-[#0B1120] border-rose-400 dark:border-rose-600 focus:border-rose-500 text-slate-900 dark:text-white'
-                          : 'bg-slate-50 dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] focus:border-[#3A60AA] dark:focus:border-[#B9C9E0] text-slate-900 dark:text-white'
-                    }`}
+
+                  <div
+                    role="group"
+                    aria-label={t('Sport selection', 'اختيار الرياضة')}
+                    className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3"
                   >
-                    <option value="">{t('Select sport', 'اختر الرياضة')}</option>
-                    <option value="Football">{t('Football', 'كرة القدم')}</option>
-                    <option value="Padel">{t('Padel', 'بادل')}</option>
-                    <option value="Basketball">{t('Basketball', 'كرة السلة')}</option>
-                    <option value="Volleyball">{t('Volleyball', 'كرة الطائرة')}</option>
-                    <option value="Tennis">{t('Tennis', 'تنس')}</option>
-                    <option value="Badminton">{t('Badminton', 'ريشة طائرة')}</option>
-                    <option value="Other">{t('Other', 'أخرى')}</option>
-                  </select>
+                    {SPORT_OPTIONS.map((opt) => {
+                      const isSelected = sport === opt.value;
+                      const isDisabled = isLinkedLi3ibBooking || Boolean(lockedFields.sport);
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          disabled={isDisabled}
+                          aria-pressed={isSelected}
+                          data-testid={`sport-card-${opt.value.toLowerCase()}`}
+                          onClick={() => handleSelectSport(opt)}
+                          className={`relative flex flex-col items-center justify-center gap-2 min-h-[92px] sm:min-h-[104px] p-3.5 rounded-2xl border-2 text-center transition-all cursor-pointer select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#1246DF] dark:focus-visible:ring-[#05BCD1] ${
+                            isSelected
+                              ? 'border-[#1246DF] dark:border-[#05BCD1] bg-[#1246DF]/[0.06] dark:bg-[#05BCD1]/10 text-[#1246DF] dark:text-[#05BCD1] shadow-xs'
+                              : displayedErrors.sport
+                                ? 'border-rose-300 dark:border-rose-700 bg-white dark:bg-[#0B1120] text-slate-700 dark:text-slate-200 hover:border-[#1246DF]/50'
+                                : 'border-slate-200 dark:border-[#22304E] bg-white dark:bg-[#0B1120] text-slate-700 dark:text-slate-200 hover:border-slate-300 dark:hover:border-slate-600 hover:bg-slate-50/70 dark:hover:bg-[#1B253D]/40'
+                          } ${isDisabled ? 'opacity-65 cursor-not-allowed' : ''}`}
+                        >
+                          {isSelected && (
+                            <span className="absolute top-2.5 end-2.5 w-5 h-5 rounded-full bg-[#1246DF] dark:bg-[#05BCD1] text-white dark:text-slate-950 flex items-center justify-center">
+                              <Check className="w-3 h-3 stroke-[2.75]" />
+                            </span>
+                          )}
+                          <div
+                            className={`w-10 h-10 rounded-xl flex items-center justify-center transition-colors ${
+                              isSelected
+                                ? 'bg-[#1246DF] dark:bg-[#05BCD1] text-white dark:text-slate-950'
+                                : 'bg-slate-100 dark:bg-[#1B253D] text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            <SportIcon sport={opt.value} className="w-5 h-5" />
+                          </div>
+                          <span className="text-sm font-bold leading-tight">
+                            {t(opt.labelEn, opt.labelAr)}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
                   {displayedErrors.sport && (
-                    <p id="game-form-error-sport" role="alert" className="mt-1 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                    <p
+                      id="game-form-error-sport"
+                      role="alert"
+                      className="mt-2 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1.5"
+                    >
                       <AlertCircle className="w-3.5 h-3.5 shrink-0" />
                       <span>{displayedErrors.sport}</span>
                     </p>
                   )}
                 </div>
 
+                {/* Game Title */}
                 <div>
-                  <label htmlFor="game-form-skill-level" className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
-                    {t('Skill Level', 'المستوى الرياضي')} <span className="text-rose-500">*</span>
-                  </label>
-                  <select
-                    id="game-form-skill-level"
-                    value={skillLevel}
-                    required
-                    aria-invalid={Boolean(displayedErrors.skillLevel)}
-                    aria-describedby={displayedErrors.skillLevel ? 'game-form-error-skillLevel' : undefined}
-                    onChange={(e) => setSkillLevel(e.target.value as SkillLevel | '')}
-                    className={`w-full bg-slate-50 dark:bg-[#0B1120] border rounded-xl px-3.5 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-none transition-colors ${
-                      displayedErrors.skillLevel
-                        ? 'border-rose-400 dark:border-rose-600 focus:border-rose-500'
-                        : 'border-slate-200 dark:border-[#22304E] focus:border-[#3A60AA] dark:focus:border-[#B9C9E0]'
-                    }`}
+                  <label
+                    htmlFor="game-form-title"
+                    className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-2"
                   >
-                    <option value="">{t('Select skill level', 'اختر المستوى')}</option>
-                    <option value="Beginner">{t('Beginner', 'مبتدئ')}</option>
-                    <option value="Casual">{t('Casual', 'ودي / ترويحي')}</option>
-                    <option value="Intermediate">{t('Intermediate', 'متوسط')}</option>
-                    <option value="Advanced">{t('Advanced', 'متقدم')}</option>
-                    <option value="Competitive">{t('Competitive', 'تنافسي عالي')}</option>
-                    <option value="Any level">{t('Any level', 'جميع المستويات')}</option>
-                  </select>
-                  {displayedErrors.skillLevel && (
-                    <p id="game-form-error-skillLevel" role="alert" className="mt-1 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                    {t('Game Title', 'اسم المباراة')} <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    id="game-form-title"
+                    type="text"
+                    maxLength={150}
+                    required
+                    aria-invalid={Boolean(displayedErrors.title)}
+                    aria-describedby={displayedErrors.title ? 'game-form-error-title' : undefined}
+                    value={title}
+                    onChange={(e) => {
+                      setTitle(e.target.value);
+                      clearFieldError('title');
+                      setErrorMessage(null);
+                    }}
+                    placeholder={
+                      activeSportMeta
+                        ? t(activeSportMeta.placeholderEn, activeSportMeta.placeholderAr)
+                        : t('e.g. Friday Night 5v5 or Evening Padel', 'مثال: سداسيات الجمعة أو بادل مسائي')
+                    }
+                    className={`w-full min-h-[48px] bg-slate-50 dark:bg-[#0B1120] border rounded-xl px-4 py-3 text-sm font-medium text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none transition-colors ${
+                      displayedErrors.title
+                        ? 'border-rose-400 dark:border-rose-600 focus:border-rose-500'
+                        : 'border-slate-200 dark:border-[#22304E] focus:border-[#1246DF] dark:focus:border-[#05BCD1]'
+                    }`}
+                  />
+                  {displayedErrors.title && (
+                    <p
+                      id="game-form-error-title"
+                      role="alert"
+                      className="mt-1.5 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1.5"
+                    >
                       <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                      <span>{displayedErrors.skillLevel}</span>
+                      <span>{displayedErrors.title}</span>
                     </p>
                   )}
                 </div>
               </div>
+            )}
 
-              {/* Game Bio / Description (Moved into Game Basics) */}
-              <div>
-                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
-                  {t('Game Bio / Description', 'نبذة عن المباراة / رسالة المنظم')}
-                  <span className="sr-only">Description / Organizer Notes</span>
-                </label>
-                <textarea 
-                  rows={3}
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                  placeholder={t('Add notes for players, pitch rules, or directions...', 'أضف ملاحظات للاعبين أو إرشادات الوصول للملعب...')}
-                  className="w-full bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-[#22304E] focus:border-[#3A60AA] dark:focus:border-[#B9C9E0] rounded-xl p-3 text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none transition-colors"
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* Section 2: Date & Time */}
-          <div className="rounded-2xl bg-white dark:bg-[#0D1629] border border-slate-200/80 dark:border-slate-800 shadow-xs overflow-hidden transition-all">
-            <button
-              type="button"
-              onClick={() => toggleSection('datetime')}
-              aria-expanded={expandedSections.datetime}
-              aria-controls="section-datetime-content"
-              className="w-full flex items-center justify-between p-3.5 sm:p-4 text-left rtl:text-right hover:bg-slate-50/70 dark:hover:bg-[#131C31]/40 transition-colors cursor-pointer select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#3A60AA]"
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <span className="w-5 h-5 rounded-full bg-[#3A60AA]/10 dark:bg-[#B9C9E0]/15 text-[#3A60AA] dark:text-[#B9C9E0] text-[11px] font-bold flex items-center justify-center shrink-0">
-                  2
-                </span>
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800 dark:text-slate-200 truncate">
-                  {t('Date & Time', 'التاريخ والتوقيت')}
-                </h3>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <ChevronDown 
-                  className={`w-4 h-4 text-slate-400 dark:text-slate-500 transition-transform duration-200 ease-in-out ${
-                    expandedSections.datetime ? 'rotate-180' : 'rotate-0'
-                  }`}
-                />
-              </div>
-            </button>
-
-            <div
-              id="section-datetime-content"
-              role="region"
-              aria-label={t('Date & Time', 'التاريخ والتوقيت')}
-              className={`transition-all duration-200 ease-in-out ${
-                expandedSections.datetime 
-                  ? 'max-h-[3000px] opacity-100 px-3.5 sm:px-4 pb-3.5 sm:pb-4 space-y-3.5 border-t border-slate-100 dark:border-slate-800/80 pt-3.5' 
-                  : 'max-h-0 opacity-0 px-3.5 sm:px-4 pb-0 overflow-hidden pointer-events-none'
-              }`}
-            >
-              {/* Compact Date & Time Grid */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {/* Date Selector */}
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label htmlFor="game-form-date" className="text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
-                      {t('Date', 'التاريخ')} <span className="text-rose-500">*</span>
-                    </label>
+            {/* ==============================================================
+                PAGE 2 — DATE, TIME AND DURATION
+               ============================================================== */}
+            {currentStep === 2 && (
+              <div data-testid="create-game-step-2" className="space-y-6">
+                {isDateTimeLocked && (
+                  <div className="p-3 rounded-xl bg-slate-100 dark:bg-[#0B1120] border border-slate-200 dark:border-[#22304E] flex items-center gap-2.5 text-xs text-slate-700 dark:text-slate-300">
+                    <Lock className="w-4 h-4 shrink-0 text-[#1246DF] dark:text-[#05BCD1]" />
+                    <span>
+                      {t(
+                        'Date and time are locked to match your attached booking confirmation.',
+                        'التاريخ والوقت مقفلان لتطابق تأكيد الحجز المرفق.'
+                      )}
+                    </span>
                   </div>
+                )}
 
-                  <div 
-                    onClick={() => {
-                      if (!isDateTimeLocked) {
-                        try { dateInputRef.current?.showPicker(); } catch { dateInputRef.current?.focus(); }
-                      }
-                    }}
-                    className={`h-11 flex items-center justify-between gap-2 px-3 rounded-xl border transition-colors ${
-                      isDateTimeLocked
-                        ? 'bg-slate-100 dark:bg-[#1B253D] border-slate-200 dark:border-[#22304E] text-slate-500 cursor-not-allowed select-none'
-                        : displayedErrors.date
-                          ? 'bg-slate-50 dark:bg-[#0B1120] border-rose-400 dark:border-rose-600 focus-within:border-rose-500 cursor-pointer'
-                          : 'bg-slate-50 dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] hover:border-[#3A60AA] focus-within:border-[#3A60AA] cursor-pointer'
-                    }`}
-                  >
-                    <input 
-                      id="game-form-date"
-                      ref={dateInputRef}
-                      type="date"
-                      required
-                      aria-invalid={Boolean(displayedErrors.date)}
-                      aria-describedby={displayedErrors.date ? 'game-form-error-date' : undefined}
-                      value={date}
-                      disabled={isDateTimeLocked}
-                      onChange={(e) => {
-                        if (isDateTimeLocked) return;
-                        setDate(e.target.value);
-                      }}
-                      className={`flex-1 bg-transparent text-sm font-semibold text-slate-900 dark:text-white focus:outline-none appearance-none [&::-webkit-calendar-picker-indicator]:hidden [&::-webkit-inner-spin-button]:hidden ${
-                        isDateTimeLocked ? 'cursor-not-allowed' : 'cursor-pointer'
-                      }`}
-                    />
-                    <button
-                      type="button"
-                      disabled={isDateTimeLocked}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (!isDateTimeLocked) {
-                          try { dateInputRef.current?.showPicker(); } catch { dateInputRef.current?.focus(); }
-                        }
-                      }}
-                      className={`w-11 h-11 -mr-2 rtl:-mr-0 rtl:-ml-2 flex items-center justify-center rounded-lg bg-white dark:bg-[#131C31] text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-[#22304E] shrink-0 transition-colors ${
-                        isDateTimeLocked ? 'cursor-not-allowed opacity-60' : 'hover:bg-[#EEF3F9] dark:hover:bg-[#142578] cursor-pointer'
-                      }`}
-                      aria-label={t('Open date picker', 'فتح روزنامة التاريخ')}
+                {/* Standard Calendar Date Picker (No Today/Tomorrow/This weekend shortcuts) */}
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="game-form-date"
+                      className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300"
                     >
-                      <Calendar className="w-4 h-4 text-[#3A60AA] dark:text-[#B9C9E0]" />
-                    </button>
+                      {t('Game Date', 'تاريخ المباراة')} <span className="text-rose-500">*</span>
+                    </label>
+                    {date && (
+                      <span
+                        data-testid="selected-date-readout"
+                        className="text-xs font-semibold text-[#1246DF] dark:text-[#05BCD1]"
+                      >
+                        {formatReadableDate(date, effectiveLanguage)}
+                      </span>
+                    )}
                   </div>
+
+                  <CalendarDatePicker
+                    value={date}
+                    minDate={isEditingGame ? undefined : todayStr}
+                    disabled={isDateTimeLocked}
+                    language={effectiveLanguage}
+                    onChange={(nextDate) => {
+                      if (isDateTimeLocked) return;
+                      setDate(nextDate);
+                      clearFieldError('date');
+                      setErrorMessage(null);
+                    }}
+                  />
+
+                  {/* Accessible hidden/compact native date input kept synchronized for keyboard/assistive users */}
+                  <input
+                    id="game-form-date"
+                    type="date"
+                    min={isEditingGame ? undefined : todayStr}
+                    disabled={isDateTimeLocked}
+                    aria-label={t('Game Date', 'تاريخ المباراة')}
+                    value={date}
+                    onChange={(e) => {
+                      if (isDateTimeLocked) return;
+                      setDate(e.target.value);
+                      clearFieldError('date');
+                      setErrorMessage(null);
+                    }}
+                    className="sr-only"
+                  />
+
                   {displayedErrors.date && (
-                    <p id="game-form-error-date" role="alert" className="mt-1 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                    <p
+                      id="game-form-error-date"
+                      role="alert"
+                      className="text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1.5"
+                    >
                       <AlertCircle className="w-3.5 h-3.5 shrink-0" />
                       <span>{displayedErrors.date}</span>
                     </p>
                   )}
                 </div>
 
-                {/* Side-by-side Start & End Times */}
-                <div className="grid grid-cols-2 gap-2.5">
-                  {/* Start Time */}
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <label className="text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
-                        {t('Start Time', 'البداية')} <span className="text-rose-500">*</span>
+                {/* Independent Start Time & End Time Selection (No Duration UI) */}
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {/* Start Time */}
+                    <div>
+                      <label
+                        htmlFor="game-form-start-time"
+                        className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-2"
+                      >
+                        {t('Start Time', 'وقت البداية')} <span className="text-rose-500">*</span>
                       </label>
-                    </div>
-
-                    <div 
-                      onClick={() => {
-                        if (!isDateTimeLocked) {
-                          setActiveTimePicker('start');
-                        }
-                      }}
-                      className={`h-11 flex items-center justify-between gap-1.5 px-3 rounded-xl border transition-colors ${
-                        isDateTimeLocked
-                          ? 'bg-slate-100 dark:bg-[#1B253D] border-slate-200 dark:border-[#22304E] text-slate-500 cursor-not-allowed select-none'
-                          : displayedErrors.startTime
-                            ? 'bg-slate-50 dark:bg-[#0B1120] border-rose-400 dark:border-rose-600 focus-within:border-rose-500 cursor-pointer'
-                            : 'bg-slate-50 dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] hover:border-[#3A60AA] focus-within:border-[#3A60AA] cursor-pointer'
-                      }`}
-                    >
-                      <div className="flex flex-col min-w-0 flex-1">
-                        <span className={`text-xs sm:text-sm truncate ${
-                          startTime
-                            ? 'font-bold text-slate-900 dark:text-white'
-                            : 'font-medium text-slate-400 dark:text-slate-500'
-                        }`}>
-                          {startTime ? formatTime12Hour(startTime, language) : t('Select start time', 'اختر وقت البدء')}
-                        </span>
-                        {!isDateTimeLocked && (
-                          <span className="text-[10px] text-slate-400 dark:text-slate-500 font-normal truncate">
-                            {t('Tap to change time', 'انقر لتغيير الوقت')}
-                          </span>
-                        )}
-                        <input 
-                          id="game-form-start-time"
-                          ref={startTimeInputRef}
-                          type="time"
-                          required
-                          value={startTime}
-                          readOnly
-                          disabled={isDateTimeLocked}
-                          tabIndex={-1}
-                          className="sr-only pointer-events-none [&::-webkit-calendar-picker-indicator]:hidden"
-                        />
-                      </div>
                       <button
+                        id="game-form-start-time"
+                        data-testid="start-time-picker-btn"
                         type="button"
                         disabled={isDateTimeLocked}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (!isDateTimeLocked) {
-                            setActiveTimePicker('start');
-                          }
+                        onClick={() => {
+                          if (!isDateTimeLocked) setActiveTimePicker('start');
                         }}
-                        className={`w-11 h-11 -mr-2 rtl:-mr-0 rtl:-ml-2 flex items-center justify-center rounded-lg bg-white dark:bg-[#131C31] text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-[#22304E] shrink-0 transition-colors ${
-                          isDateTimeLocked ? 'cursor-not-allowed opacity-60' : 'hover:bg-[#EEF3F9] dark:hover:bg-[#142578] cursor-pointer'
+                        aria-invalid={Boolean(displayedErrors.startTime)}
+                        aria-describedby={displayedErrors.startTime ? 'game-form-error-startTime' : undefined}
+                        className={`w-full min-h-[52px] px-4 py-3 rounded-xl border flex items-center justify-between gap-2 text-sm font-bold transition-colors ${
+                          isDateTimeLocked
+                            ? 'bg-slate-100 dark:bg-[#1B253D] border-slate-200 dark:border-[#22304E] text-slate-500 cursor-not-allowed'
+                            : displayedErrors.startTime
+                              ? 'bg-slate-50 dark:bg-[#0B1120] border-rose-400 dark:border-rose-600 text-slate-900 dark:text-white cursor-pointer'
+                              : 'bg-slate-50 dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] text-slate-900 dark:text-white hover:border-[#1246DF] dark:hover:border-[#05BCD1] cursor-pointer'
                         }`}
-                        aria-label={t('Open start time picker', 'فتح وقت البداية')}
                       >
-                        <Clock className="w-4 h-4 text-[#3A60AA] dark:text-[#B9C9E0]" />
-                      </button>
-                    </div>
-                    {displayedErrors.startTime && (
-                      <p id="game-form-error-startTime" role="alert" className="mt-1 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
-                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                        <span>{displayedErrors.startTime}</span>
-                      </p>
-                    )}
-                  </div>
-
-                  {/* End Time */}
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <label className="text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
-                        {t('End Time', 'النهاية')} <span className="text-rose-500">*</span>
-                      </label>
-                    </div>
-
-                    <div 
-                      onClick={() => {
-                        if (!isDateTimeLocked) {
-                          setActiveTimePicker('end');
-                        }
-                      }}
-                      className={`h-11 flex items-center justify-between gap-1.5 px-3 rounded-xl border transition-colors ${
-                        isDateTimeLocked
-                          ? 'bg-slate-100 dark:bg-[#1B253D] border-slate-200 dark:border-[#22304E] text-slate-500 cursor-not-allowed select-none'
-                          : displayedErrors.endTime
-                            ? 'bg-slate-50 dark:bg-[#0B1120] border-rose-400 dark:border-rose-600 focus-within:border-rose-500 cursor-pointer'
-                            : 'bg-slate-50 dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] hover:border-[#3A60AA] focus-within:border-[#3A60AA] cursor-pointer'
-                      }`}
-                    >
-                      <div className="flex flex-col min-w-0 flex-1">
-                        <span className={`text-xs sm:text-sm truncate ${
-                          endTime
-                            ? 'font-bold text-slate-900 dark:text-white'
-                            : 'font-medium text-slate-400 dark:text-slate-500'
-                        }`}>
-                          {endTime ? formatTime12Hour(endTime, language) : t('Select end time', 'اختر وقت النهاية')}
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          <Clock className="w-4 h-4 text-[#1246DF] dark:text-[#05BCD1] shrink-0" />
+                          <span data-testid="selected-start-time" className="truncate">
+                            {startTime
+                              ? formatTime12Hour(startTime, language)
+                              : t('Select start time', 'اختر وقت البداية')}
+                          </span>
                         </span>
                         {!isDateTimeLocked && (
-                          <span className="text-[10px] text-slate-400 dark:text-slate-500 font-normal truncate">
-                            {t('Tap to change time', 'انقر لتغيير الوقت')}
+                          <span className="text-xs font-semibold text-[#1246DF] dark:text-[#05BCD1] shrink-0">
+                            {t('Change', 'تغيير')}
                           </span>
                         )}
-                        <input 
-                          id="game-form-end-time"
-                          ref={endTimeInputRef}
-                          type="time"
-                          required
-                          value={endTime}
-                          readOnly
-                          disabled={isDateTimeLocked}
-                          tabIndex={-1}
-                          className="sr-only pointer-events-none [&::-webkit-calendar-picker-indicator]:hidden"
-                        />
-                      </div>
+                      </button>
+                      {displayedErrors.startTime && (
+                        <p
+                          id="game-form-error-startTime"
+                          role="alert"
+                          className="mt-1.5 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1.5"
+                        >
+                          <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                          <span>{displayedErrors.startTime}</span>
+                        </p>
+                      )}
+                    </div>
+
+                    {/* End Time */}
+                    <div>
+                      <label
+                        htmlFor="game-form-end-time"
+                        className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-2"
+                      >
+                        {t('End Time', 'وقت النهاية')} <span className="text-rose-500">*</span>
+                      </label>
                       <button
+                        id="game-form-end-time"
+                        data-testid="end-time-picker-btn"
                         type="button"
                         disabled={isDateTimeLocked}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (!isDateTimeLocked) {
-                            setActiveTimePicker('end');
-                          }
+                        onClick={() => {
+                          if (!isDateTimeLocked) setActiveTimePicker('end');
                         }}
-                        className={`w-11 h-11 -mr-2 rtl:-mr-0 rtl:-ml-2 flex items-center justify-center rounded-lg bg-white dark:bg-[#131C31] text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-[#22304E] shrink-0 transition-colors ${
-                          isDateTimeLocked ? 'cursor-not-allowed opacity-60' : 'hover:bg-[#EEF3F9] dark:hover:bg-[#142578] cursor-pointer'
+                        aria-invalid={Boolean(displayedErrors.endTime)}
+                        aria-describedby={displayedErrors.endTime ? 'game-form-error-endTime' : undefined}
+                        className={`w-full min-h-[52px] px-4 py-3 rounded-xl border flex items-center justify-between gap-2 text-sm font-bold transition-colors ${
+                          isDateTimeLocked
+                            ? 'bg-slate-100 dark:bg-[#1B253D] border-slate-200 dark:border-[#22304E] text-slate-500 cursor-not-allowed'
+                            : displayedErrors.endTime
+                              ? 'bg-slate-50 dark:bg-[#0B1120] border-rose-400 dark:border-rose-600 text-slate-900 dark:text-white cursor-pointer'
+                              : 'bg-slate-50 dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] text-slate-900 dark:text-white hover:border-[#1246DF] dark:hover:border-[#05BCD1] cursor-pointer'
                         }`}
-                        aria-label={t('Open end time picker', 'فتح وقت النهاية')}
                       >
-                        <Clock className="w-4 h-4 text-[#3A60AA] dark:text-[#B9C9E0]" />
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          <Clock className="w-4 h-4 text-[#1246DF] dark:text-[#05BCD1] shrink-0" />
+                          <span data-testid="selected-end-time" className="truncate">
+                            {endTime
+                              ? formatTime12Hour(endTime, language)
+                              : t('Select end time', 'اختر وقت النهاية')}
+                          </span>
+                        </span>
+                        {!isDateTimeLocked && (
+                          <span className="text-xs font-semibold text-[#1246DF] dark:text-[#05BCD1] shrink-0">
+                            {t('Change', 'تغيير')}
+                          </span>
+                        )}
                       </button>
+                      {displayedErrors.endTime && (
+                        <p
+                          id="game-form-error-endTime"
+                          role="alert"
+                          className="mt-1.5 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1.5"
+                        >
+                          <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                          <span>{displayedErrors.endTime}</span>
+                        </p>
+                      )}
                     </div>
-                    {displayedErrors.endTime && (
-                      <p id="game-form-error-endTime" role="alert" className="mt-1 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
-                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                        <span>{displayedErrors.endTime}</span>
-                      </p>
-                    )}
                   </div>
-                </div>
-              </div>
-            </div>
-          </div>
 
-          {/* Section 3: Location */}
-          <div className="rounded-2xl bg-white dark:bg-[#0D1629] border border-slate-200/80 dark:border-slate-800 shadow-xs overflow-hidden transition-all">
-            <button
-              type="button"
-              onClick={() => toggleSection('location')}
-              aria-expanded={expandedSections.location}
-              aria-controls="section-location-content"
-              className="w-full flex items-center justify-between p-3.5 sm:p-4 text-left rtl:text-right hover:bg-slate-50/70 dark:hover:bg-[#131C31]/40 transition-colors cursor-pointer select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#3A60AA]"
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <span className="w-5 h-5 rounded-full bg-[#3A60AA]/10 dark:bg-[#B9C9E0]/15 text-[#3A60AA] dark:text-[#B9C9E0] text-[11px] font-bold flex items-center justify-center shrink-0">
-                  3
-                </span>
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800 dark:text-slate-200 truncate">
-                  {t('Location & Area', 'الموقع والمنطقة')}
-                </h3>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <ChevronDown 
-                  className={`w-4 h-4 text-slate-400 dark:text-slate-500 transition-transform duration-200 ease-in-out ${
-                    expandedSections.location ? 'rotate-180' : 'rotate-0'
-                  }`}
-                />
-              </div>
-            </button>
-
-            <div
-              id="section-location-content"
-              role="region"
-              aria-label={t('Location & Area', 'الموقع والمنطقة')}
-              className={`transition-all duration-200 ease-in-out ${
-                expandedSections.location 
-                  ? 'max-h-[3000px] opacity-100 px-3.5 sm:px-4 pb-3.5 sm:pb-4 space-y-3.5 border-t border-slate-100 dark:border-slate-800/80 pt-3.5' 
-                  : 'max-h-0 opacity-0 px-3.5 sm:px-4 pb-0 overflow-hidden pointer-events-none'
-              }`}
-            >
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label htmlFor="game-form-court-name" className="text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
-                    {t('Court / Venue', 'اسم الملعب / المرفق')} <span className="text-rose-500">*</span>
-                  </label>
-                  {lockedFields.courtName && !isLinkedLi3ibBooking && (
-                    <button
-                      type="button"
-                      onClick={() => setLockedFields(prev => ({ ...prev, courtName: !prev.courtName }))}
-                      className="text-[11px] text-[#3A60AA] dark:text-[#B9C9E0] hover:underline flex items-center gap-1 cursor-pointer"
+                  {/* Overnight Next-Day Indicator */}
+                  {isOvernightSelection && (
+                    <div
+                      data-testid="overnight-indicator"
+                      className="px-3.5 py-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-amber-800 dark:text-amber-200 text-xs font-medium flex items-center gap-2"
                     >
-                      <Unlock className="w-3 h-3" />
-                      <span>{t('Unlock', 'تعديل')}</span>
-                    </button>
+                      <Clock className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                      <span>
+                        {t(
+                          'This game continues past midnight and ends the next day.',
+                          'هذه المباراة تستمر بعد منتصف الليل وتنتهي في اليوم التالي.'
+                        )}
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Selected Date & Times Summary (No duration calculated or shown) */}
+                  {date && startTime && endTime && !displayedErrors.endTime && (
+                    <div
+                      data-testid="selected-schedule-summary"
+                      className="p-3.5 rounded-xl bg-[#1246DF]/[0.05] dark:bg-[#05BCD1]/10 border border-[#1246DF]/20 dark:border-[#05BCD1]/25 text-xs text-slate-700 dark:text-slate-200 flex items-center gap-2 flex-wrap"
+                    >
+                      <Calendar className="w-4 h-4 text-[#1246DF] dark:text-[#05BCD1] shrink-0" />
+                      <span className="font-bold text-slate-900 dark:text-white">
+                        {formatReadableDate(date, effectiveLanguage)}
+                      </span>
+                      <span className="text-slate-400">·</span>
+                      <span className="font-semibold text-slate-900 dark:text-white">
+                        {formatTimeRange12Hour(startTime, endTime, language)}
+                      </span>
+                    </div>
                   )}
                 </div>
-                <input 
-                  id="game-form-court-name"
-                  type="text"
-                  required
-                  aria-invalid={Boolean(displayedErrors.courtName)}
-                  aria-describedby={displayedErrors.courtName ? 'game-form-error-courtName' : undefined}
-                  disabled={isLinkedLi3ibBooking || lockedFields.courtName}
-                  value={courtName}
-                  onChange={(e) => setCourtName(e.target.value)}
-                  placeholder={t('e.g. Mishref Youth Center Stadium', 'مثال: مركز شباب مشرف')}
-                  className={`w-full border rounded-xl px-4 py-2.5 text-sm focus:outline-none transition-colors ${
-                    isLinkedLi3ibBooking || lockedFields.courtName
-                      ? 'bg-slate-100 dark:bg-[#1B253D] border-slate-200 dark:border-[#22304E] text-slate-500 cursor-not-allowed select-none'
-                      : displayedErrors.courtName
-                        ? 'bg-slate-50 dark:bg-[#0B1120] border-rose-400 dark:border-rose-600 focus:border-rose-500 text-slate-900 dark:text-white'
-                        : 'bg-slate-50 dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] text-slate-900 dark:text-white focus:border-[#3A60AA] dark:focus:border-[#B9C9E0]'
-                  }`}
-                />
-                {displayedErrors.courtName && (
-                  <p id="game-form-error-courtName" role="alert" className="mt-1 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
-                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                    <span>{displayedErrors.courtName}</span>
-                  </p>
-                )}
               </div>
+            )}
 
-              {/* Interactive Google Map Location Picker */}
-              <MapLocationPicker
-                value={
-                  mapLocation
-                    ? {
-                        coordinates: mapLocation.coordinates,
-                        latitude: mapLocation.latitude,
-                        longitude: mapLocation.longitude,
-                        area: mapLocation.area,
-                        address: address,
-                        locationLabel: mapLocation.locationLabel
-                      }
-                    : null
-                }
-                onChange={(newLoc) => {
-                  if (!isLinkedLi3ibBooking) {
-                    setMapLocation(newLoc);
-                    setArea(newLoc.area as KuwaitArea);
-                  }
-                }}
-                isLocked={isLinkedLi3ibBooking}
-                venueName={courtName}
-                error={displayedErrors.mapLocation}
-              />
-
-              {/* Street Address / Landmark (Optional, starts empty for new games) */}
-              <div>
-                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
-                  {t('Address / Landmark', 'العنوان والمعلم')}
-                </label>
-                <input 
-                  id="game-form-address"
-                  type="text"
-                  disabled={isLinkedLi3ibBooking}
-                  value={address}
-                  onChange={(e) => setAddress(e.target.value)}
-                  placeholder={t('e.g. Block 6, Oasis Road (Optional)', 'مثال: قطعة 6، شارع الواحة (اختياري)')}
-                  className={`w-full border rounded-xl px-4 py-2.5 text-sm focus:outline-none transition-colors ${
-                    isLinkedLi3ibBooking
-                      ? 'bg-slate-100 dark:bg-[#1B253D] border-slate-200 dark:border-[#22304E] text-slate-400 cursor-not-allowed select-none'
-                      : 'bg-slate-50 dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] text-slate-900 dark:text-white focus:border-[#3A60AA] dark:focus:border-[#B9C9E0]'
-                  }`}
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* Section 4: Players & Preferences */}
-          <div className="rounded-2xl bg-white dark:bg-[#0D1629] border border-slate-200/80 dark:border-slate-800 shadow-xs overflow-hidden transition-all">
-            <button
-              type="button"
-              onClick={() => toggleSection('players')}
-              aria-expanded={expandedSections.players}
-              aria-controls="section-players-content"
-              className="w-full flex items-center justify-between p-3.5 sm:p-4 text-left rtl:text-right hover:bg-slate-50/70 dark:hover:bg-[#131C31]/40 transition-colors cursor-pointer select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#3A60AA]"
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <span className="w-5 h-5 rounded-full bg-[#3A60AA]/10 dark:bg-[#B9C9E0]/15 text-[#3A60AA] dark:text-[#B9C9E0] text-[11px] font-bold flex items-center justify-center shrink-0">
-                  4
-                </span>
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800 dark:text-slate-200 truncate">
-                  {t('Players & Preferences', 'اللاعبون والتفضيلات')}
-                </h3>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <ChevronDown 
-                  className={`w-4 h-4 text-slate-400 dark:text-slate-500 transition-transform duration-200 ease-in-out ${
-                    expandedSections.players ? 'rotate-180' : 'rotate-0'
-                  }`}
-                />
-              </div>
-            </button>
-
-            <div
-              id="section-players-content"
-              role="region"
-              aria-label={t('Players & Preferences', 'اللاعبون والتفضيلات')}
-              className={`transition-all duration-200 ease-in-out ${
-                expandedSections.players 
-                  ? 'max-h-[3000px] opacity-100 px-3.5 sm:px-4 pb-3.5 sm:pb-4 space-y-3.5 border-t border-slate-100 dark:border-slate-800/80 pt-3.5' 
-                  : 'max-h-0 opacity-0 px-3.5 sm:px-4 pb-0 overflow-hidden pointer-events-none'
-              }`}
-            >
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-                {/* Max Players */}
-                <div>
-                  <label htmlFor="game-form-max-players" className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
-                    {t('Max Players', 'العدد الأقصى للاعبين')} <span className="text-rose-500">*</span>
-                  </label>
-                  <input 
-                    id="game-form-max-players"
-                    type="number"
-                    min="2"
-                    max="30"
-                    required
-                    aria-invalid={Boolean(displayedErrors.maxPlayers)}
-                    aria-describedby={displayedErrors.maxPlayers ? 'game-form-error-maxPlayers' : undefined}
-                    value={maxPlayers}
-                    placeholder={t('Select players (2-30)', 'اختر العدد (2-30)')}
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      if (raw === '') {
-                        setMaxPlayers('');
+            {/* ==============================================================
+                PAGE 3 — LOCATION (Google Maps Search Required)
+               ============================================================== */}
+            {currentStep === 3 && (
+              <div data-testid="create-game-step-3" className="space-y-4">
+                <div data-testid="specific-location-section" className="space-y-4">
+                  <MapLocationPicker
+                    value={mapLocation}
+                    isLocked={isLinkedLi3ibBooking}
+                    venueName={courtName}
+                    requireSearchSelection={!isLinkedLi3ibBooking}
+                    hasSelectedVenue={hasSelectedVenueFromSearch}
+                    selectedVenueName={courtName}
+                    selectedVenueAddress={address}
+                    error={displayedErrors.mapLocation || displayedErrors.courtName}
+                    onClearVenue={() => {
+                      if (isLinkedLi3ibBooking) return;
+                      setHasSelectedVenueFromSearch(false);
+                      setSelectedVenuePlaceId(null);
+                      setMapLocation(null);
+                      setCourtName('');
+                      setAddress('');
+                      setArea('');
+                    }}
+                    onChange={(val) => {
+                      if (val.source === 'search') {
+                        const resolvedVenueName = (val.placeName || val.locationLabel || '').trim();
+                        const resolvedVenueAddress = (val.placeAddress || val.locationLabel || '').trim();
+                        setMapLocation(val);
+                        setHasSelectedVenueFromSearch(Boolean(resolvedVenueName));
+                        setSelectedVenuePlaceId(val.placeId || null);
+                        setCourtName(resolvedVenueName);
+                        setAddress(resolvedVenueAddress);
+                        if (val.area) {
+                          setArea(val.area as KuwaitArea);
+                        }
+                        clearFieldError('mapLocation');
+                        clearFieldError('courtName');
+                        setErrorMessage(null);
                       } else {
-                        const parsed = parseInt(raw, 10);
-                        setMaxPlayers(Number.isNaN(parsed) ? '' : parsed);
+                        // A map pin alone cannot satisfy the location requirement before a search result is selected
+                        if (!hasSelectedVenueFromSearch && !isLinkedLi3ibBooking) {
+                          const reqMsg = t(
+                            'Please search for and select a venue from the search bar first before adjusting the pin.',
+                            'يرجى البحث عن ملعب واختياره من شريط البحث أولاً قبل تعديل الدبوس على الخريطة.'
+                          );
+                          setFieldErrors(prev => ({ ...prev, mapLocation: reqMsg }));
+                          return;
+                        }
+                        // Fine-tune pin position while preserving the selected venue name & address
+                        setMapLocation({
+                          ...val,
+                          placeId: selectedVenuePlaceId || val.placeId,
+                          placeName: courtName || val.placeName,
+                          placeAddress: address || val.placeAddress
+                        });
+                        if (val.area) {
+                          setArea(val.area as KuwaitArea);
+                        }
+                        clearFieldError('mapLocation');
+                        setErrorMessage(null);
                       }
                     }}
-                    className={`w-full bg-slate-50 dark:bg-[#0B1120] border rounded-xl px-3.5 py-2.5 text-sm font-bold text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none ${
-                      displayedErrors.maxPlayers
-                        ? 'border-rose-400 dark:border-rose-600 focus:border-rose-500'
-                        : 'border-slate-200 dark:border-[#22304E] focus:border-[#3A60AA] dark:focus:border-[#B9C9E0]'
-                    }`}
                   />
+
+                  {/* Selected Venue Card OR Required Search Prompt */}
+                  {hasValidSelectedVenue ? (
+                    <div
+                      data-testid="selected-venue-card"
+                      className="p-4 rounded-2xl bg-emerald-50/70 dark:bg-emerald-950/25 border border-emerald-200 dark:border-emerald-800/60 flex items-start justify-between gap-3"
+                    >
+                      <div className="flex items-start gap-3 min-w-0">
+                        <div className="w-9 h-9 rounded-xl bg-emerald-600 dark:bg-emerald-500 text-white dark:text-slate-950 flex items-center justify-center shrink-0 mt-0.5">
+                          <MapPin className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-300 block">
+                            {t('Selected Venue', 'الملعب المحدد')}
+                          </span>
+                          <p
+                            data-testid="selected-venue-name"
+                            className="text-sm font-bold text-slate-900 dark:text-white mt-0.5 break-words"
+                          >
+                            {courtName}
+                          </p>
+                          <p
+                            data-testid="selected-venue-address"
+                            className="text-xs text-slate-600 dark:text-slate-300 mt-0.5 break-words"
+                          >
+                            {address || mapLocation?.locationLabel || getKuwaitAreaLabel(resolvedSummaryArea as any, language)}
+                          </p>
+                          {!isLinkedLi3ibBooking && (
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5">
+                              {t(
+                                'You can click or drag the pin on the map to fine-tune the exact entrance or court.',
+                                'يمكنك النقر على الخريطة أو سحب الدبوس لتعديل الموقع الدقيق للملعب.'
+                              )}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      {!isLinkedLi3ibBooking && (
+                        <button
+                          type="button"
+                          data-testid="clear-selected-venue-btn"
+                          onClick={() => {
+                            setHasSelectedVenueFromSearch(false);
+                            setSelectedVenuePlaceId(null);
+                            setMapLocation(null);
+                            setCourtName('');
+                            setAddress('');
+                            setArea('');
+                          }}
+                          className="text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 px-2.5 py-1.5 rounded-lg hover:bg-white/80 dark:hover:bg-[#131C31] transition-colors shrink-0 cursor-pointer"
+                        >
+                          {t('Change', 'تغيير')}
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div
+                      data-testid="venue-search-required-prompt"
+                      className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-[#22304E] text-xs text-slate-600 dark:text-slate-300 flex items-start gap-2.5"
+                    >
+                      <Info className="w-4 h-4 shrink-0 mt-0.5 text-[#1246DF] dark:text-[#05BCD1]" />
+                      <p className="leading-relaxed">
+                        {t(
+                          'Search for a specific venue using the Google Maps search bar above and select a result to continue. Dropping a pin alone will not unlock the Next button.',
+                          'ابحث عن ملعب محدد باستخدام شريط بحث خرائط جوجل أعلاه واختر نتيجة للمتابعة. وضع دبوس على الخريطة وحده لا يكفي للمتابعة.'
+                        )}
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                {/* Court Type (Outdoor / Indoor) */}
+                <div>
+                  <span className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-1.5">
+                    {t('Court Type', 'نوع الملعب')}
+                  </span>
+                  <div className="flex min-h-[44px] max-w-xs rounded-xl bg-slate-100 dark:bg-[#0B1120] p-1 border border-slate-200 dark:border-[#22304E]">
+                    <button
+                      type="button"
+                      onClick={() => setIsIndoor(false)}
+                      className={`flex-1 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+                        !isIndoor
+                          ? 'bg-[#1246DF] dark:bg-[#05BCD1] text-white dark:text-slate-950 font-bold'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      {t('Outdoor', 'خارجي')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsIndoor(true)}
+                      className={`flex-1 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+                        isIndoor
+                          ? 'bg-[#1246DF] dark:bg-[#05BCD1] text-white dark:text-slate-950 font-bold'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      {t('Indoor', 'داخلي')}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* ==============================================================
+                PAGE 4 — PLAYERS AND PREFERENCES (FINAL PAGE)
+               ============================================================== */}
+            {currentStep === 4 && (
+              <div data-testid="create-game-step-4" className="space-y-6">
+                {/* Number of Players */}
+                <div className="space-y-2.5">
+                  <label
+                    htmlFor="game-form-max-players"
+                    className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300"
+                  >
+                    {t('Number of Players', 'عدد اللاعبين')} <span className="text-rose-500">*</span>
+                  </label>
+
+                  <div className="flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      aria-label={t('Decrease players', 'تقليل عدد اللاعبين')}
+                      onClick={() => {
+                        const current = numericMaxPlayers || 2;
+                        const next = Math.max(2, current - 1);
+                        setMaxPlayers(next);
+                        setHasManuallyEditedPlayers(true);
+                        clearFieldError('maxPlayers');
+                      }}
+                      className="w-11 h-11 rounded-xl border border-slate-200 dark:border-[#22304E] bg-slate-50 dark:bg-[#0B1120] hover:bg-slate-100 dark:hover:bg-[#1B253D] text-slate-700 dark:text-slate-200 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                    >
+                      <Minus className="w-4 h-4" />
+                    </button>
+
+                    <input
+                      id="game-form-max-players"
+                      type="number"
+                      min={2}
+                      max={30}
+                      required
+                      aria-invalid={Boolean(displayedErrors.maxPlayers)}
+                      aria-describedby={displayedErrors.maxPlayers ? 'game-form-error-maxPlayers' : undefined}
+                      value={maxPlayers}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setHasManuallyEditedPlayers(true);
+                        clearFieldError('maxPlayers');
+                        if (raw === '') {
+                          setMaxPlayers('');
+                        } else {
+                          const parsed = parseInt(raw, 10);
+                          setMaxPlayers(Number.isNaN(parsed) ? '' : parsed);
+                        }
+                      }}
+                      className={`w-24 min-h-[44px] text-center bg-slate-50 dark:bg-[#0B1120] border rounded-xl px-3 py-2 text-base font-bold text-slate-900 dark:text-white focus:outline-none ${
+                        displayedErrors.maxPlayers
+                          ? 'border-rose-400 dark:border-rose-600'
+                          : 'border-slate-200 dark:border-[#22304E] focus:border-[#1246DF] dark:focus:border-[#05BCD1]'
+                      }`}
+                    />
+
+                    <button
+                      type="button"
+                      aria-label={t('Increase players', 'زيادة عدد اللاعبين')}
+                      onClick={() => {
+                        const current = numericMaxPlayers || 2;
+                        const next = Math.min(30, current + 1);
+                        setMaxPlayers(next);
+                        setHasManuallyEditedPlayers(true);
+                        clearFieldError('maxPlayers');
+                      }}
+                      className="w-11 h-11 rounded-xl border border-slate-200 dark:border-[#22304E] bg-slate-50 dark:bg-[#0B1120] hover:bg-slate-100 dark:hover:bg-[#1B253D] text-slate-700 dark:text-slate-200 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                    >
+                      <Plus className="w-4 h-4" />
+                    </button>
+
+                    <div className="flex flex-wrap items-center gap-1.5 flex-1">
+                      {currentPlayerPresets.map((count) => {
+                        const isSelected = numericMaxPlayers === count;
+                        return (
+                          <button
+                            key={count}
+                            type="button"
+                            onClick={() => {
+                              setMaxPlayers(count);
+                              setHasManuallyEditedPlayers(true);
+                              clearFieldError('maxPlayers');
+                            }}
+                            className={`min-w-[40px] h-9 px-2.5 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+                              isSelected
+                                ? 'bg-[#1246DF]/10 dark:bg-[#05BCD1]/15 border-[#1246DF] dark:border-[#05BCD1] text-[#1246DF] dark:text-[#05BCD1] font-bold'
+                                : 'bg-white dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] text-slate-600 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-600'
+                            }`}
+                          >
+                            {count}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
                   {displayedErrors.maxPlayers && (
-                    <p id="game-form-error-maxPlayers" role="alert" className="mt-1 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                    <p
+                      id="game-form-error-maxPlayers"
+                      role="alert"
+                      className="text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1.5"
+                    >
                       <AlertCircle className="w-3.5 h-3.5 shrink-0" />
                       <span>{displayedErrors.maxPlayers}</span>
                     </p>
                   )}
                 </div>
 
-                {/* Gender Preference */}
+                {/* Skill Level */}
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
-                    {t('Gender Preference', 'الجنس')}
+                  <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-2">
+                    {t('Skill Level', 'مستوى اللعب')} <span className="text-rose-500">*</span>
                   </label>
-                  <div className="flex rounded-xl bg-slate-100 dark:bg-[#0B1120] p-1 border border-slate-200 dark:border-[#22304E]">
-                    {(['Everyone', 'Men', 'Women'] as GenderPreference[]).map(g => (
-                      <button
-                        key={g}
-                        type="button"
-                        onClick={() => setGender(g)}
-                        className={`flex-1 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
-                          gender === g ? 'bg-[#3A60AA] text-white font-bold' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                        }`}
-                      >
-                        {g === 'Everyone' ? t('Everyone', 'الجميع') : g === 'Men' ? t('Men', 'رجال') : t('Women', 'نساء')}
-                      </button>
-                    ))}
+                  <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+                    {SKILL_LEVEL_OPTIONS.map((opt) => {
+                      const isSelected = skillLevel === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          aria-pressed={isSelected}
+                          onClick={() => {
+                            setSkillLevel(opt.value);
+                            clearFieldError('skillLevel');
+                          }}
+                          className={`min-h-[40px] px-2.5 py-2 rounded-xl border text-xs font-semibold transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'bg-[#1246DF] dark:bg-[#05BCD1] border-[#1246DF] dark:border-[#05BCD1] text-white dark:text-slate-950 font-bold'
+                              : 'bg-white dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-600'
+                          }`}
+                        >
+                          {t(opt.labelEn, opt.labelAr)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {displayedErrors.skillLevel && (
+                    <p
+                      id="game-form-error-skillLevel"
+                      role="alert"
+                      className="mt-1.5 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1.5"
+                    >
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{displayedErrors.skillLevel}</span>
+                    </p>
+                  )}
+                </div>
+
+                {/* Gender Preference & Visibility */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-2">
+                      {t('Gender Preference', 'تفضيل الجنس')}
+                    </label>
+                    <div className="flex min-h-[44px] rounded-xl bg-slate-100 dark:bg-[#0B1120] p-1 border border-slate-200 dark:border-[#22304E]">
+                      {(['Everyone', 'Men', 'Women'] as GenderPreference[]).map(g => (
+                        <button
+                          key={g}
+                          type="button"
+                          onClick={() => setGender(g)}
+                          className={`flex-1 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+                            gender === g
+                              ? 'bg-[#1246DF] dark:bg-[#05BCD1] text-white dark:text-slate-950 font-bold'
+                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          {genderLabel(g)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-2">
+                      {t('Visibility', 'خصوصية المباراة')}
+                    </label>
+                    <div className="flex min-h-[44px] rounded-xl bg-slate-100 dark:bg-[#0B1120] p-1 border border-slate-200 dark:border-[#22304E]">
+                      {(['Public', 'Private', 'Invite only'] as GameVisibility[]).map(v => (
+                        <button
+                          key={v}
+                          type="button"
+                          onClick={() => setVisibility(v)}
+                          className={`flex-1 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+                            visibility === v
+                              ? 'bg-[#1246DF] dark:bg-[#05BCD1] text-white dark:text-slate-950 font-bold'
+                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          {v === 'Public' ? t('Public', 'عام') : v === 'Private' ? t('Private', 'خاص') : t('Invite', 'دعوات')}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
 
-                {/* Game Visibility */}
+                {/* Additional Notes (Optional) */}
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
-                    {t('Game Visibility', 'نوع النشر')}
-                  </label>
-                  <div className="flex rounded-xl bg-slate-100 dark:bg-[#0B1120] p-1 border border-slate-200 dark:border-[#22304E]">
-                    {(['Public', 'Private', 'Invite only'] as GameVisibility[]).map(v => (
-                      <button
-                        key={v}
-                        type="button"
-                        onClick={() => setVisibility(v)}
-                        className={`flex-1 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
-                          visibility === v ? 'bg-[#3A60AA] text-white font-bold' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                        }`}
-                      >
-                        {v === 'Public' ? t('Public', 'عام') : v === 'Private' ? t('Private', 'خاص') : t('Invite', 'دعوات')}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              {/* Quick Invite Friends Checklist */}
-              <div>
-                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-2">
-                  {t('Quick Invite Friends (Optional)', 'دعوة سريعة للأصدقاء (اختياري)')}
-                </label>
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                  {players.filter(p => p.id !== currentUser.id).slice(0, 6).map(friend => {
-                    const isSelected = selectedFriendIds.includes(friend.id);
-                    return (
-                      <div
-                        key={friend.id}
-                        onClick={() => toggleFriend(friend.id)}
-                        className={`flex items-center gap-2 p-2 rounded-xl border cursor-pointer transition-colors ${
-                          isSelected 
-                            ? 'bg-[#EEF3F9] dark:bg-[#142578]/60 border-[#3A60AA] dark:border-[#B9C9E0] text-slate-900 dark:text-white' 
-                            : 'bg-white dark:bg-[#131C31] border-slate-200 dark:border-[#22304E] text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-600'
-                        }`}
-                      >
-                        <img 
-                          src={friend.avatar} 
-                          alt={friend.name}
-                          className="w-7 h-7 rounded-full object-cover shrink-0"
-                        />
-                        <div className="min-w-0 flex-1">
-                          <p className="text-xs font-bold text-slate-900 dark:text-white truncate">{friend.name.split(' ')[0]}</p>
-                          <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate">{getKuwaitAreaLabel(friend.area as any, language)}</p>
-                        </div>
-                        {isSelected && <Check className="w-3.5 h-3.5 text-[#3A60AA] dark:text-[#B9C9E0] shrink-0" />}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Section 5: Booking Confirmation (Collapsed by Default) */}
-          <div className="rounded-2xl bg-white dark:bg-[#0D1629] border border-slate-200/80 dark:border-slate-800 shadow-xs overflow-hidden transition-all">
-            <button
-              type="button"
-              onClick={() => toggleSection('booking')}
-              aria-expanded={expandedSections.booking}
-              aria-controls="section-booking-content"
-              className="w-full flex items-center justify-between p-3.5 sm:p-4 text-left rtl:text-right hover:bg-slate-50/70 dark:hover:bg-[#131C31]/40 transition-colors cursor-pointer select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#3A60AA]"
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <span className="w-5 h-5 rounded-full bg-[#3A60AA]/10 dark:bg-[#B9C9E0]/15 text-[#3A60AA] dark:text-[#B9C9E0] text-[11px] font-bold flex items-center justify-center shrink-0">
-                  5
-                </span>
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800 dark:text-slate-200 truncate">
-                  {t('Booking Confirmation', 'تأكيد الحجز')}
-                  <span className="sr-only">Booking &amp; Cost Sharing (Optional)</span>
-                </h3>
-              </div>
-              <div className="flex items-center gap-2.5 shrink-0">
-                <span className={`text-[11px] font-medium px-2 py-0.5 rounded-full transition-colors ${
-                  hasAttachedConfirmedBooking
-                    ? 'bg-emerald-100 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
-                    : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-200/60 dark:border-slate-700'
-                }`}>
-                  {hasAttachedConfirmedBooking ? t('Added', 'مُضاف') : t('Not added', 'لم يُضف')}
-                </span>
-                <ChevronDown 
-                  className={`w-4 h-4 text-slate-400 dark:text-slate-500 transition-transform duration-200 ease-in-out ${
-                    expandedSections.booking ? 'rotate-180' : 'rotate-0'
-                  }`}
-                />
-              </div>
-            </button>
-
-            <div
-              id="section-booking-content"
-              role="region"
-              aria-label={t('Booking Confirmation', 'تأكيد الحجز')}
-              className={`transition-all duration-200 ease-in-out ${
-                expandedSections.booking 
-                  ? 'max-h-[3000px] opacity-100 px-3.5 sm:px-4 pb-3.5 sm:pb-4 space-y-3.5 border-t border-slate-100 dark:border-slate-800/80 pt-3.5' 
-                  : 'max-h-0 opacity-0 px-3.5 sm:px-4 pb-0 overflow-hidden pointer-events-none'
-              }`}
-            >
-              {/* Universal Booking Upload Box */}
-              <div className="p-3.5 sm:p-4 rounded-xl border border-[#B9C9E0] dark:border-[#1F3590] bg-[#EEF3F9]/60 dark:bg-[#06135B]/40 transition-colors">
-                <div className="flex items-center justify-between mb-1.5">
-                  <div className="flex items-center gap-2">
-                    <FileText className="w-4 h-4 text-[#3A60AA] dark:text-[#B9C9E0]" />
-                    <h4 className="text-xs sm:text-sm font-bold text-[#06135B] dark:text-white">
-                      {t('Upload Your Booking', 'ارفع تأكيد حجزك')}
-                    </h4>
-                    <span className="text-[10px] uppercase font-semibold text-slate-500 dark:text-[#B9C9E0]/80 bg-white/70 dark:bg-[#06135B]/70 px-1.5 py-0.5 rounded border border-[#B9C9E0]/40 dark:border-[#1F3590]/60">
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label
+                      htmlFor="game-form-description"
+                      className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300"
+                    >
+                      {t('Additional Notes', 'ملاحظات إضافية')}
+                    </label>
+                    <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500">
                       {t('Optional', 'اختياري')}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => setShowUploadInfoModal(true)}
-                      aria-label={t('How booking upload works', 'كيف يعمل رفع الحجز')}
-                      title={t('How booking upload works', 'كيف يعمل رفع الحجز')}
-                      className="p-1 rounded-full text-slate-400 hover:text-[#3A60AA] dark:hover:text-[#B9C9E0] transition-colors focus:outline-none cursor-pointer"
-                    >
-                      <Info className="w-3.5 h-3.5" />
-                    </button>
                   </div>
+                  <textarea
+                    id="game-form-description"
+                    rows={2}
+                    value={description}
+                    onChange={(e) => setDescription(e.target.value)}
+                    placeholder={t('Bring dark and light shirts, arrive 10 mins early...', 'أحضر قميص فاتح وغامق، الحضور قبل 10 دقائق...')}
+                    className="w-full bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-[#22304E] rounded-xl px-3.5 py-2.5 text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-[#1246DF] dark:focus:border-[#05BCD1] resize-none"
+                  />
                 </div>
 
-                <p className="text-[11px] text-slate-600 dark:text-[#B9C9E0]/80 mb-3 leading-relaxed">
-                  {t(
-                    'Upload a booking receipt or confirmation from Li3ib, Playtomic, or any venue to automatically fill match details.',
-                    'ارفع إيصال أو لقطة شاشة لحجزك من Li3ib أو Playtomic أو أي ملعب لتعبئة تفاصيل المباراة تلقائياً.'
-                  )}
-                </p>
-
-                {/* Hidden file input supporting JPG, JPEG, PNG, WebP, PDF */}
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp,application/pdf"
-                  className="hidden"
-                  data-testid="booking-file-input"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) handleFileSelect(file);
-                  }}
-                />
-
-                {/* Upload Zone / Button */}
-                {!uploadedFile && !previewUrl && !isExtracting && (
-                  <div
-                    onClick={() => fileInputRef.current?.click()}
-                    onDragOver={(e) => e.preventDefault()}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      const file = e.dataTransfer.files?.[0];
-                      if (file) handleFileSelect(file);
-                    }}
-                    role="button"
-                    tabIndex={0}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') fileInputRef.current?.click();
-                    }}
-                    className="border-2 border-dashed border-[#B9C9E0] dark:border-[#1F3590] hover:border-[#3A60AA] dark:hover:border-[#B9C9E0] rounded-xl p-3.5 sm:p-4 text-center cursor-pointer bg-white/60 dark:bg-[#06135B]/60 transition-colors"
-                  >
-                    <Upload className="w-5 h-5 sm:w-6 sm:h-6 text-[#3A60AA] dark:text-[#B9C9E0] mx-auto mb-1.5" />
-                    <p className="text-xs font-bold text-[#06135B] dark:text-white mb-0.5">
-                      {t('Click or drag booking confirmation here', 'انقر أو اسحب تأكيد الحجز هنا')}
-                    </p>
-                    <p className="text-[10px] text-slate-500 dark:text-[#B9C9E0]/70">
-                      {t('JPG, PNG, WebP or PDF (Max 10MB)', 'JPG, PNG, WebP أو PDF (الحد الأقصى 10 ميجابايت)')}
-                    </p>
-                  </div>
-                )}
-
-                {/* Extraction Progress State */}
-                {isExtracting && (
-                  <div className="flex items-center gap-3 p-3.5 rounded-xl bg-white/90 dark:bg-[#06135B]/90 border border-[#B9C9E0] dark:border-[#1F3590]">
-                    <Loader2 className="w-5 h-5 text-[#3A60AA] dark:text-[#B9C9E0] animate-spin shrink-0" />
-                    <div className="flex-1 min-w-0">
-                      <p className="text-xs font-bold text-[#06135B] dark:text-white truncate">
-                        {t('Extracting booking details with AI...', 'جارٍ استخراج تفاصيل الحجز بالذكاء الاصطناعي...')}
-                      </p>
-                      <p className="text-[11px] text-slate-500 dark:text-[#B9C9E0]/80 truncate">
-                        {uploadedFile?.name}
-                      </p>
-                    </div>
-                  </div>
-                )}
-
-                {/* Uploaded Confirmation Preview & Controls */}
-                {(uploadedFile || previewUrl) && !isExtracting && (
-                  <div className="p-3 rounded-xl bg-white dark:bg-[#06135B] border border-[#B9C9E0] dark:border-[#1F3590] flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      {previewUrl ? (
-                        <img
-                          src={previewUrl}
-                          alt="Booking Confirmation Preview"
-                          className="w-10 h-10 object-cover rounded-lg border border-[#B9C9E0] dark:border-[#1F3590] shrink-0"
-                        />
-                      ) : (
-                        <div className="w-10 h-10 rounded-lg bg-[#EEF3F9] dark:bg-[#142578] text-[#3A60AA] dark:text-[#B9C9E0] flex items-center justify-center shrink-0">
-                          <File className="w-5 h-5" />
-                        </div>
-                      )}
-                      <div className="min-w-0">
-                        <p className="text-xs font-bold text-[#06135B] dark:text-white truncate">
-                          {uploadedFile?.name || t('Booking Confirmation', 'مستند الحجز')}
-                        </p>
-                        <p className="text-[11px] text-slate-500 dark:text-[#B9C9E0]/80">
-                          {confirmedBookingData 
-                            ? (
-                              <span className="text-emerald-600 dark:text-emerald-400 font-medium flex items-center gap-1">
-                                <Check className="w-3 h-3" />
-                                {t('Details verified and applied', 'تم التحقق والتطبيق')}
-                              </span>
-                            )
-                            : t('Ready to review', 'جاهز للمراجعة')}
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {extractedData && (
-                        <button
-                          type="button"
-                          onClick={() => setShowReviewDialog(true)}
-                          className="px-2.5 py-1 text-xs font-bold rounded-lg bg-[#3A60AA] text-white hover:bg-[#2E4D8A] transition-colors cursor-pointer"
-                        >
-                          {t('Review', 'مراجعة')}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={handleReplaceBooking}
-                        title={t('Replace Booking', 'استبدال الحجز')}
-                        className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-[#EEF3F9] dark:hover:bg-[#142578] border border-transparent hover:border-[#B9C9E0] transition-colors cursor-pointer"
-                      >
-                        <RefreshCw className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleRemoveBooking}
-                        title={t('Remove Booking', 'إزالة الحجز')}
-                        className="p-2 rounded-lg text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-transparent hover:border-rose-300 transition-colors cursor-pointer"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {/* Error Message if extraction failed */}
-                {extractionError && (
-                  <div className="mt-2.5 text-xs text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 p-2.5 rounded-lg flex items-start gap-2">
-                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
-                    <span className="flex-1">{extractionError}</span>
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Section 6: Cost Sharing (Collapsed by Default) */}
-          <div className="rounded-2xl bg-white dark:bg-[#0D1629] border border-slate-200/80 dark:border-slate-800 shadow-xs overflow-hidden transition-all">
-            <button
-              type="button"
-              onClick={() => toggleSection('costSharing')}
-              aria-expanded={expandedSections.costSharing}
-              aria-controls="section-cost-sharing-content"
-              className="w-full flex items-center justify-between p-3.5 sm:p-4 text-left rtl:text-right hover:bg-slate-50/70 dark:hover:bg-[#131C31]/40 transition-colors cursor-pointer select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#3A60AA]"
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <span className="w-5 h-5 rounded-full bg-[#3A60AA]/10 dark:bg-[#B9C9E0]/15 text-[#3A60AA] dark:text-[#B9C9E0] text-[11px] font-bold flex items-center justify-center shrink-0">
-                  6
-                </span>
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800 dark:text-slate-200 truncate">
-                  {t('Cost Sharing', 'تقاسم التكلفة')}
-                </h3>
-              </div>
-              <div className="flex items-center gap-2.5 shrink-0">
-                <span className={`text-[11px] font-medium px-2 py-0.5 rounded-full transition-colors ${
-                  costSharingEnabled
-                    ? 'bg-emerald-100 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
-                    : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-200/60 dark:border-slate-700'
-                }`}>
-                  {costSharingEnabled ? t('On', 'مفعّل') : t('Off', 'معطل')}
-                </span>
-                <ChevronDown 
-                  className={`w-4 h-4 text-slate-400 dark:text-slate-500 transition-transform duration-200 ease-in-out ${
-                    expandedSections.costSharing ? 'rotate-180' : 'rotate-0'
-                  }`}
-                />
-              </div>
-            </button>
-
-            <div
-              id="section-cost-sharing-content"
-              role="region"
-              aria-label={t('Cost Sharing', 'تقاسم التكلفة')}
-              className={`transition-all duration-200 ease-in-out ${
-                expandedSections.costSharing 
-                  ? 'max-h-[3000px] opacity-100 px-3.5 sm:px-4 pb-3.5 sm:pb-4 space-y-3.5 border-t border-slate-100 dark:border-slate-800/80 pt-3.5' 
-                  : 'max-h-0 opacity-0 px-3.5 sm:px-4 pb-0 overflow-hidden pointer-events-none'
-              }`}
-            >
-              {/* Court Cost & Cost Sharing Box */}
-              <div className="p-3.5 sm:p-4 rounded-xl bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-[#22304E] space-y-4">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <Calculator className="w-4 h-4 text-[#3A60AA] dark:text-[#B9C9E0]" />
-                    <h4 className="text-xs font-bold uppercase tracking-wider text-slate-800 dark:text-slate-200">
-                      {t('Court Cost & Estimates', 'تكلفة الملعب والتقديرات')}
-                    </h4>
-                  </div>
-                </div>
-
-                {/* Confirmed Venue Cost Banner or Manual Cost Notice */}
-                {confirmedVenueCostKWD !== undefined ? (
-                  <div
-                    data-testid="confirmed-venue-cost-banner"
-                    className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/80 flex items-center justify-between gap-2 text-xs"
-                  >
-                    <div className="flex items-center gap-1.5 text-emerald-800 dark:text-emerald-200 font-semibold">
-                      <ShieldCheck className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                      <span>
-                        {t('Confirmed Venue Cost (Max Limit):', 'تكلفة الملعب المؤكدة (الحد الأقصى):')}
+                {/* Quick Invite Friends (Optional) */}
+                {inviteCandidates.length > 0 && (
+                  <div>
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
+                        {t('Quick Invite Friends', 'دعوة سريعة للأصدقاء')}
+                      </span>
+                      <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500">
+                        {t('Optional', 'اختياري')}
                       </span>
                     </div>
-                    <span className="font-bold text-emerald-900 dark:text-emerald-100 shrink-0">
-                      {confirmedVenueCostKWD.toFixed(3)} {t('KWD', 'د.ك')}
-                    </span>
-                  </div>
-                ) : (
-                  <div
-                    data-testid="no-confirmed-venue-cost-notice"
-                    className="p-2.5 rounded-xl bg-slate-100 dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E] flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300"
-                  >
-                    <Info className="w-3.5 h-3.5 shrink-0 text-[#3A60AA] dark:text-[#B9C9E0]" />
-                    <span>
-                      {t(
-                        'No confirmed venue cost available. Enter the agreed total court cost if splitting with players.',
-                        'لا توجد تكلفة ملعب مؤكدة متاحة. أدخل التكلفة المتفق عليها إذا أردت تقاسمها مع اللاعبين.'
-                      )}
-                    </span>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                      {inviteCandidates.map(friend => {
+                        const isSelected = selectedFriendIds.includes(friend.id);
+                        return (
+                          <button
+                            key={friend.id}
+                            type="button"
+                            onClick={() => toggleFriend(friend.id)}
+                            className={`flex items-center gap-2 p-2 rounded-xl border text-start cursor-pointer transition-colors ${
+                              isSelected
+                                ? 'bg-[#1246DF]/[0.06] dark:bg-[#05BCD1]/10 border-[#1246DF] dark:border-[#05BCD1] text-slate-900 dark:text-white'
+                                : 'bg-white dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-600'
+                            }`}
+                          >
+                            <img
+                              src={friend.avatar}
+                              alt={friend.name}
+                              className="w-7 h-7 rounded-full object-cover shrink-0"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <p className="text-xs font-bold text-slate-900 dark:text-white truncate">{friend.name.split(' ')[0]}</p>
+                              <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                                {getKuwaitAreaLabel(friend.area as any, language)}
+                              </p>
+                            </div>
+                            {isSelected && <Check className="w-3.5 h-3.5 text-[#1246DF] dark:text-[#05BCD1] shrink-0" />}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 )}
 
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label htmlFor="game-form-total-cost" className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
-                      {t('Total Court Cost (KWD)', 'إجمالي تكلفة الملعب (د.ك)')}
-                    </label>
-                    {lockedFields.totalCourtCostKWD && !isLinkedLi3ibBooking && (
-                      <button
-                        type="button"
-                        onClick={() => setLockedFields(prev => ({ ...prev, totalCourtCostKWD: !prev.totalCourtCostKWD }))}
-                        className="text-[11px] text-[#3A60AA] dark:text-[#B9C9E0] hover:underline flex items-center gap-1 cursor-pointer"
-                      >
-                        <Unlock className="w-3 h-3" />
-                        <span>{t('Unlock', 'تعديل')}</span>
-                      </button>
-                    )}
-                  </div>
-                  <input 
-                    id="game-form-total-cost"
-                    type="number"
-                    step="0.500"
-                    min="0"
-                    aria-invalid={Boolean(displayedErrors.totalCourtCostKWD)}
-                    aria-describedby={displayedErrors.totalCourtCostKWD ? 'game-form-error-totalCourtCostKWD' : undefined}
-                    disabled={isLinkedLi3ibBooking || lockedFields.totalCourtCostKWD}
-                    value={totalCourtCostKWD}
-                    placeholder="0.000"
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      if (raw === '') {
-                        setTotalCourtCostKWD('');
-                      } else {
-                        const parsed = parseFloat(raw);
-                        setTotalCourtCostKWD(Number.isNaN(parsed) ? '' : parsed);
-                      }
-                    }}
-                    className={`w-full rounded-xl px-3 py-2 text-sm font-bold focus:outline-none ${
-                      isLinkedLi3ibBooking || lockedFields.totalCourtCostKWD
-                        ? 'bg-slate-100 dark:bg-[#1B253D] border border-slate-200 dark:border-[#22304E] text-slate-500 cursor-not-allowed select-none'
-                        : displayedErrors.totalCourtCostKWD
-                          ? 'bg-white dark:bg-[#131C31] border border-rose-400 dark:border-rose-600 text-slate-900 dark:text-white focus:border-rose-500'
-                          : 'bg-white dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E] text-slate-900 dark:text-white focus:outline-none focus:border-[#3A60AA] dark:focus:border-[#B9C9E0]'
-                    }`}
-                  />
-                  {displayedErrors.totalCourtCostKWD && (
-                    <p id="game-form-error-totalCourtCostKWD" role="alert" className="mt-1.5 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
-                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                      <span>{displayedErrors.totalCourtCostKWD}</span>
-                    </p>
-                  )}
-                </div>
-
-                {/* Split the cost with players Toggle */}
-                <div className="pt-3 border-t border-slate-200 dark:border-[#22304E]">
-                  <div className="flex items-center justify-between">
-                    <div className="space-y-0.5">
-                      <div className="flex items-center gap-2">
-                        <DollarSign className="w-4 h-4 text-[#3A60AA] dark:text-[#B9C9E0]" />
-                        <span className="text-xs font-bold text-slate-900 dark:text-white">
-                          {t('Split the cost with players', 'تقاسم التكلفة مع اللاعبين')}
-                        </span>
+                {/* ==========================================================
+                    OPTIONAL COLLAPSIBLE DROPDOWNS (Collapsed by default)
+                   ========================================================== */}
+                <div className="space-y-3 pt-1">
+                  {/* Collapsible #1: Share booking */}
+                  <div className="rounded-2xl border border-slate-200 dark:border-[#22304E] bg-slate-50/70 dark:bg-[#0B1120] overflow-hidden">
+                    <button
+                      type="button"
+                      data-testid="toggle-share-booking"
+                      aria-expanded={shareBookingOpen}
+                      aria-controls="share-booking-panel"
+                      onClick={() => setShareBookingOpen(prev => !prev)}
+                      className="w-full min-h-[54px] flex items-center justify-between gap-3 px-4 py-3.5 text-start hover:bg-slate-100/70 dark:hover:bg-[#131C31]/70 transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-8 h-8 rounded-lg bg-white dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E] text-[#1246DF] dark:text-[#05BCD1] flex items-center justify-center shrink-0">
+                          <FileText className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="text-sm font-bold text-slate-900 dark:text-white">
+                              {t('Share booking', 'مشاركة تأكيد الحجز')}
+                            </span>
+                            <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500">
+                              {t('Optional', 'اختياري')}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            {hasAttachedConfirmedBooking
+                              ? t('Booking confirmation attached', 'تم إرفاق تأكيد الحجز')
+                              : t('Upload a court receipt or confirmation screenshot', 'ارفع إيصال أو لقطة شاشة لتأكيد الحجز')}
+                          </p>
+                        </div>
                       </div>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                        {t(
-                          'When OFF, no payment method is required or shown. When ON, select how players pay.',
-                          'عند الإيقاف، لا تطلب طريقة دفع من اللاعبين. عند التفعيل، اختر طريقة الدفع للمنظم.'
-                        )}
-                      </p>
-                    </div>
-                    <label className="relative inline-flex items-center cursor-pointer select-none">
-                      <input 
-                        type="checkbox"
-                        checked={costSharingEnabled}
-                        onChange={(e) => setCostSharingEnabled(e.target.checked)}
-                        className="sr-only peer"
-                        aria-label="Split the cost with players"
+                      <ChevronDown
+                        className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-200 ${
+                          shareBookingOpen ? 'rotate-180' : 'rotate-0'
+                        }`}
                       />
-                      <div className="w-11 h-6 bg-slate-300 dark:bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] rtl:after:left-auto rtl:after:right-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-[#3A60AA]"></div>
-                    </label>
-                  </div>
+                    </button>
 
-                  {/* When ON: Require host to select one or more methods */}
-                  {costSharingEnabled && (
-                    <div className="space-y-3 pt-3 mt-3 border-t border-slate-200 dark:border-[#22304E]">
-                      <div className="flex items-center justify-between">
-                        <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
-                          {t('Select Cost-Sharing Method (Required)', 'اختر طريقة تقاسم التكلفة (مطلوبة)')}
-                        </label>
-                        <span className="text-[10px] text-slate-500 dark:text-slate-400">
-                          {t('Choose any combination', 'اختر طريقة أو أكثر')}
-                        </span>
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                        {/* Cash */}
-                        <div
-                          onClick={() => toggleCostSharingMethod('cash')}
-                          className={`p-3 rounded-xl border text-start transition-colors cursor-pointer select-none flex flex-col justify-between ${
-                            selectedCostSharingMethods.includes('cash')
-                              ? 'bg-[#EEF3F9] dark:bg-[#0D1C68] border-[#3A60AA] dark:border-[#B9C9E0] text-[#06135B] dark:text-white'
-                              : 'bg-white dark:bg-[#131C31] border-slate-200 dark:border-[#22304E] text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-600'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between mb-1">
-                            <span className="font-bold text-xs flex items-center gap-1.5">
-                              {t('Cash', 'نقداً')}
-                            </span>
-                            <input
-                              type="checkbox"
-                              checked={selectedCostSharingMethods.includes('cash')}
-                              onChange={() => {}}
-                              aria-label="Cash"
-                              className="w-4 h-4 rounded border-slate-300 dark:border-slate-600 text-[#3A60AA] pointer-events-none"
-                            />
-                          </div>
-                          <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-snug">
-                            {t('Players pay the host outside La3ib.', 'يدفع اللاعبون للمنظم نقداً خارج تطبيق لعيب.')}
-                          </p>
-                        </div>
-
-                        {/* WAMD */}
-                        <div
-                          onClick={() => toggleCostSharingMethod('wamd')}
-                          className={`p-3 rounded-xl border text-start transition-colors cursor-pointer select-none flex flex-col justify-between ${
-                            selectedCostSharingMethods.includes('wamd')
-                              ? 'bg-[#EEF3F9] dark:bg-[#0D1C68] border-[#3A60AA] dark:border-[#B9C9E0] text-[#06135B] dark:text-white'
-                              : 'bg-white dark:bg-[#131C31] border-slate-200 dark:border-[#22304E] text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-600'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between mb-1">
-                            <span className="font-bold text-xs flex items-center gap-1.5">
-                              {t('WAMD', 'ومض')}
-                            </span>
-                            <input
-                              type="checkbox"
-                              checked={selectedCostSharingMethods.includes('wamd')}
-                              onChange={() => {}}
-                              aria-label="WAMD"
-                              className="w-4 h-4 rounded border-slate-300 dark:border-slate-600 text-[#3A60AA] pointer-events-none"
-                            />
-                          </div>
-                          <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-snug">
-                            {t('Players pay the host using WAMD outside La3ib.', 'يدفع اللاعبون للمنظم عبر ومض خارج تطبيق لعيب.')}
-                          </p>
-                        </div>
-
-                        {/* Request Link */}
-                        <div
-                          onClick={() => toggleCostSharingMethod('request_link')}
-                          className={`p-3 rounded-xl border text-start transition-colors cursor-pointer select-none flex flex-col justify-between ${
-                            selectedCostSharingMethods.includes('request_link')
-                              ? 'bg-[#EEF3F9] dark:bg-[#0D1C68] border-[#3A60AA] dark:border-[#B9C9E0] text-[#06135B] dark:text-white'
-                              : 'bg-white dark:bg-[#131C31] border-slate-200 dark:border-[#22304E] text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-600'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between mb-1">
-                            <span className="font-bold text-xs flex items-center gap-1.5">
-                              {t('Request Link', 'طلب رابط دفع')}
-                            </span>
-                            <input
-                              type="checkbox"
-                              checked={selectedCostSharingMethods.includes('request_link')}
-                              onChange={() => {}}
-                              aria-label="Request Link"
-                              className="w-4 h-4 rounded border-slate-300 dark:border-slate-600 text-[#3A60AA] pointer-events-none"
-                            />
-                          </div>
-                          <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-snug">
-                            {t('Participants can request a payment link from the host.', 'يمكن للمشاركين طلب رابط دفع من المنظم.')}
-                          </p>
-                        </div>
-                      </div>
-
-                      {/* WAMD Phone Number Input: Shown when WAMD is selected */}
-                      {selectedCostSharingMethods.includes('wamd') && (
-                        <div className="p-3 bg-white dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E] rounded-xl space-y-1.5">
-                          <div className="flex items-center justify-between">
-                            <label 
-                              htmlFor="wamd-phone-number-input"
-                              className="block text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5"
-                            >
-                              {t('WAMD Phone Number', 'رقم هاتف ومض')}
-                              <span className="text-rose-500 font-bold">*</span>
-                            </label>
-                            <span className="text-[10px] text-slate-500 dark:text-slate-400 font-medium">
-                              {t('Kuwait mobile (8 digits)', 'رقم كويتي (8 أرقام)')}
-                            </span>
-                          </div>
-                          <input
-                            id="game-form-wamd-phone"
-                            type="tel"
-                            aria-invalid={Boolean(displayedErrors.wamdPhoneNumber)}
-                            aria-describedby={displayedErrors.wamdPhoneNumber ? 'game-form-error-wamdPhoneNumber' : undefined}
-                            value={wamdPhoneNumber}
-                            onChange={(e) => setWamdPhoneNumber(e.target.value)}
-                            placeholder={t('+965 XXXXXXXX or 8-digit mobile', '+965 XXXXXXXX أو رقم من 8 خانات')}
-                            className={`w-full bg-slate-50 dark:bg-[#0B1120] border rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none ${
-                              displayedErrors.wamdPhoneNumber
-                                ? 'border-rose-400 dark:border-rose-600 focus:border-rose-500'
-                                : 'border-slate-200 dark:border-[#22304E] focus:border-[#3A60AA] dark:focus:border-[#B9C9E0]'
-                            }`}
-                          />
-                          {displayedErrors.wamdPhoneNumber && (
-                            <p id="game-form-error-wamdPhoneNumber" role="alert" className="text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
-                              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                              <span>{displayedErrors.wamdPhoneNumber}</span>
-                            </p>
-                          )}
-                          <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-snug">
+                    {shareBookingOpen && (
+                      <div
+                        id="share-booking-panel"
+                        data-testid="share-booking-panel"
+                        className="px-4 pb-4 pt-3 border-t border-slate-200/80 dark:border-[#22304E] space-y-3"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                             {t(
-                              'Enter the Kuwait mobile number linked to your bank account for receiving WAMD transfers. Visible only to joined participants.',
-                              'أدخل رقم الهاتف الكويتي المرتبط بحسابك البنكي لاستلام تحويلات ومض. يظهر فقط للاعبين المنضمين للمباراة.'
+                              'Attach a confirmation from Li3ib, Playtomic, or any venue so players know the court is booked.',
+                              'أرفق تأكيد الحجز من Li3ib أو Playtomic أو أي ملعب ليطمئن اللاعبون بأن الملعب محجوز.'
                             )}
                           </p>
+                          <button
+                            type="button"
+                            onClick={() => setShowUploadInfoModal(true)}
+                            aria-label={t('How booking upload works', 'كيف يعمل رفع الحجز')}
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-[#1246DF] dark:hover:text-[#05BCD1] transition-colors cursor-pointer shrink-0"
+                          >
+                            <Info className="w-4 h-4" />
+                          </button>
                         </div>
-                      )}
 
-                      {(selectedCostSharingMethods.length === 0 || displayedErrors.costSharingMethods) && (
-                        <p id="game-form-error-costSharingMethods" role="alert" className="text-[11px] text-rose-600 dark:text-rose-400 font-semibold flex items-center gap-1 mt-1">
-                          <ShieldAlert className="w-3.5 h-3.5" />
-                          {displayedErrors.costSharingMethods || t('Please select at least one method.', 'يرجى اختيار طريقة دفع واحدة على الأقل.')}
-                        </p>
-                      )}
+                        <input
+                          ref={fileInputRef}
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp,application/pdf"
+                          className="hidden"
+                          data-testid="booking-file-input"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (file) handleFileSelect(file);
+                          }}
+                        />
 
-                      {/* Estimated Share per player clearly labelled as estimate (floored) */}
-                      <div className="bg-slate-100 dark:bg-[#1B253D] border border-slate-200 dark:border-[#22304E] rounded-xl p-3 flex items-center justify-between gap-2">
-                        <div>
-                          <span className="text-[10px] uppercase font-bold text-[#3A60AA] dark:text-[#B9C9E0] block">
-                            {t('Estimated Share per Player (Estimate)', 'الحصة التقديرية لكل لاعب (تقديري)')}
-                          </span>
-                          <span className="text-[10px] text-slate-500 dark:text-slate-400 block">
-                            {numericMaxPlayers > 0
-                              ? `${t('Formula:', 'المعادلة:')} ${safeTotalCost.toFixed(3)} ${t('KWD', 'د.ك')} ÷ ${numericMaxPlayers} ${t('players', 'لاعبين')}`
-                              : t('Select Max Players to calculate share', 'حدد العدد الأقصى للاعبين لحساب الحصة')}
-                          </span>
-                          {numericMaxPlayers > 0 && (
-                            <span className="text-[10px] text-slate-500 dark:text-slate-400 block">
-                              {t('Max collected:', 'إجمالي المحصل بحد أقصى:')} {(pricePerPlayer * numericMaxPlayers).toFixed(3)} {t('KWD', 'د.ك')}
+                        {!uploadedFile && !previewUrl && !isExtracting && (
+                          <div
+                            onClick={() => fileInputRef.current?.click()}
+                            onDragOver={(e) => e.preventDefault()}
+                            onDrop={(e) => {
+                              e.preventDefault();
+                              const file = e.dataTransfer.files?.[0];
+                              if (file) handleFileSelect(file);
+                            }}
+                            role="button"
+                            tabIndex={0}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') fileInputRef.current?.click();
+                            }}
+                            className="border-2 border-dashed border-slate-300 dark:border-[#22304E] hover:border-[#1246DF] dark:hover:border-[#05BCD1] rounded-xl p-4 text-center cursor-pointer bg-white dark:bg-[#131C31] transition-colors"
+                          >
+                            <Upload className="w-5 h-5 text-[#1246DF] dark:text-[#05BCD1] mx-auto mb-1.5" />
+                            <p className="text-xs font-bold text-slate-900 dark:text-white mb-0.5">
+                              {t('Click or drag booking confirmation here', 'انقر أو اسحب تأكيد الحجز هنا')}
+                            </p>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {t('JPG, PNG, WebP or PDF (Max 10MB)', 'JPG, PNG, WebP أو PDF (الحد الأقصى 10 ميجابايت)')}
+                            </p>
+                          </div>
+                        )}
+
+                        {isExtracting && (
+                          <div className="flex items-center gap-3 p-3.5 rounded-xl bg-white dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E]">
+                            <Loader2 className="w-5 h-5 text-[#1246DF] dark:text-[#05BCD1] animate-spin shrink-0" />
+                            <div className="flex-1 min-w-0">
+                              <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                                {t('Reading booking details...', 'جارٍ قراءة تفاصيل الحجز...')}
+                              </p>
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                {uploadedFile?.name}
+                              </p>
+                            </div>
+                          </div>
+                        )}
+
+                        {(uploadedFile || previewUrl) && !isExtracting && (
+                          <div className="p-3 rounded-xl bg-white dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E] flex items-center justify-between gap-3">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              {previewUrl ? (
+                                <img
+                                  src={previewUrl}
+                                  alt="Booking Confirmation Preview"
+                                  className="w-10 h-10 object-cover rounded-lg border border-slate-200 dark:border-[#22304E] shrink-0"
+                                />
+                              ) : (
+                                <div className="w-10 h-10 rounded-lg bg-slate-100 dark:bg-[#1B253D] text-[#1246DF] dark:text-[#05BCD1] flex items-center justify-center shrink-0">
+                                  <File className="w-5 h-5" />
+                                </div>
+                              )}
+                              <div className="min-w-0">
+                                <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                                  {uploadedFile?.name || t('Booking Confirmation', 'مستند الحجز')}
+                                </p>
+                                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  {confirmedBookingData ? (
+                                    <span className="text-emerald-600 dark:text-emerald-400 font-medium flex items-center gap-1">
+                                      <Check className="w-3 h-3" />
+                                      {t('Details verified and applied', 'تم التحقق والتطبيق')}
+                                    </span>
+                                  ) : (
+                                    t('Attached to game', 'مرفق بالمباراة')
+                                  )}
+                                </p>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1 shrink-0">
+                              {extractedData && (
+                                <button
+                                  type="button"
+                                  onClick={() => setShowReviewDialog(true)}
+                                  className="px-2.5 py-1.5 text-xs font-bold rounded-lg bg-[#1246DF] text-white hover:bg-[#0E38B5] transition-colors cursor-pointer"
+                                >
+                                  {t('Review', 'مراجعة')}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={handleReplaceBooking}
+                                title={t('Replace Booking', 'استبدال الحجز')}
+                                className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1B253D] transition-colors cursor-pointer"
+                              >
+                                <RefreshCw className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={handleRemoveBooking}
+                                title={t('Remove Booking', 'إزالة الحجز')}
+                                className="p-2 rounded-lg text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {extractionError && (
+                          <div className="text-xs text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 p-2.5 rounded-lg flex items-start gap-2">
+                            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                            <span className="flex-1">{extractionError}</span>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Collapsible #2: Split cost */}
+                  <div className="rounded-2xl border border-slate-200 dark:border-[#22304E] bg-slate-50/70 dark:bg-[#0B1120] overflow-hidden">
+                    <button
+                      type="button"
+                      data-testid="toggle-split-cost"
+                      aria-expanded={splitCostOpen}
+                      aria-controls="split-cost-panel"
+                      onClick={() => setSplitCostOpen(prev => !prev)}
+                      className="w-full min-h-[54px] flex items-center justify-between gap-3 px-4 py-3.5 text-start hover:bg-slate-100/70 dark:hover:bg-[#131C31]/70 transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-8 h-8 rounded-lg bg-white dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E] text-[#1246DF] dark:text-[#05BCD1] flex items-center justify-center shrink-0">
+                          <DollarSign className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="text-sm font-bold text-slate-900 dark:text-white">
+                              {t('Split cost', 'تقاسم التكلفة')}
                             </span>
-                          )}
-                        </div>
-                        <div className="flex items-baseline gap-1 text-end shrink-0">
-                          <span data-testid="estimated-share-value" className="text-lg font-bold text-slate-900 dark:text-white">{pricePerPlayer.toFixed(3)}</span>
-                          <span className="text-xs font-bold text-[#3A60AA] dark:text-[#B9C9E0]">{t('KWD', 'د.ك')}</span>
+                            <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500">
+                              {t('Optional', 'اختياري')}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            {costSharingEnabled
+                              ? t(
+                                  `${pricePerPlayer.toFixed(3)} KWD / player`,
+                                  `${pricePerPlayer.toFixed(3)} د.ك / لاعب`
+                                )
+                              : t('Off — free to join', 'معطل — مجاني للانضمام')}
+                          </p>
                         </div>
                       </div>
+                      <ChevronDown
+                        className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-200 ${
+                          splitCostOpen ? 'rotate-180' : 'rotate-0'
+                        }`}
+                      />
+                    </button>
+
+                    {splitCostOpen && (
+                      <div
+                        id="split-cost-panel"
+                        data-testid="split-cost-panel"
+                        className="px-4 pb-4 pt-3.5 border-t border-slate-200/80 dark:border-[#22304E] space-y-4"
+                      >
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="space-y-0.5">
+                            <span className="text-xs font-bold text-slate-900 dark:text-white block">
+                              {t('Split the cost with players', 'تقاسم التكلفة مع اللاعبين')}
+                            </span>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {t(
+                                'Turn on to enter the total court cost and payment methods.',
+                                'فعّل الخيار لإدخال إجمالي تكلفة الملعب وطرق الدفع.'
+                              )}
+                            </p>
+                          </div>
+                          <label className="relative inline-flex items-center cursor-pointer select-none shrink-0">
+                            <input
+                              type="checkbox"
+                              checked={costSharingEnabled}
+                              onChange={(e) => {
+                                setCostSharingEnabled(e.target.checked);
+                                if (!e.target.checked) {
+                                  clearFieldError('totalCourtCostKWD');
+                                  clearFieldError('costSharingMethods');
+                                  clearFieldError('wamdPhoneNumber');
+                                }
+                              }}
+                              className="sr-only peer"
+                              aria-label="Split the cost with players"
+                            />
+                            <div className="w-11 h-6 bg-slate-300 dark:bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] rtl:after:left-auto rtl:after:right-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-[#1246DF] dark:peer-checked:bg-[#05BCD1]" />
+                          </label>
+                        </div>
+
+                        {costSharingEnabled && (
+                          <div data-testid="cost-sharing-inputs" className="space-y-4 pt-3 border-t border-slate-200/80 dark:border-[#22304E]">
+                            {confirmedVenueCostKWD !== undefined && (
+                              <div
+                                data-testid="confirmed-venue-cost-banner"
+                                className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/80 flex items-center justify-between gap-2 text-xs"
+                              >
+                                <div className="flex items-center gap-1.5 text-emerald-800 dark:text-emerald-200 font-semibold">
+                                  <ShieldCheck className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                                  <span>{t('Confirmed Venue Cost (Max Limit):', 'تكلفة الملعب المؤكدة (الحد الأقصى):')}</span>
+                                </div>
+                                <span className="font-bold text-emerald-900 dark:text-emerald-100 shrink-0">
+                                  {confirmedVenueCostKWD.toFixed(3)} {t('KWD', 'د.ك')}
+                                </span>
+                              </div>
+                            )}
+
+                            <div>
+                              <div className="flex items-center justify-between mb-1.5">
+                                <label
+                                  htmlFor="game-form-total-cost"
+                                  className="text-xs font-bold text-slate-700 dark:text-slate-300"
+                                >
+                                  {t('Total Court Cost (KWD)', 'إجمالي تكلفة الملعب (د.ك)')}
+                                </label>
+                                {lockedFields.totalCourtCostKWD && !isLinkedLi3ibBooking && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setLockedFields(prev => ({ ...prev, totalCourtCostKWD: !prev.totalCourtCostKWD }))}
+                                    className="text-[11px] text-[#1246DF] dark:text-[#05BCD1] hover:underline flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Unlock className="w-3 h-3" />
+                                    <span>{t('Unlock', 'تعديل')}</span>
+                                  </button>
+                                )}
+                              </div>
+                              <input
+                                id="game-form-total-cost"
+                                type="number"
+                                step="0.500"
+                                min="0"
+                                aria-invalid={Boolean(displayedErrors.totalCourtCostKWD)}
+                                aria-describedby={displayedErrors.totalCourtCostKWD ? 'game-form-error-totalCourtCostKWD' : undefined}
+                                disabled={isLinkedLi3ibBooking || Boolean(lockedFields.totalCourtCostKWD)}
+                                value={totalCourtCostKWD}
+                                placeholder="0.000"
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  clearFieldError('totalCourtCostKWD');
+                                  if (raw === '') {
+                                    setTotalCourtCostKWD('');
+                                  } else {
+                                    const parsed = parseFloat(raw);
+                                    setTotalCourtCostKWD(Number.isNaN(parsed) ? '' : parsed);
+                                  }
+                                }}
+                                className={`w-full min-h-[44px] rounded-xl px-3.5 py-2 text-sm font-bold focus:outline-none ${
+                                  isLinkedLi3ibBooking || lockedFields.totalCourtCostKWD
+                                    ? 'bg-slate-100 dark:bg-[#1B253D] border border-slate-200 dark:border-[#22304E] text-slate-500 cursor-not-allowed'
+                                    : displayedErrors.totalCourtCostKWD
+                                      ? 'bg-white dark:bg-[#131C31] border border-rose-400 dark:border-rose-600 text-slate-900 dark:text-white'
+                                      : 'bg-white dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E] text-slate-900 dark:text-white focus:border-[#1246DF] dark:focus:border-[#05BCD1]'
+                                }`}
+                              />
+                              {displayedErrors.totalCourtCostKWD && (
+                                <p
+                                  id="game-form-error-totalCourtCostKWD"
+                                  role="alert"
+                                  className="mt-1.5 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1"
+                                >
+                                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                                  <span>{displayedErrors.totalCourtCostKWD}</span>
+                                </p>
+                              )}
+                            </div>
+
+                            <div className="space-y-2">
+                              <span className="block text-xs font-bold text-slate-700 dark:text-slate-300">
+                                {t('Payment Methods', 'طرق الدفع')}
+                              </span>
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                {[
+                                  {
+                                    key: 'cash' as CostSharingMethod,
+                                    labelEn: 'Cash',
+                                    labelAr: 'نقداً',
+                                    descEn: 'Pay host in cash at the court.',
+                                    descAr: 'دفع نقدي للمنظم في الملعب.'
+                                  },
+                                  {
+                                    key: 'wamd' as CostSharingMethod,
+                                    labelEn: 'WAMD',
+                                    labelAr: 'ومض',
+                                    descEn: 'Instant WAMD transfer.',
+                                    descAr: 'تحويل فوري عبر ومض.'
+                                  },
+                                  {
+                                    key: 'request_link' as CostSharingMethod,
+                                    labelEn: 'Request Link',
+                                    labelAr: 'طلب رابط',
+                                    descEn: 'Request payment link from host.',
+                                    descAr: 'طلب رابط دفع من المنظم.'
+                                  }
+                                ].map((method) => {
+                                  const isSelected = selectedCostSharingMethods.includes(method.key);
+                                  return (
+                                    <button
+                                      key={method.key}
+                                      type="button"
+                                      onClick={() => toggleCostSharingMethod(method.key)}
+                                      className={`p-3 rounded-xl border text-start transition-colors cursor-pointer ${
+                                        isSelected
+                                          ? 'bg-[#1246DF]/[0.06] dark:bg-[#05BCD1]/10 border-[#1246DF] dark:border-[#05BCD1] text-slate-900 dark:text-white'
+                                          : 'bg-white dark:bg-[#131C31] border-slate-200 dark:border-[#22304E] text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-600'
+                                      }`}
+                                    >
+                                      <div className="flex items-center justify-between mb-1">
+                                        <span className="font-bold text-xs">
+                                          {t(method.labelEn, method.labelAr)}
+                                        </span>
+                                        <input
+                                          type="checkbox"
+                                          readOnly
+                                          checked={isSelected}
+                                          aria-label={method.labelEn}
+                                          className="w-4 h-4 rounded border-slate-300 dark:border-slate-600 text-[#1246DF] pointer-events-none"
+                                        />
+                                      </div>
+                                      <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-snug">
+                                        {t(method.descEn, method.descAr)}
+                                      </p>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                              {(selectedCostSharingMethods.length === 0 || displayedErrors.costSharingMethods) && (
+                                <p
+                                  id="game-form-error-costSharingMethods"
+                                  role="alert"
+                                  className="text-xs text-rose-600 dark:text-rose-400 font-semibold flex items-center gap-1"
+                                >
+                                  <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                                  <span>
+                                    {displayedErrors.costSharingMethods ||
+                                      t('Please select at least one method.', 'يرجى اختيار طريقة دفع واحدة على الأقل.')}
+                                  </span>
+                                </p>
+                              )}
+                            </div>
+
+                            {selectedCostSharingMethods.includes('wamd') && (
+                              <div className="p-3 bg-white dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E] rounded-xl space-y-1.5">
+                                <div className="flex items-center justify-between">
+                                  <label
+                                    htmlFor="game-form-wamd-phone"
+                                    className="text-xs font-bold text-slate-800 dark:text-slate-200"
+                                  >
+                                    {t('WAMD Phone Number', 'رقم هاتف ومض')} <span className="text-rose-500">*</span>
+                                  </label>
+                                  <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                                    {t('Kuwait mobile (8 digits)', 'رقم كويتي (8 أرقام)')}
+                                  </span>
+                                </div>
+                                <input
+                                  id="game-form-wamd-phone"
+                                  type="tel"
+                                  aria-invalid={Boolean(displayedErrors.wamdPhoneNumber)}
+                                  aria-describedby={displayedErrors.wamdPhoneNumber ? 'game-form-error-wamdPhoneNumber' : undefined}
+                                  value={wamdPhoneNumber}
+                                  onChange={(e) => {
+                                    setWamdPhoneNumber(e.target.value);
+                                    clearFieldError('wamdPhoneNumber');
+                                  }}
+                                  placeholder={t('+965 XXXXXXXX or 8-digit mobile', '+965 XXXXXXXX أو رقم من 8 أرقام')}
+                                  className={`w-full min-h-[42px] bg-slate-50 dark:bg-[#0B1120] border rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none ${
+                                    displayedErrors.wamdPhoneNumber
+                                      ? 'border-rose-400 dark:border-rose-600'
+                                      : 'border-slate-200 dark:border-[#22304E] focus:border-[#1246DF] dark:focus:border-[#05BCD1]'
+                                  }`}
+                                />
+                                {displayedErrors.wamdPhoneNumber && (
+                                  <p
+                                    id="game-form-error-wamdPhoneNumber"
+                                    role="alert"
+                                    className="text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1"
+                                  >
+                                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                                    <span>{displayedErrors.wamdPhoneNumber}</span>
+                                  </p>
+                                )}
+                              </div>
+                            )}
+
+                            <div className="bg-white dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E] rounded-xl p-3 flex items-center justify-between gap-2">
+                              <div>
+                                <span className="text-[10px] uppercase font-bold text-[#1246DF] dark:text-[#05BCD1] block">
+                                  {t('Estimated Share per Player', 'الحصة التقديرية لكل لاعب')}
+                                </span>
+                                <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
+                                  {numericMaxPlayers > 0
+                                    ? `${safeTotalCost.toFixed(3)} ${t('KWD', 'د.ك')} ÷ ${numericMaxPlayers} ${t('players', 'لاعبين')}`
+                                    : t('Set players to calculate share', 'حدد عدد اللاعبين لحساب الحصة')}
+                                </span>
+                              </div>
+                              <div className="flex items-baseline gap-1 shrink-0">
+                                <span
+                                  data-testid="estimated-share-value"
+                                  className="text-lg font-bold text-slate-900 dark:text-white tabular-nums"
+                                >
+                                  {pricePerPlayer.toFixed(3)}
+                                </span>
+                                <span className="text-xs font-bold text-[#1246DF] dark:text-[#05BCD1]">
+                                  {t('KWD', 'د.ك')}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* ==========================================================
+                    INTEGRATED GAME SUMMARY (Directly on Page 4)
+                   ========================================================== */}
+                <div
+                  data-testid="create-game-summary"
+                  className="rounded-2xl border border-slate-200 dark:border-[#22304E] bg-slate-50 dark:bg-[#0B1120] p-4 space-y-3"
+                >
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
+                      {t('Game Summary', 'ملخص المباراة')}
+                    </h4>
+                    <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      {t('Review before creating', 'مراجعة قبل النشر')}
+                    </span>
+                  </div>
+
+                  <dl className="divide-y divide-slate-200/80 dark:divide-[#22304E] text-xs">
+                    {/* Game basics */}
+                    <div className="py-2 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <dt className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {t('Game', 'المباراة')}
+                        </dt>
+                        <dd className="font-bold text-slate-900 dark:text-white truncate mt-0.5">
+                          {activeSportMeta ? t(activeSportMeta.labelEn, activeSportMeta.labelAr) : sport}
+                          {' · '}
+                          {title.trim() || t('Untitled', 'بدون اسم')}
+                        </dd>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleJumpToStep(1)}
+                        className="text-[11px] font-semibold text-[#1246DF] dark:text-[#05BCD1] hover:underline flex items-center gap-1 shrink-0 cursor-pointer"
+                      >
+                        <Pencil className="w-3 h-3" />
+                        <span>{t('Edit', 'تعديل')}</span>
+                      </button>
                     </div>
-                  )}
+
+                    {/* Date & Time */}
+                    <div className="py-2 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <dt className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {t('Date & Time', 'التاريخ والوقت')}
+                        </dt>
+                        <dd className="font-semibold text-slate-900 dark:text-white mt-0.5">
+                          {formatReadableDate(date, effectiveLanguage)}
+                          {' · '}
+                          {startTime && endTime
+                            ? formatTimeRange12Hour(startTime, endTime, language)
+                            : `${startTime ? formatTime12Hour(startTime, language) : '—'} – ${endTime ? formatTime12Hour(endTime, language) : '—'}`}
+                        </dd>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleJumpToStep(2)}
+                        className="text-[11px] font-semibold text-[#1246DF] dark:text-[#05BCD1] hover:underline flex items-center gap-1 shrink-0 cursor-pointer"
+                      >
+                        <Pencil className="w-3 h-3" />
+                        <span>{t('Edit', 'تعديل')}</span>
+                      </button>
+                    </div>
+
+                    {/* Location */}
+                    <div className="py-2 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <dt className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {t('Location', 'الموقع')}
+                        </dt>
+                        <dd className="font-semibold text-slate-900 dark:text-white truncate mt-0.5">
+                          {courtName.trim() || t('Not set', 'غير محدد')}
+                          {resolvedSummaryArea
+                            ? ` · ${getKuwaitAreaLabel(resolvedSummaryArea as any, language)}`
+                            : ''}
+                          {' · '}
+                          {isIndoor ? t('Indoor', 'داخلي') : t('Outdoor', 'خارجي')}
+                        </dd>
+                        {address.trim() && (
+                          <dd className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                            {address.trim()}
+                          </dd>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleJumpToStep(3)}
+                        className="text-[11px] font-semibold text-[#1246DF] dark:text-[#05BCD1] hover:underline flex items-center gap-1 shrink-0 cursor-pointer"
+                      >
+                        <Pencil className="w-3 h-3" />
+                        <span>{t('Edit', 'تعديل')}</span>
+                      </button>
+                    </div>
+
+                    {/* Players, Preferences & Extras */}
+                    <div className="pt-2 flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <dt className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {t('Players & Cost', 'اللاعبون والتكلفة')}
+                        </dt>
+                        <dd className="font-semibold text-slate-900 dark:text-white mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                          <span>
+                            {numericMaxPlayers || '—'} {t('players', 'لاعبين')}
+                          </span>
+                          <span className="text-slate-400">·</span>
+                          <span>{skillLabel(skillLevel)}</span>
+                          <span className="text-slate-400">·</span>
+                          <span>{genderLabel(gender)}</span>
+                          <span className="text-slate-400">·</span>
+                          <span>{visibilityLabel(visibility)}</span>
+                          <span className="text-slate-400">·</span>
+                          <span className="text-[#1246DF] dark:text-[#05BCD1] font-bold">
+                            {costSharingEnabled
+                              ? `${pricePerPlayer.toFixed(3)} ${t('KWD / player', 'د.ك / لاعب')}`
+                              : t('Free to join', 'مجاني')}
+                          </span>
+                          {hasAttachedConfirmedBooking && (
+                            <>
+                              <span className="text-slate-400">·</span>
+                              <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                                {t('Booking attached', 'الحجز مرفق')}
+                              </span>
+                            </>
+                          )}
+                        </dd>
+                      </div>
+                    </div>
+                  </dl>
                 </div>
               </div>
-            </div>
+            )}
+
+            {/* Inline Error Banner */}
+            {errorMessage && (
+              <div
+                role="alert"
+                data-testid="create-game-error-banner"
+                className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-xs flex items-center justify-between gap-2.5"
+              >
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+                  <span className="leading-relaxed font-medium">{errorMessage}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setErrorMessage(null)}
+                  aria-label={t('Dismiss error', 'إغلاق الخطأ')}
+                  className="text-rose-600 dark:text-rose-400 hover:text-rose-800 dark:hover:text-rose-200 transition-colors shrink-0 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
+            {/* Inline Success Banner */}
+            {successMessage && (
+              <div
+                role="status"
+                data-testid="create-game-success-banner"
+                className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 text-xs flex items-center gap-2.5 font-semibold"
+              >
+                <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <span>{successMessage}</span>
+              </div>
+            )}
           </div>
 
-          {/* Error Message Banner */}
-          {errorMessage && (
-            <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-xs flex items-center justify-between gap-2">
-              <span className="leading-relaxed font-medium">{errorMessage}</span>
-              <button 
-                type="button" 
-                onClick={() => setErrorMessage(null)} 
-                className="text-rose-600 dark:text-rose-400 hover:text-rose-800 dark:hover:text-rose-200 transition-colors shrink-0"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          )}
+          {/* Sticky Footer Navigation */}
+          <div className="shrink-0 px-4 sm:px-6 py-3.5 border-t border-slate-200 dark:border-[#22304E] bg-white dark:bg-[#131C31]">
+            <div className="flex items-center justify-between gap-3">
+              {currentStep === 1 ? (
+                <button
+                  type="button"
+                  onClick={handleCloseModal}
+                  disabled={submitting}
+                  className="min-h-[44px] px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-[#1B253D] dark:hover:bg-[#22304E] text-slate-700 dark:text-slate-200 font-bold text-xs sm:text-sm transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  {t('Cancel', 'إلغاء')}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="create-game-back-btn"
+                  onClick={handleBackStep}
+                  disabled={submitting || Boolean(successMessage)}
+                  className="min-h-[44px] px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-[#1B253D] dark:hover:bg-[#22304E] text-slate-700 dark:text-slate-200 font-bold text-xs sm:text-sm flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <ChevronLeft className="w-4 h-4 rtl:rotate-180" />
+                  <span>{t('Back', 'السابق')}</span>
+                </button>
+              )}
 
-          {/* Submit Action */}
-          <div className="pt-3 border-t border-slate-200 dark:border-[#22304E] flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
-            <div className="flex items-center sm:block justify-between w-full sm:w-auto">
-              <span className="text-[10px] text-slate-500 dark:text-slate-400 block font-medium">
-                {costSharingEnabled ? t('Estimated Share (Estimate):', 'الحصة التقديرية (تقديري):') : t('Cost Sharing:', 'تقاسم التكلفة:')}
-              </span>
-              <span className="text-base sm:text-lg font-bold text-[#3A60AA] dark:text-[#B9C9E0]">
-                {costSharingEnabled ? `${pricePerPlayer.toFixed(3)} KWD` : t('Disabled (Free to Join)', 'غير مفعل (مجانياً)')}
-              </span>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
-              <button
-                type="button"
-                onClick={() => {
-                  setCreateGameModalOpen(false);
-                  setCreateGamePrefill(null);
-                  setErrorMessage(null);
-                }}
-                disabled={submitting}
-                className="flex-1 sm:flex-none justify-center px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-[#1B253D] dark:hover:bg-[#22304E] disabled:opacity-50 text-slate-700 dark:text-slate-300 font-bold text-xs transition-colors cursor-pointer text-center"
-              >
-                {t('Cancel', 'إلغاء')}
-              </button>
-
-              <div className="flex-1 sm:flex-none flex flex-col items-stretch sm:items-end gap-1.5 min-w-0">
+              {currentStep < 4 ? (
+                <button
+                  type="button"
+                  data-testid="create-game-next-btn"
+                  disabled={currentStep === 3 && !hasValidSelectedVenue}
+                  onClick={handleNextStep}
+                  className={`min-h-[44px] px-6 py-2.5 rounded-xl font-bold text-xs sm:text-sm flex items-center gap-1.5 transition-colors ${
+                    currentStep === 3 && !hasValidSelectedVenue
+                      ? 'bg-slate-200 dark:bg-slate-800 text-slate-400 dark:text-slate-500 cursor-not-allowed'
+                      : 'bg-[#1246DF] hover:bg-[#0E38B5] dark:bg-[#05BCD1] dark:hover:bg-[#04A6B9] text-white dark:text-slate-950 cursor-pointer shadow-xs'
+                  }`}
+                >
+                  <span>{t('Next', 'التالي')}</span>
+                  <ChevronRight className="w-4 h-4 rtl:rotate-180" />
+                </button>
+              ) : (
                 <button
                   type="submit"
-                  disabled={isSubmitDisabled}
-                  aria-label="Post Booking"
+                  data-testid="create-game-submit-btn"
+                  disabled={isSubmitDisabled || !hasValidSelectedVenue}
                   onKeyDown={(e) => {
-                    if (isSubmitDisabled) {
-                      e.preventDefault();
-                    }
+                    if (isSubmitDisabled || !hasValidSelectedVenue) e.preventDefault();
                   }}
-                  className={`w-full sm:w-auto justify-center px-4 sm:px-6 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 transition-colors ${
-                    isRestricted || isPrivilegeLoading || isHostingLimitBlocked
-                      ? 'bg-slate-200 dark:bg-slate-800 text-slate-400 dark:text-slate-500 border border-slate-300 dark:border-slate-700 cursor-not-allowed opacity-70'
-                      : 'bg-[#3A60AA] hover:bg-[#2E4D8A] text-white cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shadow-xs'
+                  className={`min-h-[44px] px-6 py-2.5 rounded-xl font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors ${
+                    isSubmitDisabled || !hasValidSelectedVenue
+                      ? 'bg-slate-200 dark:bg-slate-800 text-slate-400 dark:text-slate-500 cursor-not-allowed'
+                      : 'bg-[#1246DF] hover:bg-[#0E38B5] dark:bg-[#05BCD1] dark:hover:bg-[#04A6B9] text-white dark:text-slate-950 cursor-pointer shadow-xs'
                   }`}
                 >
                   {submitting ? (
                     <>
-                      <span className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                      <span>{t('Saving...', 'جارٍ الحفظ...')}</span>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>{t('Creating...', 'جارٍ الإنشاء...')}</span>
+                    </>
+                  ) : successMessage ? (
+                    <>
+                      <Check className="w-4 h-4" />
+                      <span>{isEditingGame ? t('Saved', 'تم الحفظ') : t('Created', 'تم الإنشاء')}</span>
                     </>
                   ) : isEditingGame ? (
-                    t('Save Match Settings', 'حفظ تعديلات المباراة')
+                    <span>{t('Save Changes', 'حفظ التعديلات')}</span>
                   ) : (
-                    t('Post Game & Open Spots', 'نشر المباراة وفتح الحجز')
+                    <span>{t('Create Game', 'إنشاء المباراة')}</span>
                   )}
                 </button>
-                {isRestricted ? (
-                  <span className="text-[10px] text-amber-600 dark:text-amber-400 font-semibold text-center sm:text-end">
-                    {t('Account restricted from organizing games', 'حسابك مقيد من تنظيم المباريات')}
-                  </span>
-                ) : !isPrivilegeLoading && !isEditingGame && (firebaseUser || authStatus !== 'unauthenticated') && !hostingStatus.isExempt ? (
+              )}
+            </div>
+
+            {currentStep === 4 &&
+              !isRestricted &&
+              !isPrivilegeLoading &&
+              !isEditingGame &&
+              (firebaseUser || authStatus !== 'unauthenticated') &&
+              !hostingStatus.isExempt && (
+                <div className="mt-2 flex justify-end">
                   <span
                     data-testid="hosting-limit-indicator"
                     data-hosting-state={
@@ -2292,7 +3312,7 @@ export const CreateGameModal: React.FC = () => {
                           : 'available'
                     }
                     aria-live="polite"
-                    className="text-[11px] text-slate-500 dark:text-slate-400 font-medium leading-snug text-center sm:text-end break-words max-w-full"
+                    className="text-[11px] text-slate-500 dark:text-slate-400 font-medium leading-snug text-end"
                   >
                     {effectiveDailyLimitReached
                       ? getDailyLimitReachedText(effectiveLanguage)
@@ -2304,21 +3324,19 @@ export const CreateGameModal: React.FC = () => {
                             effectiveLanguage
                           )}
                   </span>
-                ) : null}
-              </div>
-            </div>
+                </div>
+              )}
           </div>
         </form>
       </div>
 
       {/* Extraction Review Dialog */}
       {showReviewDialog && reviewFormData && (
-        <div 
+        <div
           className="fixed inset-0 z-60 flex items-center justify-center p-3 sm:p-4 bg-slate-950/80 backdrop-blur-xs overflow-y-auto"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="relative w-full max-w-lg bg-white dark:bg-[#06135B] border border-[#B9C9E0] dark:border-[#1F3590] rounded-2xl shadow-2xl overflow-hidden flex flex-col my-auto max-h-[90vh]">
-            {/* Header */}
             <div className="px-5 py-3.5 border-b border-[#B9C9E0] dark:border-[#1F3590] bg-[#EEF3F9] dark:bg-[#0D1C68] flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Sparkles className="w-4 h-4 text-[#3A60AA] dark:text-[#B9C9E0]" />
@@ -2335,7 +3353,6 @@ export const CreateGameModal: React.FC = () => {
               </button>
             </div>
 
-            {/* Body */}
             <div className="p-5 overflow-y-auto space-y-3.5 text-xs">
               <p className="text-slate-600 dark:text-[#B9C9E0]/80">
                 {t(
@@ -2344,7 +3361,6 @@ export const CreateGameModal: React.FC = () => {
                 )}
               </p>
 
-              {/* Court / Venue */}
               <div>
                 <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
                   {t('Venue / Court Name', 'اسم الملعب أو المرفق')}
@@ -2357,7 +3373,6 @@ export const CreateGameModal: React.FC = () => {
                 />
               </div>
 
-              {/* Sport */}
               <div>
                 <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
                   {t('Sport', 'الرياضة')}
@@ -2368,17 +3383,12 @@ export const CreateGameModal: React.FC = () => {
                   className="w-full bg-slate-50 dark:bg-[#0B1120] border border-[#B9C9E0] dark:border-[#1F3590] rounded-lg px-3 py-2 text-slate-900 dark:text-white focus:outline-none"
                 >
                   <option value="">{t('Select sport', 'اختر الرياضة')}</option>
-                  <option value="Football">{t('Football', 'كرة القدم')}</option>
-                  <option value="Padel">{t('Padel', 'بادل')}</option>
-                  <option value="Basketball">{t('Basketball', 'كرة السلة')}</option>
-                  <option value="Volleyball">{t('Volleyball', 'كرة الطائرة')}</option>
-                  <option value="Tennis">{t('Tennis', 'تنس')}</option>
-                  <option value="Badminton">{t('Badminton', 'ريشة طائرة')}</option>
-                  <option value="Other">{t('Other', 'أخرى')}</option>
+                  {SPORT_OPTIONS.map(opt => (
+                    <option key={opt.value} value={opt.value}>{t(opt.labelEn, opt.labelAr)}</option>
+                  ))}
                 </select>
               </div>
 
-              {/* Date */}
               <div>
                 <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
                   {t('Booking Date', 'تاريخ الحجز')}
@@ -2391,7 +3401,6 @@ export const CreateGameModal: React.FC = () => {
                 />
               </div>
 
-              {/* Times */}
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
@@ -2403,11 +3412,6 @@ export const CreateGameModal: React.FC = () => {
                     onChange={(e) => setReviewFormData({ ...reviewFormData, startTime: e.target.value })}
                     className="w-full bg-slate-50 dark:bg-[#0B1120] border border-[#B9C9E0] dark:border-[#1F3590] rounded-lg px-3 py-2 text-slate-900 dark:text-white focus:outline-none"
                   />
-                  {reviewFormData.startTime && (
-                    <span className="text-[10px] text-[#3A60AA] dark:text-[#B9C9E0] font-semibold mt-0.5 block">
-                      {formatTime12Hour(reviewFormData.startTime, language)}
-                    </span>
-                  )}
                 </div>
                 <div>
                   <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
@@ -2419,15 +3423,9 @@ export const CreateGameModal: React.FC = () => {
                     onChange={(e) => setReviewFormData({ ...reviewFormData, endTime: e.target.value })}
                     className="w-full bg-slate-50 dark:bg-[#0B1120] border border-[#B9C9E0] dark:border-[#1F3590] rounded-lg px-3 py-2 text-slate-900 dark:text-white focus:outline-none"
                   />
-                  {reviewFormData.endTime && (
-                    <span className="text-[10px] text-[#3A60AA] dark:text-[#B9C9E0] font-semibold mt-0.5 block">
-                      {formatTime12Hour(reviewFormData.endTime, language)}
-                    </span>
-                  )}
                 </div>
               </div>
 
-              {/* Address / Area & Cost */}
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
@@ -2461,7 +3459,7 @@ export const CreateGameModal: React.FC = () => {
                       const raw = e.target.value;
                       setReviewFormData({
                         ...reviewFormData,
-                        totalPriceKWD: raw === '' ? null : (Number.isNaN(parseFloat(raw)) ? null : parseFloat(raw))
+                        totalPriceKWD: raw === '' ? null : Number.isNaN(parseFloat(raw)) ? null : parseFloat(raw)
                       });
                     }}
                     placeholder="0.000"
@@ -2471,7 +3469,6 @@ export const CreateGameModal: React.FC = () => {
               </div>
             </div>
 
-            {/* Footer */}
             <div className="px-5 py-3 border-t border-[#B9C9E0] dark:border-[#1F3590] bg-[#EEF3F9] dark:bg-[#0D1C68] flex items-center justify-end gap-2">
               <button
                 type="button"
@@ -2483,7 +3480,7 @@ export const CreateGameModal: React.FC = () => {
               <button
                 type="button"
                 onClick={handleApplyReviewedBooking}
-                className="px-4 py-1.5 rounded-lg bg-[#3A60AA] hover:bg-[#2E4D8A] text-white text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5 shadow-xs"
+                className="px-4 py-1.5 rounded-lg bg-[#1246DF] hover:bg-[#0E38B5] text-white text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5 shadow-xs"
               >
                 <Check className="w-3.5 h-3.5" />
                 <span>{t('Apply to Game', 'تطبيق على المباراة')}</span>
@@ -2498,10 +3495,7 @@ export const CreateGameModal: React.FC = () => {
         isOpen={!isDateTimeLocked && activeTimePicker === 'start'}
         onClose={() => setActiveTimePicker(null)}
         value={startTime}
-        onChange={(val) => {
-          if (isDateTimeLocked) return;
-          setStartTime(val);
-        }}
+        onChange={handleStartTimeChange}
         title={t('Select Start Time', 'تحديد وقت البداية')}
         language={language}
         t={t}
@@ -2512,10 +3506,7 @@ export const CreateGameModal: React.FC = () => {
         isOpen={!isDateTimeLocked && activeTimePicker === 'end'}
         onClose={() => setActiveTimePicker(null)}
         value={endTime}
-        onChange={(val) => {
-          if (isDateTimeLocked) return;
-          setEndTime(val);
-        }}
+        onChange={handleEndTimeChange}
         title={t('Select End Time', 'تحديد وقت النهاية')}
         language={language}
         t={t}
@@ -2523,18 +3514,17 @@ export const CreateGameModal: React.FC = () => {
 
       {/* Upload Your Booking Info Modal */}
       {showUploadInfoModal && (
-        <div 
+        <div
           className="fixed inset-0 z-[70] flex items-center justify-center p-3 sm:p-4 bg-slate-950/70 backdrop-blur-xs"
           onClick={() => setShowUploadInfoModal(false)}
         >
-          <div 
+          <div
             className="relative w-full max-w-md bg-white dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E] rounded-2xl overflow-hidden shadow-2xl flex flex-col max-h-[90dvh]"
             onClick={(e) => e.stopPropagation()}
           >
-            {/* Header */}
             <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 dark:border-[#22304E] bg-slate-50 dark:bg-[#0B1120]">
               <div className="flex items-center gap-2">
-                <Info className="w-4 h-4 text-[#3A60AA] dark:text-[#B9C9E0]" />
+                <Info className="w-4 h-4 text-[#1246DF] dark:text-[#05BCD1]" />
                 <h3 className="text-sm font-bold text-slate-900 dark:text-white">
                   {t('How Booking Upload Works', 'كيف يعمل رفع تأكيد الحجز')}
                 </h3>
@@ -2549,63 +3539,50 @@ export const CreateGameModal: React.FC = () => {
               </button>
             </div>
 
-            {/* Content */}
             <div className="p-4 sm:p-5 overflow-y-auto space-y-4 text-xs">
-              {/* 3 Steps */}
               <div className="space-y-2.5">
-                <div className="flex items-start gap-3 p-2.5 rounded-xl bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-[#22304E]">
-                  <div className="w-6 h-6 rounded-full bg-[#3A60AA] text-white flex items-center justify-center font-bold text-xs shrink-0 mt-0.5">
-                    1
+                {[
+                  {
+                    n: 1,
+                    titleEn: 'Upload',
+                    titleAr: 'ارفع الحجز',
+                    descEn: 'Select a screenshot, image, or PDF of your court booking confirmation from Li3ib, Playtomic, or any venue.',
+                    descAr: 'ارفع لقطة شاشة أو صورة أو ملف PDF لتأكيد حجزك من Li3ib أو Playtomic أو أي ملعب.'
+                  },
+                  {
+                    n: 2,
+                    titleEn: 'Review',
+                    titleAr: 'راجع التفاصيل',
+                    descEn: 'La3ib automatically reads the booking details including venue, date, time, and cost.',
+                    descAr: 'يستخرج لعيب تلقائياً تفاصيل الحجز بما فيها اسم المرفق، التاريخ، الوقت، والتكلفة.'
+                  },
+                  {
+                    n: 3,
+                    titleEn: 'Create',
+                    titleAr: 'انشر مباراتك',
+                    descEn: 'Confirm the details and publish your game so players can join with confidence.',
+                    descAr: 'تحقق من البيانات ثم انشر مباراتك لينضم اللاعبون بثقة.'
+                  }
+                ].map((step) => (
+                  <div
+                    key={step.n}
+                    className="flex items-start gap-3 p-2.5 rounded-xl bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-[#22304E]"
+                  >
+                    <div className="w-6 h-6 rounded-full bg-[#1246DF] dark:bg-[#05BCD1] text-white dark:text-slate-950 flex items-center justify-center font-bold text-xs shrink-0 mt-0.5">
+                      {step.n}
+                    </div>
+                    <div>
+                      <h4 className="font-bold text-slate-900 dark:text-white text-xs">
+                        {t(step.titleEn, step.titleAr)}
+                      </h4>
+                      <p className="text-slate-600 dark:text-slate-400 mt-0.5 leading-relaxed">
+                        {t(step.descEn, step.descAr)}
+                      </p>
+                    </div>
                   </div>
-                  <div>
-                    <h4 className="font-bold text-slate-900 dark:text-white text-xs">
-                      {t('1. Upload', '١. ارفع الحجز')}
-                    </h4>
-                    <p className="text-slate-600 dark:text-slate-400 mt-0.5 leading-relaxed">
-                      {t(
-                        'Select a screenshot, image, or PDF of your court booking confirmation from Li3ib, Playtomic, or any venue.',
-                        'ارفع لقطة شاشة أو صورة أو ملف PDF لتأكيد حجزك من Li3ib أو Playtomic أو أي ملعب.'
-                      )}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex items-start gap-3 p-2.5 rounded-xl bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-[#22304E]">
-                  <div className="w-6 h-6 rounded-full bg-[#3A60AA] text-white flex items-center justify-center font-bold text-xs shrink-0 mt-0.5">
-                    2
-                  </div>
-                  <div>
-                    <h4 className="font-bold text-slate-900 dark:text-white text-xs">
-                      {t('2. Review', '٢. راجع التفاصيل')}
-                    </h4>
-                    <p className="text-slate-600 dark:text-slate-400 mt-0.5 leading-relaxed">
-                      {t(
-                        'La3ib automatically extracts the booking details, including the venue, date, time, and cost.',
-                        'يستخرج لعيب تلقائياً تفاصيل الحجز بدقة بما فيها اسم المرفق، التاريخ، الوقت، والتكلفة.'
-                      )}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex items-start gap-3 p-2.5 rounded-xl bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-[#22304E]">
-                  <div className="w-6 h-6 rounded-full bg-[#3A60AA] text-white flex items-center justify-center font-bold text-xs shrink-0 mt-0.5">
-                    3
-                  </div>
-                  <div>
-                    <h4 className="font-bold text-slate-900 dark:text-white text-xs">
-                      {t('3. Create', '٣. انشر مباراتك')}
-                    </h4>
-                    <p className="text-slate-600 dark:text-slate-400 mt-0.5 leading-relaxed">
-                      {t(
-                        'Check the extracted information, make corrections if needed, and continue creating your game.',
-                        'تحقق من البيانات المستخرجة، عدل أي تفاصيل إن لزم الأمر، ثم انشر مباراتك لتبدأ الدعوات.'
-                      )}
-                    </p>
-                  </div>
-                </div>
+                ))}
               </div>
 
-              {/* Example Image */}
               <div className="space-y-1.5 pt-1">
                 <div className="rounded-xl overflow-hidden border border-slate-200 dark:border-[#22304E] bg-slate-100 dark:bg-[#0B1120] flex items-center justify-center p-2">
                   <img
@@ -2620,12 +3597,11 @@ export const CreateGameModal: React.FC = () => {
               </div>
             </div>
 
-            {/* Footer */}
             <div className="px-4 py-3 border-t border-slate-200 dark:border-[#22304E] bg-slate-50 dark:bg-[#0B1120] flex justify-end">
               <button
                 type="button"
                 onClick={() => setShowUploadInfoModal(false)}
-                className="px-4 py-2 rounded-xl bg-[#3A60AA] hover:bg-[#2E4D8A] text-white text-xs font-bold transition-colors cursor-pointer"
+                className="px-4 py-2 rounded-xl bg-[#1246DF] hover:bg-[#0E38B5] text-white text-xs font-bold transition-colors cursor-pointer"
               >
                 {t('Got It', 'فهمت')}
               </button>

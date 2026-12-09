@@ -108,7 +108,11 @@ export const GoogleMapDiscover: React.FC<GoogleMapDiscoverProps> = ({
                   <Marker
                     key={game.id}
                     position={{ lat, lng }}
-                    title={`${game.title} - ${game.courtName}`}
+                    title={
+                      game.locationType === 'general'
+                        ? `${game.title} - ${getKuwaitAreaLabel(game.area, language)}`
+                        : `${game.title} - ${game.courtName}`
+                    }
                     onClick={() => setSelectedGame(game)}
                     zIndex={isSelected ? 99 : 10}
                   />
@@ -173,10 +177,14 @@ export const GoogleMapDiscover: React.FC<GoogleMapDiscoverProps> = ({
                   {selectedGame.title}
                 </h4>
                 <p className="text-xs text-[#1246DF] dark:text-[#05BCD1] font-semibold mt-1">
-                  {selectedGame.courtName}
+                  {selectedGame.locationType === 'general'
+                    ? `${getKuwaitAreaLabel(selectedGame.area, language)} • ${t('General area', 'منطقة عامة')}`
+                    : selectedGame.courtName}
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  {resolved.locationLabel || getKuwaitAreaLabel(selectedGame.area, language)}
+                  {selectedGame.locationType === 'general'
+                    ? (selectedGame.address || t('Approximate area center in Kuwait', 'مركز المنطقة التقريبي في الكويت'))
+                    : (resolved.locationLabel || getKuwaitAreaLabel(selectedGame.area, language))}
                 </p>
               </div>
 

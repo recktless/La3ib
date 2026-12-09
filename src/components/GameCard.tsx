@@ -159,11 +159,25 @@ export const GameCard: React.FC<GameCardProps> = ({ game }) => {
 
           <div className="flex items-center gap-1.5 min-w-0">
             <MapPin className="w-3.5 h-3.5 text-[#3A60AA] dark:text-[#B9C9E0] shrink-0" />
-            <span className="truncate">{game.courtName}</span>
-            <span className="text-slate-400 dark:text-slate-500 shrink-0">•</span>
-            <span className="text-[#3A60AA] dark:text-[#B9C9E0] font-semibold shrink-0">
-              {getKuwaitAreaLabel(game.area, language)}
-            </span>
+            {game.locationType === 'general' ? (
+              <>
+                <span className="text-[#3A60AA] dark:text-[#B9C9E0] font-semibold truncate">
+                  {getKuwaitAreaLabel(game.area, language)}
+                </span>
+                <span className="text-slate-400 dark:text-slate-500 shrink-0">•</span>
+                <span className="text-slate-500 dark:text-slate-400 shrink-0">
+                  {t('General area', 'منطقة عامة')}
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="truncate">{game.courtName}</span>
+                <span className="text-slate-400 dark:text-slate-500 shrink-0">•</span>
+                <span className="text-[#3A60AA] dark:text-[#B9C9E0] font-semibold shrink-0">
+                  {getKuwaitAreaLabel(game.area, language)}
+                </span>
+              </>
+            )}
           </div>
 
           <div className="flex items-center gap-1.5 pt-0.5 min-w-0">

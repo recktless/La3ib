@@ -977,13 +977,21 @@ export const CreateGameModal: React.FC = () => {
     return true;
   };
 
-  const handleNextStep = () => {
+  const handleNextStep = (e?: React.MouseEvent<HTMLButtonElement>) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
     if (currentStep >= 4) return;
     if (!validateStep(currentStep)) return;
     setCurrentStep((prev) => Math.min(4, prev + 1) as WizardStep);
   };
 
-  const handleBackStep = () => {
+  const handleBackStep = (e?: React.MouseEvent<HTMLButtonElement>) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
     if (currentStep <= 1) return;
     setErrorMessage(null);
     setCurrentStep((prev) => Math.max(1, prev - 1) as WizardStep);
@@ -1237,11 +1245,18 @@ export const CreateGameModal: React.FC = () => {
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  // Prevent accidental implicit form submission (e.g., pressing Enter in inputs or browser DOM button reuse).
+  // Game creation is ONLY triggered by an explicit click on the final Create Game button on Step 4.
+  const handleFormSubmitPrevent = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    e.stopPropagation();
+  };
 
-    if (currentStep < 4) {
-      handleNextStep();
+  const handleExplicitSubmit = async (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (currentStep !== 4) {
       return;
     }
 
@@ -1743,8 +1758,8 @@ export const CreateGameModal: React.FC = () => {
           </div>
         </div>
 
-        {/* Form Body */}
-        <form onSubmit={handleSubmit} noValidate className="flex-1 flex flex-col min-h-0">
+        {/* Form Body — native submit is strictly prevented; only explicit Create Game button click submits */}
+        <form onSubmit={handleFormSubmitPrevent} noValidate className="flex-1 flex flex-col min-h-0">
           <div
             ref={contentScrollRef}
             className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 sm:py-6 space-y-5"
@@ -3249,6 +3264,7 @@ export const CreateGameModal: React.FC = () => {
 
               {currentStep < 4 ? (
                 <button
+                  key="create-game-next-action"
                   type="button"
                   data-testid="create-game-next-btn"
                   disabled={currentStep === 3 && !hasValidSelectedVenue}
@@ -3264,9 +3280,11 @@ export const CreateGameModal: React.FC = () => {
                 </button>
               ) : (
                 <button
-                  type="submit"
+                  key="create-game-submit-action"
+                  type="button"
                   data-testid="create-game-submit-btn"
                   disabled={isSubmitDisabled || !hasValidSelectedVenue}
+                  onClick={handleExplicitSubmit}
                   onKeyDown={(e) => {
                     if (isSubmitDisabled || !hasValidSelectedVenue) e.preventDefault();
                   }}

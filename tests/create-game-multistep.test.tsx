@@ -659,6 +659,8 @@ describe('Create Game 4-Page Flow — Updated Page 2 (Start/End Time) & Page 3 (
       gender: 'Everyone',
       visibility: 'Public',
       status: 'Open',
+      createdAt: '2026-06-10T12:00:00.000Z',
+      cancellationPolicy: 'Free cancellation up to 4 hours before kickoff.',
       organizer: {
         id: 'host-1',
         name: 'Host User',
@@ -667,11 +669,16 @@ describe('Create Game 4-Page Flow — Updated Page 2 (Start/End Time) & Page 3 (
         area: 'Mishref',
         bio: '',
         favoriteSports: ['Padel'],
-        skillLevels: {},
+        skills: {},
         gamesPlayed: 5,
-        gamesOrganized: 2,
+        gamesHosted: 2,
+        attendanceRate: 100,
         rating: 4.9,
-        verified: true
+        privacy: {
+          showAge: false,
+          showPhone: false,
+          allowDirectInvites: true
+        }
       },
       participants: [
         {
@@ -701,4 +708,154 @@ describe('Create Game 4-Page Flow — Updated Page 2 (Start/End Time) & Page 3 (
     expect(container.textContent).toContain('Mishref Padel Club');
     expect(container.textContent).not.toMatch(/2 hours|120 min|duration/i);
   });
+
+  it('9. Reaching Page 4, navigating Back/Next, viewing summary, and native form submit/Enter create ZERO games until explicit Create Game click', async () => {
+    let resolveCreate: (() => void) | null = null;
+    createGameMock.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveCreate = resolve;
+        })
+    );
+
+    await renderModal();
+    await completeStep1('Explicit Submit Only');
+    await pickFutureDateOnStep2();
+
+    // Step 2 -> Step 3
+    await act(async () => {
+      (container.querySelector('[data-testid="create-game-next-btn"]') as HTMLButtonElement).click();
+    });
+    expect(createGameMock).not.toHaveBeenCalled();
+
+    // Select a venue on Step 3
+    await act(async () => {
+      (container.querySelector('[data-testid="mock-select-search-venue"]') as HTMLButtonElement).click();
+    });
+    expect(createGameMock).not.toHaveBeenCalled();
+
+    // Capture the Step 3 Next button DOM element before clicking Next to reach Step 4
+    const step3NextBtn = container.querySelector('[data-testid="create-game-next-btn"]') as HTMLButtonElement;
+    expect(step3NextBtn.type).toBe('button');
+
+    // Click Next to reach Page 4
+    await act(async () => {
+      step3NextBtn.click();
+    });
+
+    // Must be on Page 4 with summary visible and ZERO games created
+    expect(container.querySelector('[data-testid="create-game-step-4"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="create-game-summary"]')).not.toBeNull();
+    expect(createGameMock).not.toHaveBeenCalled();
+    expect(updateGameMock).not.toHaveBeenCalled();
+
+    // Verify React did NOT reuse the Step 3 Next button DOM node as the Create Game button, and submit button is type="button"
+    const submitBtn = container.querySelector('[data-testid="create-game-submit-btn"]') as HTMLButtonElement;
+    expect(submitBtn).not.toBeNull();
+    expect(submitBtn).not.toBe(step3NextBtn);
+    expect(submitBtn.type).toBe('button');
+
+    // Navigate Back -> Page 3 -> Page 2 -> Page 1 and Forward again to Page 4: ZERO games created
+    await act(async () => {
+      (container.querySelector('[data-testid="create-game-back-btn"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="create-game-back-btn"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="create-game-next-btn"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="create-game-next-btn"]') as HTMLButtonElement).click();
+    });
+    expect(container.querySelector('[data-testid="create-game-step-4"]')).not.toBeNull();
+    expect(createGameMock).not.toHaveBeenCalled();
+
+    // Native form submit event & pressing Enter in form must NOT create a game
+    const form = container.querySelector('form') as HTMLFormElement;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(createGameMock).not.toHaveBeenCalled();
+
+    // Now explicitly click the Create Game button -> enters loading state, blocks duplicate clicks, creates exactly ONE game
+    const finalCreateBtn = container.querySelector('[data-testid="create-game-submit-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      finalCreateBtn.click();
+    });
+
+    expect(createGameMock).toHaveBeenCalledTimes(1);
+    expect(finalCreateBtn.disabled).toBe(true);
+    expect(finalCreateBtn.textContent).toContain('Creating...');
+    expect(container.querySelector('[data-testid="create-game-success-banner"]')).toBeNull();
+
+    // Second click while in-flight must be ignored
+    await act(async () => {
+      finalCreateBtn.click();
+    });
+    expect(createGameMock).toHaveBeenCalledTimes(1);
+
+    // Only after backend confirms creation does success banner appear
+    await act(async () => {
+      resolveCreate?.();
+    });
+    expect(container.querySelector('[data-testid="create-game-success-banner"]')).not.toBeNull();
+  });
+
+  it('10. Failed submission shows error, preserves entered data without creating duplicates, and retrying succeeds', async () => {
+    createGameMock
+      .mockRejectedValueOnce(new Error('Network connection interrupted'))
+      .mockResolvedValueOnce(undefined);
+
+    await renderModal();
+    await completeStep1('Retryable Football Match');
+    const selectedDate = await pickFutureDateOnStep2();
+
+    // Step 2 -> Step 3 -> select venue -> Step 4
+    await act(async () => {
+      (container.querySelector('[data-testid="create-game-next-btn"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="mock-select-search-venue"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="create-game-next-btn"]') as HTMLButtonElement).click();
+    });
+
+    expect(createGameMock).not.toHaveBeenCalled();
+
+    // First explicit click fails
+    const submitBtn = container.querySelector('[data-testid="create-game-submit-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      submitBtn.click();
+    });
+
+    expect(createGameMock).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-testid="create-game-error-banner"]')?.textContent).toContain('Network connection interrupted');
+    expect(container.querySelector('[data-testid="create-game-success-banner"]')).toBeNull();
+    expect(setCreateGameModalOpenMock).not.toHaveBeenCalledWith(false);
+
+    // All entered info is preserved in the summary and button is re-enabled for retry
+    const summaryText = container.querySelector('[data-testid="create-game-summary"]')?.textContent || '';
+    expect(summaryText).toContain('Retryable Football Match');
+    expect(summaryText).toContain('Mishref Padel Club');
+    expect(submitBtn.disabled).toBe(false);
+
+    // Retry succeeds cleanly with the exact same preserved data
+    await act(async () => {
+      submitBtn.click();
+    });
+
+    expect(createGameMock).toHaveBeenCalledTimes(2);
+    expect(createGameMock.mock.calls[1][0]).toMatchObject({
+      title: 'Retryable Football Match',
+      sport: 'Padel',
+      date: selectedDate,
+      courtName: 'Mishref Padel Club',
+      address: 'Block 4, Mishref, Kuwait'
+    });
+    expect(container.querySelector('[data-testid="create-game-error-banner"]')).toBeNull();
+    expect(container.querySelector('[data-testid="create-game-success-banner"]')).not.toBeNull();
+  });
 });
+

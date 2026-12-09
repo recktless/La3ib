@@ -42,7 +42,8 @@ import {
   Minus,
   Plus,
   CheckCircle2,
-  Pencil
+  Pencil,
+  UserPlus
 } from 'lucide-react';
 import { MapLocationPicker, MapLocationValue } from './MapLocationPicker';
 import {
@@ -55,6 +56,7 @@ import {
   calculateFlooredPerPlayerShareKWD,
   GameFieldErrors,
   hasExplicitLocationCoordinates,
+  isEndTimeAfterStartTime,
   isOvernightTimeRange,
   validateCostSharing,
   validateGameInput
@@ -79,7 +81,6 @@ interface SportOption {
   value: SportType;
   labelEn: string;
   labelAr: string;
-  defaultPlayers: number;
   placeholderEn: string;
   placeholderAr: string;
 }
@@ -89,7 +90,6 @@ const SPORT_OPTIONS: SportOption[] = [
     value: 'Football',
     labelEn: 'Football',
     labelAr: 'كرة القدم',
-    defaultPlayers: 10,
     placeholderEn: 'e.g. Friday Night 5v5',
     placeholderAr: 'مثال: سداسيات الجمعة المسائية'
   },
@@ -97,7 +97,6 @@ const SPORT_OPTIONS: SportOption[] = [
     value: 'Padel',
     labelEn: 'Padel',
     labelAr: 'بادل',
-    defaultPlayers: 4,
     placeholderEn: 'e.g. Evening Padel Match',
     placeholderAr: 'مثال: مباراة بادل مسائية'
   },
@@ -105,7 +104,6 @@ const SPORT_OPTIONS: SportOption[] = [
     value: 'Basketball',
     labelEn: 'Basketball',
     labelAr: 'كرة السلة',
-    defaultPlayers: 10,
     placeholderEn: 'e.g. Full Court 5v5 Run',
     placeholderAr: 'مثال: مباراة كرة سلة 5 ضد 5'
   },
@@ -113,7 +111,6 @@ const SPORT_OPTIONS: SportOption[] = [
     value: 'Volleyball',
     labelEn: 'Volleyball',
     labelAr: 'كرة الطائرة',
-    defaultPlayers: 12,
     placeholderEn: 'e.g. Marina Beach Volleyball',
     placeholderAr: 'مثال: كرة طائرة شاطئية'
   },
@@ -121,7 +118,6 @@ const SPORT_OPTIONS: SportOption[] = [
     value: 'Tennis',
     labelEn: 'Tennis',
     labelAr: 'تنس',
-    defaultPlayers: 2,
     placeholderEn: 'e.g. Singles Tennis Set',
     placeholderAr: 'مثال: مباراة تنس فردي'
   },
@@ -129,7 +125,6 @@ const SPORT_OPTIONS: SportOption[] = [
     value: 'Badminton',
     labelEn: 'Badminton',
     labelAr: 'ريشة طائرة',
-    defaultPlayers: 4,
     placeholderEn: 'e.g. Doubles Badminton Session',
     placeholderAr: 'مثال: جلسة ريشة طائرة زوجي'
   },
@@ -137,7 +132,6 @@ const SPORT_OPTIONS: SportOption[] = [
     value: 'Other',
     labelEn: 'Other',
     labelAr: 'أخرى',
-    defaultPlayers: 8,
     placeholderEn: 'e.g. Weekend Friendly Match',
     placeholderAr: 'مثال: مباراة ودية نهاية الأسبوع'
   }
@@ -170,10 +164,6 @@ function pad2(n: number): string {
   return String(n).padStart(2, '0');
 }
 
-function formatDateYMD(d: Date): string {
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-}
-
 function parseYMD(dateStr: string): { year: number; month: number; day: number } | null {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
   const [year, month, day] = dateStr.split('-').map(Number);
@@ -181,48 +171,11 @@ function parseYMD(dateStr: string): { year: number; month: number; day: number }
   return { year, month, day };
 }
 
-function getOffsetLocalDate(daysOffset: number): string {
-  const d = new Date();
-  d.setDate(d.getDate() + daysOffset);
-  return formatDateYMD(d);
-}
-
 function timeToMinutes(hhmm: string): number | null {
   if (!/^\d{2}:\d{2}$/.test(hhmm)) return null;
   const [h, m] = hhmm.split(':').map(Number);
   if (h < 0 || h > 23 || m < 0 || m > 59) return null;
   return h * 60 + m;
-}
-
-function getSmartDefaultSchedule(): { date: string; startTime: string; endTime: string } {
-  const now = new Date();
-  const currentHour = now.getHours();
-
-  if (currentHour < 18) {
-    return {
-      date: formatDateYMD(now),
-      startTime: '19:00',
-      endTime: '20:30'
-    };
-  }
-
-  const nextHour = currentHour + 1;
-  if (nextHour <= 21) {
-    const startTime = `${pad2(nextHour)}:00`;
-    const endHour = nextHour + 1;
-    const endTime = `${pad2(endHour)}:30`;
-    return {
-      date: formatDateYMD(now),
-      startTime,
-      endTime
-    };
-  }
-
-  return {
-    date: getOffsetLocalDate(1),
-    startTime: '19:00',
-    endTime: '20:30'
-  };
 }
 
 function formatReadableDate(dateStr: string, lang: 'en' | 'ar'): string {
@@ -400,7 +353,7 @@ const CalendarDatePicker: React.FC<CalendarDatePickerProps> = ({
                   : isDayDisabled
                     ? 'text-slate-300 dark:text-slate-600 cursor-not-allowed'
                     : isCurrentDay
-                      ? 'bg-white dark:bg-[#131C31] border border-[#1246DF]/50 dark:border-[#05BCD1]/50 text-[#1246DF] dark:text-[#05BCD1] font-bold hover:bg-[#1246DF]/10 cursor-pointer'
+                      ? 'bg-white dark:bg-[#131C31] border border-slate-300 dark:border-slate-600 text-slate-900 dark:text-white font-bold hover:border-[#1246DF]/60 dark:hover:border-[#05BCD1]/60 cursor-pointer'
                       : 'text-slate-800 dark:text-slate-200 hover:bg-white dark:hover:bg-[#1B253D] cursor-pointer'
               }`}
             >
@@ -556,8 +509,6 @@ export const CreateGameModal: React.FC = () => {
     return undefined;
   };
 
-  const initialDefaultSchedule = getSmartDefaultSchedule();
-
   // Wizard step state (1 -> 2 -> 3 -> 4)
   const [currentStep, setCurrentStep] = useState<WizardStep>(1);
 
@@ -565,12 +516,12 @@ export const CreateGameModal: React.FC = () => {
   const [sport, setSport] = useState<SportType | ''>(() => createGamePrefill?.sport || '');
   const [title, setTitle] = useState(() => createGamePrefill?.title || '');
 
-  // Page 2: Date and time (independent Start time & End time)
-  const [date, setDate] = useState<string>(() => createGamePrefill?.date || initialDefaultSchedule.date);
-  const [startTime, setStartTime] = useState(() => createGamePrefill?.startTime || initialDefaultSchedule.startTime);
-  const [endTime, setEndTime] = useState(() => createGamePrefill?.endTime || initialDefaultSchedule.endTime);
+  // Page 2: Date and time (start unselected — no default date or times)
+  const [date, setDate] = useState<string>(() => createGamePrefill?.date || '');
+  const [startTime, setStartTime] = useState(() => createGamePrefill?.startTime || '');
+  const [endTime, setEndTime] = useState(() => createGamePrefill?.endTime || '');
 
-  // Page 3: Location (Google Maps venue search required; pin adjustable after search)
+  // Page 3: Location (Google Maps venue search required; pin adjustable after search; Indoor/Outdoor optional & neutral)
   const [courtName, setCourtName] = useState(() => createGamePrefill?.courtName || '');
   const [area, setArea] = useState<KuwaitArea | string>(() => createGamePrefill?.area || '');
   const [address, setAddress] = useState(() => createGamePrefill?.address || '');
@@ -579,22 +530,24 @@ export const CreateGameModal: React.FC = () => {
     hasPrefilledVenue(createGamePrefill)
   );
   const [selectedVenuePlaceId, setSelectedVenuePlaceId] = useState<string | null>(null);
-  const [isIndoor, setIsIndoor] = useState(() => createGamePrefill?.isIndoor ?? false);
+  const [isIndoor, setIsIndoor] = useState<boolean | null>(() =>
+    typeof createGamePrefill?.isIndoor === 'boolean' ? createGamePrefill.isIndoor : null
+  );
 
-  // Page 4: Players & preferences
+  // Page 4: Players & preferences (required selections initialize empty — no defaults)
   const [maxPlayers, setMaxPlayers] = useState<number | ''>(() =>
     typeof createGamePrefill?.maxPlayers === 'number' && Number.isFinite(createGamePrefill.maxPlayers)
       ? createGamePrefill.maxPlayers
-      : 10
+      : ''
   );
-  const [hasManuallyEditedPlayers, setHasManuallyEditedPlayers] = useState(() => Boolean(createGamePrefill?.maxPlayers));
-  const [skillLevel, setSkillLevel] = useState<SkillLevel | ''>(() => createGamePrefill?.skillLevel || 'Any level');
+  const [skillLevel, setSkillLevel] = useState<SkillLevel | ''>(() => createGamePrefill?.skillLevel || '');
   const [gender, setGender] = useState<GenderPreference>(() => createGamePrefill?.gender || 'Everyone');
   const [visibility, setVisibility] = useState<GameVisibility>(() => createGamePrefill?.visibility || 'Public');
   const [description, setDescription] = useState(() => createGamePrefill?.description || '');
   const [selectedFriendIds, setSelectedFriendIds] = useState<string[]>([]);
 
   // Page 4 Optional Collapsible Dropdowns (strictly collapsed by default)
+  const [invitePlayersOpen, setInvitePlayersOpen] = useState(false);
   const [shareBookingOpen, setShareBookingOpen] = useState(false);
   const [splitCostOpen, setSplitCostOpen] = useState(false);
 
@@ -684,31 +637,27 @@ export const CreateGameModal: React.FC = () => {
     setErrorMessage(null);
     setFieldErrors({});
     setHasAttemptedSubmit(false);
+    setInvitePlayersOpen(false);
     setShareBookingOpen(false);
     setSplitCostOpen(false);
 
     if (createGamePrefill) {
-      const defaults = getSmartDefaultSchedule();
-      const nextStart = createGamePrefill.startTime || defaults.startTime;
-      const nextEnd = createGamePrefill.endTime || defaults.endTime;
-
       setAttachedBookingRemoved(false);
       setTitle(createGamePrefill.title || '');
       setSport(createGamePrefill.sport || '');
-      setDate(createGamePrefill.date || defaults.date);
-      setStartTime(nextStart);
-      setEndTime(nextEnd);
+      setDate(createGamePrefill.date || '');
+      setStartTime(createGamePrefill.startTime || '');
+      setEndTime(createGamePrefill.endTime || '');
 
       setCourtName(createGamePrefill.courtName || '');
       setArea(createGamePrefill.area || '');
       setAddress(createGamePrefill.address || '');
-      setIsIndoor(createGamePrefill.isIndoor ?? false);
+      setIsIndoor(typeof createGamePrefill.isIndoor === 'boolean' ? createGamePrefill.isIndoor : null);
       setMaxPlayers(
         typeof createGamePrefill.maxPlayers === 'number' && Number.isFinite(createGamePrefill.maxPlayers)
           ? createGamePrefill.maxPlayers
-          : 10
+          : ''
       );
-      setHasManuallyEditedPlayers(Boolean(createGamePrefill.maxPlayers));
       setTotalCourtCostKWD(
         typeof createGamePrefill.totalCourtCostKWD === 'number' && Number.isFinite(createGamePrefill.totalCourtCostKWD)
           ? createGamePrefill.totalCourtCostKWD
@@ -717,7 +666,7 @@ export const CreateGameModal: React.FC = () => {
       const initialConfirmedCost = resolveInitialConfirmedCost(createGamePrefill);
       setConfirmedVenueCostKWD(initialConfirmedCost);
       setServerVerifiedBookingCostKWD(initialConfirmedCost);
-      setSkillLevel(createGamePrefill.skillLevel || 'Any level');
+      setSkillLevel(createGamePrefill.skillLevel || '');
       setDescription(createGamePrefill.description || '');
       setGender(createGamePrefill.gender || 'Everyone');
       setVisibility(createGamePrefill.visibility || 'Public');
@@ -738,25 +687,23 @@ export const CreateGameModal: React.FC = () => {
         setWamdPhoneNumber('');
       }
     } else {
-      const defaults = getSmartDefaultSchedule();
       setTitle('');
       setSport('');
-      setDate(defaults.date);
-      setStartTime(defaults.startTime);
-      setEndTime(defaults.endTime);
+      setDate('');
+      setStartTime('');
+      setEndTime('');
       setCourtName('');
       setArea('');
       setAddress('');
       setMapLocation(null);
       setHasSelectedVenueFromSearch(false);
       setSelectedVenuePlaceId(null);
-      setIsIndoor(false);
-      setMaxPlayers(10);
-      setHasManuallyEditedPlayers(false);
+      setIsIndoor(null);
+      setMaxPlayers('');
       setTotalCourtCostKWD('');
       setConfirmedVenueCostKWD(undefined);
       setServerVerifiedBookingCostKWD(undefined);
-      setSkillLevel('Any level');
+      setSkillLevel('');
       setGender('Everyone');
       setVisibility('Public');
       setDescription('');
@@ -838,9 +785,6 @@ export const CreateGameModal: React.FC = () => {
     !isPrivilegeLoading &&
     (effectiveDailyLimitReached || effectiveCooldownActive);
 
-  const isSubmitDisabled =
-    isRestricted || isPrivilegeLoading || isHostingLimitBlocked || submitting || Boolean(successMessage);
-
   if (!createGameModalOpen) return null;
 
   const numericMaxPlayers =
@@ -849,6 +793,14 @@ export const CreateGameModal: React.FC = () => {
       : maxPlayers === ''
         ? 0
         : parseInt(String(maxPlayers), 10);
+  const hasValidMaxPlayers =
+    maxPlayers !== '' &&
+    Number.isInteger(numericMaxPlayers) &&
+    numericMaxPlayers >= 2 &&
+    numericMaxPlayers <= 30;
+  const hasSelectedSkillLevel = Boolean(skillLevel);
+  const hasRequiredPage4Selections = hasValidMaxPlayers && hasSelectedSkillLevel;
+
   const numericTotalCourtCost =
     totalCourtCostKWD === '' || totalCourtCostKWD === null || totalCourtCostKWD === undefined
       ? 0
@@ -856,6 +808,10 @@ export const CreateGameModal: React.FC = () => {
   const safeTotalCost = Number.isFinite(numericTotalCourtCost) && numericTotalCourtCost >= 0 ? numericTotalCourtCost : 0;
   const pricePerPlayer = calculateFlooredPerPlayerShareKWD(safeTotalCost, numericMaxPlayers);
 
+  const hasRequiredSchedule = Boolean(date.trim() && startTime.trim() && endTime.trim());
+  const hasInvalidTimeOrder = Boolean(
+    startTime.trim() && endTime.trim() && !isEndTimeAfterStartTime(startTime, endTime)
+  );
   const isOvernightSelection = isOvernightTimeRange(startTime, endTime);
   const hasValidSelectedVenue = Boolean(
     hasSelectedVenueFromSearch &&
@@ -863,6 +819,20 @@ export const CreateGameModal: React.FC = () => {
     mapLocation &&
     isLocationInKuwait(mapLocation.latitude, mapLocation.longitude)
   );
+
+  const isNextDisabled =
+    (currentStep === 2 && !hasRequiredSchedule) ||
+    (currentStep === 3 && !hasValidSelectedVenue);
+
+  const isSubmitDisabled =
+    isRestricted ||
+    isPrivilegeLoading ||
+    isHostingLimitBlocked ||
+    submitting ||
+    Boolean(successMessage) ||
+    !hasRequiredSchedule ||
+    !hasValidSelectedVenue ||
+    !hasRequiredPage4Selections;
 
   const buildValidationSnapshot = () =>
     validateGameInput(
@@ -902,9 +872,27 @@ export const CreateGameModal: React.FC = () => {
     effectiveLanguage
   );
 
+  const liveEndTimeError = hasInvalidTimeOrder
+    ? t(
+        'End time must be after start time (overnight games past midnight are supported).',
+        'يجب أن يكون وقت الانتهاء بعد وقت البدء (يدعم المباريات التي تستمر بعد منتصف الليل).'
+      )
+    : undefined;
+
+  const liveMaxPlayersError =
+    maxPlayers !== '' && !hasValidMaxPlayers
+      ? numericMaxPlayers < 2
+        ? t('Maximum players must be at least 2.', 'الحد الأدنى لعدد اللاعبين هو 2.')
+        : numericMaxPlayers > 30
+          ? t('Maximum players cannot exceed 30.', 'لا يمكن أن يتجاوز العدد الأقصى للاعبين 30.')
+          : t('Maximum players must be a whole number.', 'يجب أن يكون العدد الأقصى للاعبين رقماً صحيحاً.')
+      : undefined;
+
   const displayedErrors: GameFieldErrors = {
     ...fieldErrors,
     ...(hasAttemptedSubmit ? buildValidationSnapshot().errors : {}),
+    ...(liveEndTimeError ? { endTime: liveEndTimeError } : {}),
+    ...(liveMaxPlayersError ? { maxPlayers: liveMaxPlayersError } : {}),
     ...(costSharingEnabled && liveCostValidation.errors.totalCourtCostKWD
       ? { totalCourtCostKWD: liveCostValidation.errors.totalCourtCostKWD }
       : {}),
@@ -1030,9 +1018,6 @@ export const CreateGameModal: React.FC = () => {
     setSport(option.value);
     clearFieldError('sport');
     setErrorMessage(null);
-    if (!hasManuallyEditedPlayers && !isEditingGame) {
-      setMaxPlayers(option.defaultPlayers);
-    }
   };
 
   const handleStartTimeChange = (newStart: string) => {
@@ -1471,7 +1456,7 @@ export const CreateGameModal: React.FC = () => {
           latitude: finalLatitude,
           longitude: finalLongitude,
           locationLabel: finalLocationLabel,
-          isIndoor,
+          ...(isIndoor !== null ? { isIndoor } : {}),
           maxPlayers: validatedMaxPlayers,
           totalCourtCostKWD: validatedTotalCost,
           confirmedVenueCostKWD: (attachedBookingRemoved && confirmedVenueCostKWD === undefined
@@ -1505,7 +1490,7 @@ export const CreateGameModal: React.FC = () => {
           latitude: finalLatitude,
           longitude: finalLongitude,
           locationLabel: finalLocationLabel,
-          isIndoor,
+          ...(isIndoor !== null ? { isIndoor } : {}),
           maxPlayers: validatedMaxPlayers,
           totalCourtCostKWD: validatedTotalCost,
           confirmedVenueCostKWD,
@@ -1957,12 +1942,19 @@ export const CreateGameModal: React.FC = () => {
                     >
                       {t('Game Date', 'تاريخ المباراة')} <span className="text-rose-500">*</span>
                     </label>
-                    {date && (
+                    {date ? (
                       <span
                         data-testid="selected-date-readout"
                         className="text-xs font-semibold text-[#1246DF] dark:text-[#05BCD1]"
                       >
                         {formatReadableDate(date, effectiveLanguage)}
+                      </span>
+                    ) : (
+                      <span
+                        data-testid="date-unselected-placeholder"
+                        className="text-xs font-medium text-slate-400 dark:text-slate-500"
+                      >
+                        {t('No date selected', 'لم يتم اختيار تاريخ')}
                       </span>
                     )}
                   </div>
@@ -2030,17 +2022,20 @@ export const CreateGameModal: React.FC = () => {
                         }}
                         aria-invalid={Boolean(displayedErrors.startTime)}
                         aria-describedby={displayedErrors.startTime ? 'game-form-error-startTime' : undefined}
-                        className={`w-full min-h-[52px] px-4 py-3 rounded-xl border flex items-center justify-between gap-2 text-sm font-bold transition-colors ${
+                        className={`w-full min-h-[52px] px-4 py-3 rounded-xl border flex items-center justify-between gap-2 text-sm transition-colors ${
                           isDateTimeLocked
-                            ? 'bg-slate-100 dark:bg-[#1B253D] border-slate-200 dark:border-[#22304E] text-slate-500 cursor-not-allowed'
+                            ? 'bg-slate-100 dark:bg-[#1B253D] border-slate-200 dark:border-[#22304E] text-slate-500 font-bold cursor-not-allowed'
                             : displayedErrors.startTime
                               ? 'bg-slate-50 dark:bg-[#0B1120] border-rose-400 dark:border-rose-600 text-slate-900 dark:text-white cursor-pointer'
                               : 'bg-slate-50 dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] text-slate-900 dark:text-white hover:border-[#1246DF] dark:hover:border-[#05BCD1] cursor-pointer'
                         }`}
                       >
                         <span className="flex items-center gap-2.5 min-w-0">
-                          <Clock className="w-4 h-4 text-[#1246DF] dark:text-[#05BCD1] shrink-0" />
-                          <span data-testid="selected-start-time" className="truncate">
+                          <Clock className={`w-4 h-4 shrink-0 ${startTime ? 'text-[#1246DF] dark:text-[#05BCD1]' : 'text-slate-400 dark:text-slate-500'}`} />
+                          <span
+                            data-testid="selected-start-time"
+                            className={`truncate ${startTime ? 'font-bold text-slate-900 dark:text-white' : 'font-medium text-slate-400 dark:text-slate-500'}`}
+                          >
                             {startTime
                               ? formatTime12Hour(startTime, language)
                               : t('Select start time', 'اختر وقت البداية')}
@@ -2048,7 +2043,7 @@ export const CreateGameModal: React.FC = () => {
                         </span>
                         {!isDateTimeLocked && (
                           <span className="text-xs font-semibold text-[#1246DF] dark:text-[#05BCD1] shrink-0">
-                            {t('Change', 'تغيير')}
+                            {startTime ? t('Change', 'تغيير') : t('Select', 'اختر')}
                           </span>
                         )}
                       </button>
@@ -2082,17 +2077,20 @@ export const CreateGameModal: React.FC = () => {
                         }}
                         aria-invalid={Boolean(displayedErrors.endTime)}
                         aria-describedby={displayedErrors.endTime ? 'game-form-error-endTime' : undefined}
-                        className={`w-full min-h-[52px] px-4 py-3 rounded-xl border flex items-center justify-between gap-2 text-sm font-bold transition-colors ${
+                        className={`w-full min-h-[52px] px-4 py-3 rounded-xl border flex items-center justify-between gap-2 text-sm transition-colors ${
                           isDateTimeLocked
-                            ? 'bg-slate-100 dark:bg-[#1B253D] border-slate-200 dark:border-[#22304E] text-slate-500 cursor-not-allowed'
+                            ? 'bg-slate-100 dark:bg-[#1B253D] border-slate-200 dark:border-[#22304E] text-slate-500 font-bold cursor-not-allowed'
                             : displayedErrors.endTime
                               ? 'bg-slate-50 dark:bg-[#0B1120] border-rose-400 dark:border-rose-600 text-slate-900 dark:text-white cursor-pointer'
                               : 'bg-slate-50 dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] text-slate-900 dark:text-white hover:border-[#1246DF] dark:hover:border-[#05BCD1] cursor-pointer'
                         }`}
                       >
                         <span className="flex items-center gap-2.5 min-w-0">
-                          <Clock className="w-4 h-4 text-[#1246DF] dark:text-[#05BCD1] shrink-0" />
-                          <span data-testid="selected-end-time" className="truncate">
+                          <Clock className={`w-4 h-4 shrink-0 ${endTime ? 'text-[#1246DF] dark:text-[#05BCD1]' : 'text-slate-400 dark:text-slate-500'}`} />
+                          <span
+                            data-testid="selected-end-time"
+                            className={`truncate ${endTime ? 'font-bold text-slate-900 dark:text-white' : 'font-medium text-slate-400 dark:text-slate-500'}`}
+                          >
                             {endTime
                               ? formatTime12Hour(endTime, language)
                               : t('Select end time', 'اختر وقت النهاية')}
@@ -2100,7 +2098,7 @@ export const CreateGameModal: React.FC = () => {
                         </span>
                         {!isDateTimeLocked && (
                           <span className="text-xs font-semibold text-[#1246DF] dark:text-[#05BCD1] shrink-0">
-                            {t('Change', 'تغيير')}
+                            {endTime ? t('Change', 'تغيير') : t('Select', 'اختر')}
                           </span>
                         )}
                       </button>
@@ -2130,6 +2128,22 @@ export const CreateGameModal: React.FC = () => {
                           'هذه المباراة تستمر بعد منتصف الليل وتنتهي في اليوم التالي.'
                         )}
                       </span>
+                    </div>
+                  )}
+
+                  {/* Required Schedule Prompt when any date/time field is unselected */}
+                  {!hasRequiredSchedule && (
+                    <div
+                      data-testid="schedule-required-prompt"
+                      className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-[#22304E] text-xs text-slate-600 dark:text-slate-300 flex items-start gap-2.5"
+                    >
+                      <Info className="w-4 h-4 shrink-0 mt-0.5 text-[#1246DF] dark:text-[#05BCD1]" />
+                      <p className="leading-relaxed">
+                        {t(
+                          'Select a game date, start time, and end time to continue.',
+                          'اختر تاريخ المباراة ووقت البداية ووقت النهاية للمتابعة.'
+                        )}
+                      </p>
                     </div>
                   )}
 
@@ -2288,17 +2302,29 @@ export const CreateGameModal: React.FC = () => {
                   )}
                 </div>
 
-                {/* Court Type (Outdoor / Indoor) */}
+                {/* Indoor / Outdoor Preference (Optional — neutral unselected initial state) */}
                 <div>
-                  <span className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-1.5">
-                    {t('Court Type', 'نوع الملعب')}
-                  </span>
-                  <div className="flex min-h-[44px] max-w-xs rounded-xl bg-slate-100 dark:bg-[#0B1120] p-1 border border-slate-200 dark:border-[#22304E]">
+                  <div className="flex items-center justify-between max-w-xs mb-1.5">
+                    <span className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
+                      {t('Indoor / Outdoor', 'داخلي / خارجي')}
+                    </span>
+                    <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500">
+                      {t('Optional', 'اختياري')}
+                    </span>
+                  </div>
+                  <div
+                    role="group"
+                    aria-label={t('Indoor or Outdoor preference', 'تفضيل الملعب الداخلي أو الخارجي')}
+                    data-testid="indoor-outdoor-selector"
+                    className="flex min-h-[44px] max-w-xs rounded-xl bg-slate-100 dark:bg-[#0B1120] p-1 border border-slate-200 dark:border-[#22304E]"
+                  >
                     <button
                       type="button"
-                      onClick={() => setIsIndoor(false)}
+                      data-testid="court-type-outdoor"
+                      aria-pressed={isIndoor === false}
+                      onClick={() => setIsIndoor(prev => (prev === false ? null : false))}
                       className={`flex-1 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
-                        !isIndoor
+                        isIndoor === false
                           ? 'bg-[#1246DF] dark:bg-[#05BCD1] text-white dark:text-slate-950 font-bold'
                           : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                       }`}
@@ -2307,9 +2333,11 @@ export const CreateGameModal: React.FC = () => {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setIsIndoor(true)}
+                      data-testid="court-type-indoor"
+                      aria-pressed={isIndoor === true}
+                      onClick={() => setIsIndoor(prev => (prev === true ? null : true))}
                       className={`flex-1 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
-                        isIndoor
+                        isIndoor === true
                           ? 'bg-[#1246DF] dark:bg-[#05BCD1] text-white dark:text-slate-950 font-bold'
                           : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                       }`}
@@ -2338,13 +2366,13 @@ export const CreateGameModal: React.FC = () => {
                   <div className="flex items-center gap-2.5">
                     <button
                       type="button"
+                      data-testid="decrease-players-btn"
                       aria-label={t('Decrease players', 'تقليل عدد اللاعبين')}
                       onClick={() => {
-                        const current = numericMaxPlayers || 2;
-                        const next = Math.max(2, current - 1);
+                        const next = maxPlayers === '' ? 2 : Math.max(2, numericMaxPlayers - 1);
                         setMaxPlayers(next);
-                        setHasManuallyEditedPlayers(true);
                         clearFieldError('maxPlayers');
+                        setErrorMessage(null);
                       }}
                       className="w-11 h-11 rounded-xl border border-slate-200 dark:border-[#22304E] bg-slate-50 dark:bg-[#0B1120] hover:bg-slate-100 dark:hover:bg-[#1B253D] text-slate-700 dark:text-slate-200 flex items-center justify-center transition-colors cursor-pointer shrink-0"
                     >
@@ -2357,13 +2385,14 @@ export const CreateGameModal: React.FC = () => {
                       min={2}
                       max={30}
                       required
+                      placeholder="—"
                       aria-invalid={Boolean(displayedErrors.maxPlayers)}
                       aria-describedby={displayedErrors.maxPlayers ? 'game-form-error-maxPlayers' : undefined}
                       value={maxPlayers}
                       onChange={(e) => {
                         const raw = e.target.value;
-                        setHasManuallyEditedPlayers(true);
                         clearFieldError('maxPlayers');
+                        setErrorMessage(null);
                         if (raw === '') {
                           setMaxPlayers('');
                         } else {
@@ -2371,7 +2400,7 @@ export const CreateGameModal: React.FC = () => {
                           setMaxPlayers(Number.isNaN(parsed) ? '' : parsed);
                         }
                       }}
-                      className={`w-24 min-h-[44px] text-center bg-slate-50 dark:bg-[#0B1120] border rounded-xl px-3 py-2 text-base font-bold text-slate-900 dark:text-white focus:outline-none ${
+                      className={`w-24 min-h-[44px] text-center bg-slate-50 dark:bg-[#0B1120] border rounded-xl px-3 py-2 text-base font-bold text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none ${
                         displayedErrors.maxPlayers
                           ? 'border-rose-400 dark:border-rose-600'
                           : 'border-slate-200 dark:border-[#22304E] focus:border-[#1246DF] dark:focus:border-[#05BCD1]'
@@ -2380,13 +2409,13 @@ export const CreateGameModal: React.FC = () => {
 
                     <button
                       type="button"
+                      data-testid="increase-players-btn"
                       aria-label={t('Increase players', 'زيادة عدد اللاعبين')}
                       onClick={() => {
-                        const current = numericMaxPlayers || 2;
-                        const next = Math.min(30, current + 1);
+                        const next = maxPlayers === '' ? 2 : Math.min(30, numericMaxPlayers + 1);
                         setMaxPlayers(next);
-                        setHasManuallyEditedPlayers(true);
                         clearFieldError('maxPlayers');
+                        setErrorMessage(null);
                       }}
                       className="w-11 h-11 rounded-xl border border-slate-200 dark:border-[#22304E] bg-slate-50 dark:bg-[#0B1120] hover:bg-slate-100 dark:hover:bg-[#1B253D] text-slate-700 dark:text-slate-200 flex items-center justify-center transition-colors cursor-pointer shrink-0"
                     >
@@ -2395,15 +2424,17 @@ export const CreateGameModal: React.FC = () => {
 
                     <div className="flex flex-wrap items-center gap-1.5 flex-1">
                       {currentPlayerPresets.map((count) => {
-                        const isSelected = numericMaxPlayers === count;
+                        const isSelected = maxPlayers !== '' && numericMaxPlayers === count;
                         return (
                           <button
                             key={count}
                             type="button"
+                            data-testid={`player-preset-${count}`}
+                            aria-pressed={isSelected}
                             onClick={() => {
                               setMaxPlayers(count);
-                              setHasManuallyEditedPlayers(true);
                               clearFieldError('maxPlayers');
+                              setErrorMessage(null);
                             }}
                             className={`min-w-[40px] h-9 px-2.5 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
                               isSelected
@@ -2435,17 +2466,23 @@ export const CreateGameModal: React.FC = () => {
                   <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-2">
                     {t('Skill Level', 'مستوى اللعب')} <span className="text-rose-500">*</span>
                   </label>
-                  <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+                  <div
+                    role="group"
+                    aria-label={t('Skill level selection', 'اختيار مستوى اللعب')}
+                    className="grid grid-cols-3 sm:grid-cols-6 gap-2"
+                  >
                     {SKILL_LEVEL_OPTIONS.map((opt) => {
                       const isSelected = skillLevel === opt.value;
                       return (
                         <button
                           key={opt.value}
                           type="button"
+                          data-testid={`skill-level-${opt.value.toLowerCase().replace(/\s+/g, '-')}`}
                           aria-pressed={isSelected}
                           onClick={() => {
                             setSkillLevel(opt.value);
                             clearFieldError('skillLevel');
+                            setErrorMessage(null);
                           }}
                           className={`min-h-[40px] px-2.5 py-2 rounded-xl border text-xs font-semibold transition-colors cursor-pointer ${
                             isSelected
@@ -2469,6 +2506,32 @@ export const CreateGameModal: React.FC = () => {
                     </p>
                   )}
                 </div>
+
+                {/* Required Page 4 Prompt when player count or skill level is unselected */}
+                {!hasRequiredPage4Selections && (
+                  <div
+                    data-testid="page4-required-prompt"
+                    className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-[#22304E] text-xs text-slate-600 dark:text-slate-300 flex items-start gap-2.5"
+                  >
+                    <Info className="w-4 h-4 shrink-0 mt-0.5 text-[#1246DF] dark:text-[#05BCD1]" />
+                    <p className="leading-relaxed">
+                      {!hasValidMaxPlayers && !hasSelectedSkillLevel
+                        ? t(
+                            'Select the number of players and a skill level to create your game.',
+                            'اختر عدد اللاعبين ومستوى اللعب لإنشاء المباراة.'
+                          )
+                        : !hasValidMaxPlayers
+                          ? t(
+                              'Select the number of players to create your game.',
+                              'اختر عدد اللاعبين لإنشاء المباراة.'
+                            )
+                          : t(
+                              'Select a skill level to create your game.',
+                              'اختر مستوى اللعب لإنشاء المباراة.'
+                            )}
+                    </p>
+                  </div>
+                )}
 
                 {/* Gender Preference & Visibility */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -2540,55 +2603,102 @@ export const CreateGameModal: React.FC = () => {
                   />
                 </div>
 
-                {/* Quick Invite Friends (Optional) */}
-                {inviteCandidates.length > 0 && (
-                  <div>
-                    <div className="flex items-center justify-between mb-2">
-                      <span className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
-                        {t('Quick Invite Friends', 'دعوة سريعة للأصدقاء')}
-                      </span>
-                      <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500">
-                        {t('Optional', 'اختياري')}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                      {inviteCandidates.map(friend => {
-                        const isSelected = selectedFriendIds.includes(friend.id);
-                        return (
-                          <button
-                            key={friend.id}
-                            type="button"
-                            onClick={() => toggleFriend(friend.id)}
-                            className={`flex items-center gap-2 p-2 rounded-xl border text-start cursor-pointer transition-colors ${
-                              isSelected
-                                ? 'bg-[#1246DF]/[0.06] dark:bg-[#05BCD1]/10 border-[#1246DF] dark:border-[#05BCD1] text-slate-900 dark:text-white'
-                                : 'bg-white dark:bg-[#0B1120] border-slate-200 dark:border-[#22304E] text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-600'
-                            }`}
-                          >
-                            <img
-                              src={friend.avatar}
-                              alt={friend.name}
-                              className="w-7 h-7 rounded-full object-cover shrink-0"
-                            />
-                            <div className="min-w-0 flex-1">
-                              <p className="text-xs font-bold text-slate-900 dark:text-white truncate">{friend.name.split(' ')[0]}</p>
-                              <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
-                                {getKuwaitAreaLabel(friend.area as any, language)}
-                              </p>
-                            </div>
-                            {isSelected && <Check className="w-3.5 h-3.5 text-[#1246DF] dark:text-[#05BCD1] shrink-0" />}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-
                 {/* ==========================================================
                     OPTIONAL COLLAPSIBLE DROPDOWNS (Collapsed by default)
                    ========================================================== */}
                 <div className="space-y-3 pt-1">
-                  {/* Collapsible #1: Share booking */}
+                  {/* Collapsible #1: Invite Players (Optional, collapsed by default) */}
+                  <div className="rounded-2xl border border-slate-200 dark:border-[#22304E] bg-slate-50/70 dark:bg-[#0B1120] overflow-hidden">
+                    <button
+                      type="button"
+                      data-testid="toggle-invite-players"
+                      aria-expanded={invitePlayersOpen}
+                      aria-controls="invite-players-panel"
+                      onClick={() => setInvitePlayersOpen(prev => !prev)}
+                      className="w-full min-h-[54px] flex items-center justify-between gap-3 px-4 py-3.5 text-start hover:bg-slate-100/70 dark:hover:bg-[#131C31]/70 transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-8 h-8 rounded-lg bg-white dark:bg-[#131C31] border border-slate-200 dark:border-[#22304E] text-[#1246DF] dark:text-[#05BCD1] flex items-center justify-center shrink-0">
+                          <UserPlus className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="text-sm font-bold text-slate-900 dark:text-white">
+                              {t('Invite Players', 'دعوة لاعبين')}
+                            </span>
+                            <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500">
+                              {t('Optional', 'اختياري')}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            {selectedFriendIds.length > 0
+                              ? t(
+                                  `${selectedFriendIds.length} player${selectedFriendIds.length === 1 ? '' : 's'} selected`,
+                                  `تم اختيار ${selectedFriendIds.length} لاعب`
+                                )
+                              : t('Invite players to join your game', 'ادعُ لاعبين للانضمام إلى مباراتك')}
+                          </p>
+                        </div>
+                      </div>
+                      <ChevronDown
+                        className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-200 ${
+                          invitePlayersOpen ? 'rotate-180' : 'rotate-0'
+                        }`}
+                      />
+                    </button>
+
+                    {invitePlayersOpen && (
+                      <div
+                        id="invite-players-panel"
+                        data-testid="invite-players-panel"
+                        className="px-4 pb-4 pt-3 border-t border-slate-200/80 dark:border-[#22304E]"
+                      >
+                        {inviteCandidates.length > 0 ? (
+                          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                            {inviteCandidates.map(friend => {
+                              const isSelected = selectedFriendIds.includes(friend.id);
+                              return (
+                                <button
+                                  key={friend.id}
+                                  type="button"
+                                  data-testid={`invite-player-${friend.id}`}
+                                  aria-pressed={isSelected}
+                                  onClick={() => toggleFriend(friend.id)}
+                                  className={`flex items-center gap-2 p-2 rounded-xl border text-start cursor-pointer transition-colors ${
+                                    isSelected
+                                      ? 'bg-[#1246DF]/[0.06] dark:bg-[#05BCD1]/10 border-[#1246DF] dark:border-[#05BCD1] text-slate-900 dark:text-white'
+                                      : 'bg-white dark:bg-[#131C31] border-slate-200 dark:border-[#22304E] text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-600'
+                                  }`}
+                                >
+                                  <img
+                                    src={friend.avatar}
+                                    alt={friend.name}
+                                    className="w-7 h-7 rounded-full object-cover shrink-0"
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    <p className="text-xs font-bold text-slate-900 dark:text-white truncate">{friend.name.split(' ')[0]}</p>
+                                    <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                                      {getKuwaitAreaLabel(friend.area as any, language)}
+                                    </p>
+                                  </div>
+                                  {isSelected && <Check className="w-3.5 h-3.5 text-[#1246DF] dark:text-[#05BCD1] shrink-0" />}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <p className="text-xs text-slate-500 dark:text-slate-400">
+                            {t(
+                              'No players available to invite right now. You can share your game link after creating it.',
+                              'لا يوجد لاعبون متاحون للدعوة حالياً. يمكنك مشاركة رابط المباراة بعد إنشائها.'
+                            )}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Collapsible #2: Share booking */}
                   <div className="rounded-2xl border border-slate-200 dark:border-[#22304E] bg-slate-50/70 dark:bg-[#0B1120] overflow-hidden">
                     <button
                       type="button"
@@ -3145,8 +3255,9 @@ export const CreateGameModal: React.FC = () => {
                           {resolvedSummaryArea
                             ? ` · ${getKuwaitAreaLabel(resolvedSummaryArea as any, language)}`
                             : ''}
-                          {' · '}
-                          {isIndoor ? t('Indoor', 'داخلي') : t('Outdoor', 'خارجي')}
+                          {isIndoor !== null
+                            ? ` · ${isIndoor ? t('Indoor', 'داخلي') : t('Outdoor', 'خارجي')}`
+                            : ''}
                         </dd>
                         {address.trim() && (
                           <dd className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
@@ -3172,10 +3283,16 @@ export const CreateGameModal: React.FC = () => {
                         </dt>
                         <dd className="font-semibold text-slate-900 dark:text-white mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                           <span>
-                            {numericMaxPlayers || '—'} {t('players', 'لاعبين')}
+                            {hasValidMaxPlayers
+                              ? `${numericMaxPlayers} ${t('players', 'لاعبين')}`
+                              : t('Players not selected', 'لم يتم تحديد العدد')}
                           </span>
                           <span className="text-slate-400">·</span>
-                          <span>{skillLabel(skillLevel)}</span>
+                          <span>
+                            {hasSelectedSkillLevel
+                              ? skillLabel(skillLevel)
+                              : t('Skill not selected', 'لم يتم اختيار المستوى')}
+                          </span>
                           <span className="text-slate-400">·</span>
                           <span>{genderLabel(gender)}</span>
                           <span className="text-slate-400">·</span>
@@ -3267,10 +3384,10 @@ export const CreateGameModal: React.FC = () => {
                   key="create-game-next-action"
                   type="button"
                   data-testid="create-game-next-btn"
-                  disabled={currentStep === 3 && !hasValidSelectedVenue}
+                  disabled={isNextDisabled}
                   onClick={handleNextStep}
                   className={`min-h-[44px] px-6 py-2.5 rounded-xl font-bold text-xs sm:text-sm flex items-center gap-1.5 transition-colors ${
-                    currentStep === 3 && !hasValidSelectedVenue
+                    isNextDisabled
                       ? 'bg-slate-200 dark:bg-slate-800 text-slate-400 dark:text-slate-500 cursor-not-allowed'
                       : 'bg-[#1246DF] hover:bg-[#0E38B5] dark:bg-[#05BCD1] dark:hover:bg-[#04A6B9] text-white dark:text-slate-950 cursor-pointer shadow-xs'
                   }`}
@@ -3283,13 +3400,13 @@ export const CreateGameModal: React.FC = () => {
                   key="create-game-submit-action"
                   type="button"
                   data-testid="create-game-submit-btn"
-                  disabled={isSubmitDisabled || !hasValidSelectedVenue}
+                  disabled={isSubmitDisabled}
                   onClick={handleExplicitSubmit}
                   onKeyDown={(e) => {
-                    if (isSubmitDisabled || !hasValidSelectedVenue) e.preventDefault();
+                    if (isSubmitDisabled) e.preventDefault();
                   }}
                   className={`min-h-[44px] px-6 py-2.5 rounded-xl font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors ${
-                    isSubmitDisabled || !hasValidSelectedVenue
+                    isSubmitDisabled
                       ? 'bg-slate-200 dark:bg-slate-800 text-slate-400 dark:text-slate-500 cursor-not-allowed'
                       : 'bg-[#1246DF] hover:bg-[#0E38B5] dark:bg-[#05BCD1] dark:hover:bg-[#04A6B9] text-white dark:text-slate-950 cursor-pointer shadow-xs'
                   }`}

@@ -512,7 +512,7 @@ export interface Game {
   latitude?: number; // WGS84 Latitude (Kuwait ~28.5 to ~30.1)
   longitude?: number; // WGS84 Longitude (Kuwait ~46.5 to ~48.5)
   locationLabel?: string;
-  isIndoor: boolean;
+  isIndoor?: boolean;
   maxPlayers: number;
   organizer: UserProfile;
   participants: GameParticipant[];

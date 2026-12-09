@@ -2565,7 +2565,7 @@ export interface CreateGameFirestoreInput {
   governorate?: string;
   address: string;
   location?: string;
-  isIndoor: boolean;
+  isIndoor?: boolean;
   indoorAC?: boolean;
   maxPlayers: number;
   currentPlayers?: number;
